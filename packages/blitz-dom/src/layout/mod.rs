@@ -626,6 +626,7 @@ impl LayoutPassState<'_> {
                         doc: self,
                         ctx: context,
                         grid_offset: 0.,
+                        style_override: None,
                     };
                     let mut output = table_wrapper.layout(node_id, inputs);
 
