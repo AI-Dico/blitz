@@ -476,8 +476,17 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
         if new.get_box().display.outside() == DisplayOutside::TableCaption {
             return old.get_caption_side() != new.get_caption_side();
         }
+        let display_inside = new.get_box().display.inside();
+        if display_inside == DisplayInside::Table
+            && (old.clone_border_spacing() != new.clone_border_spacing()
+                || old.clone_border_collapse() != new.clone_border_collapse()
+                || old.clone_table_layout() != new.clone_table_layout())
+        {
+            return true;
+        }
+
         matches!(
-            new.get_box().display.inside(),
+            display_inside,
             DisplayInside::Table
                 | DisplayInside::TableRowGroup
                 | DisplayInside::TableColumn
