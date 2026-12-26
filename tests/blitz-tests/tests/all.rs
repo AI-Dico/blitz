@@ -48,6 +48,7 @@ mod font_family_fallback;
 mod form_change_event;
 mod form_control_attributes;
 mod fragment_navigation;
+mod gradient_pattern;
 mod harness_smoke;
 mod has_selector;
 mod has_selector_generated;
