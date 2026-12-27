@@ -17,7 +17,8 @@ pub enum FirstLetter {
 /// Finds the first typographic unit and its punctuation (CSS Pseudo 4 §2.2):
 /// `(P (Zs|P)*)? (L|N|S) ((Zs|P)* P)?`, with the exclusions named below.
 pub fn first_letter(text: &str) -> FirstLetter {
-    let Some(start) = text.find(|c: char| !c.is_whitespace()) else {
+    // Only collapsible white space is skipped. Other spaces are content.
+    let Some(start) = text.find(|c: char| !matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{c}')) else {
         return FirstLetter::NotYet;
     };
     let categories = CodePointMapData::<Category>::new();
@@ -33,14 +34,14 @@ pub fn first_letter(text: &str) -> FirstLetter {
         };
         pos = start + boundary;
         let category = categories.get(c);
-        // An ideographic space never belongs to the unit, and a word separator
-        // only before the letter.
+        // A space belongs to the unit only after punctuation or the letter. An
+        // ideographic space never does, and a word separator only before the letter.
         // A line break or tab before the letter collapses to a space.
         let space = (category == Category::SpaceSeparator
             && c != '\u{3000}'
             && !(found && matches!(c, ' ' | '\u{a0}')))
             || (!found && matches!(c, '\n' | '\r' | '\t'));
-        if space {
+        if space && end > start {
             // Counts only when punctuation or the letter follows.
             continue;
         }
@@ -106,7 +107,14 @@ mod tests {
         }
         assert_eq!(first_letter("   "), FirstLetter::NotYet);
         assert_eq!(first_letter("\u{2014}"), FirstLetter::NotYet);
-        for text in ["“\u{3000}A", "\u{200b}A", "“\u{200b}A"] {
+        for text in [
+            "“\u{3000}A",
+            "\u{200b}A",
+            "“\u{200b}A",
+            "\u{a0}A",
+            " \u{2002}A",
+            "\u{a0}",
+        ] {
             assert_eq!(first_letter(text), FirstLetter::OtherContent);
         }
     }
