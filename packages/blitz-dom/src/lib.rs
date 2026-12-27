@@ -134,6 +134,12 @@ pub use util::{Point, decode_font_bytes};
 /// browsers don't expose system fonts. WOFF/WOFF2 inputs are decoded
 /// automatically.
 pub fn build_single_font_ctx(font_data: &[u8]) -> FontContext {
+    build_font_ctx([font_data])
+}
+
+/// Like [`build_single_font_ctx`] for several fonts. A character that one font
+/// lacks comes from the next one that has it.
+pub fn build_font_ctx<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) -> FontContext {
     use parley::fontique::{Blob, Collection, CollectionOptions, GenericFamily, SourceCache};
     use std::sync::Arc;
 
@@ -144,11 +150,14 @@ pub fn build_single_font_ctx(font_data: &[u8]) -> FontContext {
             system_fonts: false,
         }),
     };
-    let decoded = decode_font_bytes(font_data).into_owned();
-    let registered = ctx
-        .collection
-        .register_fonts(Blob::new(Arc::new(decoded) as _), None);
-    let family_ids: Vec<_> = registered.iter().map(|(id, _)| *id).collect();
+    let mut family_ids = Vec::new();
+    for font in fonts {
+        let decoded = decode_font_bytes(font).into_owned();
+        let registered = ctx
+            .collection
+            .register_fonts(Blob::new(Arc::new(decoded) as _), None);
+        family_ids.extend(registered.iter().map(|(id, _)| *id));
+    }
     for generic in [
         GenericFamily::SansSerif,
         GenericFamily::Serif,
