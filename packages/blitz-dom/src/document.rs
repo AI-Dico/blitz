@@ -14,7 +14,7 @@ use crate::selection::TextSelection;
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
-use crate::traversal::TreeTraverser;
+use crate::traversal::{AncestorTraverser, TreeTraverser};
 use crate::url::DocumentUrl;
 use crate::util::ImageType;
 use crate::{
@@ -1402,6 +1402,13 @@ impl BaseDocument {
         if self.active_node_id == Some(node_id) {
             self.active_node_id = self.nearest_surviving_element_ancestor(node_id);
         }
+        // Only the surviving chain keeps the press. Detached nodes may be
+        // reinserted and moved again after the pointer has gone elsewhere.
+        if let Some(element) = self.nodes[node_id].element_data_mut() {
+            element
+                .element_state
+                .remove(ElementState::HOVER | ElementState::ACTIVE);
+        }
         if self.focus_node_id == Some(node_id) {
             let shell_provider = self.shell_provider.clone();
             self.nodes[node_id].blur(shell_provider);
@@ -1640,9 +1647,16 @@ impl BaseDocument {
     }
 
     pub fn process_style_element(&mut self, target_id: NodeId) {
+        // A queued style can be removed or dropped before the mutator flushes.
+        let Some(node) = self
+            .get_node(target_id)
+            .filter(|node| node.flags.is_in_document())
+        else {
+            return;
+        };
         // The document parser already supplies the style element's text.
         // HTML raw text and XML CDATA must retain literal entity spellings.
-        let css = self.nodes[target_id].text_content();
+        let css = node.text_content();
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
     }
@@ -1703,9 +1717,7 @@ impl BaseDocument {
     }
 
     pub fn upsert_stylesheet_for_node(&mut self, node_id: NodeId) {
-        let raw_styles = self.nodes[node_id].text_content();
-        let sheet = self.make_stylesheet(raw_styles, Origin::Author);
-        self.add_stylesheet_for_node(sheet, node_id);
+        self.process_style_element(node_id);
     }
 
     pub fn add_stylesheet_for_node(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
@@ -1903,8 +1915,13 @@ impl BaseDocument {
 
         match resource {
             Resource::Css(css) => {
-                let node_id = res.node_id.unwrap();
-                self.add_stylesheet_for_node(css, node_id);
+                if let Some(node_id) = res.node_id
+                    && self
+                        .get_node(node_id)
+                        .is_some_and(|node| node.flags.is_in_document())
+                {
+                    self.add_stylesheet_for_node(css, node_id);
+                }
             }
             Resource::ImportedCss(import_rule, sheet) => {
                 let mut guard = self.guard.write();
@@ -3284,6 +3301,17 @@ impl BaseDocument {
         })
     }
 
+    // A skipped subtree can retain its previous layout, including stale layout
+    // parents. Only display:none on a DOM ancestor suppresses descendant boxes.
+    fn has_client_boxes(&self, node: &Node) -> bool {
+        node.has_boxes()
+            && !AncestorTraverser::new(self, node.id).any(|id| {
+                self.nodes[id]
+                    .display_style()
+                    .is_some_and(|display| display.is_none())
+            })
+    }
+
     /// `node_id`'s document-relative position and unrounded (sub-pixel) layout in physical
     /// coordinates, for CSSOM geometry APIs such as `getBoundingClientRect`.
     #[cfg(not(feature = "writing-mode"))]
@@ -3291,15 +3319,35 @@ impl BaseDocument {
         &self,
         node_id: NodeId,
     ) -> (crate::util::Point<f32>, taffy::Layout) {
-        let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
-        let mut current = Some(node_id);
-        while let Some(id) = current {
-            let node = &self.nodes[id];
-            pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
-            pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
-            current = node.containing_block();
+        self.physical_box_geometry(&self.nodes[node_id]).unwrap_or((
+            crate::util::Point { x: 0.0, y: 0.0 },
+            taffy::Layout::default(),
+        ))
+    }
+
+    fn physical_box_geometry(
+        &self,
+        node: &Node,
+    ) -> Option<(crate::util::Point<f32>, taffy::Layout)> {
+        if !self.has_client_boxes(node) {
+            return None;
         }
-        (pos, *self.nodes[node_id].unrounded_layout())
+        #[cfg(feature = "writing-mode")]
+        {
+            Some(self.physical_unrounded_geometry(node.id))
+        }
+        #[cfg(not(feature = "writing-mode"))]
+        {
+            let mut pos = crate::util::Point { x: 0.0, y: 0.0 };
+            let mut current = Some(node.id);
+            while let Some(id) = current {
+                let node = &self.nodes[id];
+                pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
+                pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
+                current = node.containing_block();
+            }
+            Some((pos, *node.unrounded_layout()))
+        }
     }
 
     /// The page scroll to take off a node's position to get client coordinates. Zero for a
@@ -3314,14 +3362,18 @@ impl BaseDocument {
 
     /// Computes the size and position of the `Node` relative to the viewport
     pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
+        let node = self.get_node(node_id)?;
         // Non-atomic inline elements have no layout box of their own: return
         // the union of their per-line-box fragment rects.
-        if let Some(rects) = self.inline_fragment_rects(node_id) {
-            return rects.reduce(BoundingRect::union);
-        }
+        let bounds = match self.inline_fragment_rects(node_id) {
+            Some(rects) => rects.reduce(BoundingRect::union),
+            None => self.client_box_rect(node),
+        };
+        Some(bounds.unwrap_or_default())
+    }
 
-        let node = self.get_node(node_id)?;
-        let (pos, layout) = self.physical_unrounded_geometry(node_id);
+    fn client_box_rect(&self, node: &Node) -> Option<BoundingRect> {
+        let (pos, layout) = self.physical_box_geometry(node)?;
         let size = layout.size;
         let scroll = self.client_scroll_offset(node);
 
@@ -3401,7 +3453,11 @@ impl BaseDocument {
     pub fn node_client_rects(&self, node_id: NodeId) -> Vec<BoundingRect> {
         match self.inline_fragment_rects(node_id) {
             Some(rects) => rects.collect(),
-            None => self.get_client_bounding_rect(node_id).into_iter().collect(),
+            None => self
+                .get_node(node_id)
+                .and_then(|node| self.client_box_rect(node))
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -3416,6 +3472,9 @@ impl BaseDocument {
 
         // Only non-atomic inline elements lack their own layout box: they are
         // flattened into the containing inline root's text layout as style spans.
+        if !node.is_non_atomic_inline() || !self.has_client_boxes(node) {
+            return None;
+        }
         let fragments = node.inline_fragment_boxes()?;
         let inline_root = node.inline_root_ancestor()?;
 
@@ -3811,7 +3870,7 @@ impl BaseDocument {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct BoundingRect {
     pub x: f64,
     pub y: f64,

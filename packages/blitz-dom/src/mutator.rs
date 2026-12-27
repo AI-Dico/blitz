@@ -933,10 +933,11 @@ impl DocumentMutator<'_> {
         let new_parent_is_in_document = self.doc.nodes[parent_id].flags.is_in_document();
         self.mutations_occurred |= new_parent_is_in_document && !child_ids.is_empty();
 
-        // If one of the moved subtrees contains the focused node, the ancestors it is
-        // detached from stop matching :focus-within. Record them while the parent links
-        // are still intact; the state is transferred after the children are reattached.
-        let mut focus_within_old_chain: Option<Vec<NodeId>> = None;
+        // Record the old ancestors before severing parent links. The pointer can
+        // move away from the active element while the button is held down.
+        let mut focus_within_old_chain = None;
+        let mut hover_old_chain = None;
+        let mut active_old_chain = None;
 
         // Detach the children from their old parents *before* inserting them into
         // the new parent (matching DOM `insertBefore` semantics). If a child is
@@ -948,6 +949,12 @@ impl DocumentMutator<'_> {
             let child = &self.doc.nodes[child_id];
             if child.contains_focus() {
                 focus_within_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+            }
+            if child.flags.is_in_document() && child.is_hovered() {
+                hover_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
+            }
+            if child.flags.is_in_document() && child.is_active() {
+                active_old_chain = Some(self.doc.maybe_node_element_ancestors(child.parent));
             }
 
             let child = &mut self.doc.nodes[child_id];
@@ -1022,31 +1029,38 @@ impl DocumentMutator<'_> {
             self.doc.reposition_moved_stylesheets(parent_id, child_ids);
         }
 
-        // Transfer :focus-within from the old ancestor chain to the new one (the
-        // shared prefix stays). If the subtree left the document, the focus was
-        // cleared with it and only the old chain needs the state removed.
-        if let Some(old_chain) = focus_within_old_chain {
-            let new_chain = match self.doc.focus_node_id {
-                Some(_) => self.doc.node_element_ancestors(parent_id),
-                None => Vec::new(),
+        // Only the non-shared ancestors change state. A subtree that left the
+        // document has no new chain.
+        let mut transfer =
+            |old_chain: Vec<NodeId>, state, remove: fn(&mut Node), add: fn(&mut Node)| {
+                let new_chain = self
+                    .doc
+                    .maybe_node_element_ancestors(new_parent_is_in_document.then_some(parent_id));
+                let same_count = old_chain
+                    .iter()
+                    .zip(&new_chain)
+                    .take_while(|(o, n)| o == n)
+                    .count();
+                for &id in old_chain.iter().skip(same_count) {
+                    self.doc.snapshot_node_and(id, state, remove);
+                }
+                for &id in new_chain.iter().skip(same_count) {
+                    self.doc.snapshot_node_and(id, state, add);
+                }
             };
-            let same_count = old_chain
-                .iter()
-                .zip(&new_chain)
-                .take_while(|(o, n)| o == n)
-                .count();
-            for &id in old_chain.iter().skip(same_count) {
-                self.doc
-                    .snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
-                        node.remove_focus_within()
-                    });
-            }
-            for &id in new_chain.iter().skip(same_count) {
-                self.doc
-                    .snapshot_node_and(id, ElementState::FOCUS_WITHIN, |node| {
-                        node.add_focus_within()
-                    });
-            }
+        if let Some(old) = focus_within_old_chain {
+            transfer(
+                old,
+                ElementState::FOCUS_WITHIN,
+                Node::remove_focus_within,
+                Node::add_focus_within,
+            );
+        }
+        if let Some(old) = hover_old_chain {
+            transfer(old, ElementState::HOVER, Node::unhover, Node::hover);
+        }
+        if let Some(old) = active_old_chain {
+            transfer(old, ElementState::ACTIVE, Node::unactive, Node::active);
         }
 
         self.maybe_record_node(parent_id);

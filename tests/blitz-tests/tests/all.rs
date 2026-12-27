@@ -133,6 +133,7 @@ mod touch_action;
 mod touch_events;
 mod transform_2d_subset;
 mod transform_viewport_scale;
+mod tree_change_state;
 mod ua_stylesheet_order;
 mod wheel_axis_lock;
 mod whitespace_modes;
