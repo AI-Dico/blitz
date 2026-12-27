@@ -268,9 +268,13 @@ impl Node {
 
     pub(crate) fn set_image_unavailable(&mut self, unavailable: bool) {
         if self.flags.contains(NodeFlags::IMAGE_UNAVAILABLE) != unavailable {
+            let had_text = self.alt_fallback().is_some();
             self.flags.set(NodeFlags::IMAGE_UNAVAILABLE, unavailable);
-            // Switching between a box and a span also rebuilds the enclosing inline layout.
-            self.insert_damage(ALL_DAMAGE);
+            // Switching between a box and a span also rebuilds the enclosing inline
+            // layout. Without a text, such as for a tracking pixel, nothing switches.
+            if had_text != self.alt_fallback().is_some() {
+                self.insert_damage(ALL_DAMAGE);
+            }
         }
     }
 

@@ -336,7 +336,8 @@ fn sync_pseudo_element_styles(
 
     // Note: yes these are kinda backwards (see `flush_pseudo_elements`)
     let pseudos = data.styles.pseudos.as_array();
-    let before_style = pseudos[1].clone();
+    // The alternative text of an image has its own style, not that of `img::before`.
+    let before_style = pseudos[1].clone().filter(|_| el.alt_fallback().is_none());
     let after_style = pseudos[0].clone();
 
     // Creation and removal of pseudo-elements is handled during box construction

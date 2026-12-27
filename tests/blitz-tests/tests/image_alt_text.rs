@@ -390,3 +390,16 @@ fn other_alt_attributes_do_not_generate_text() {
     assert!(!content.contains("wrong"));
     assert!(content.contains("right"));
 }
+
+#[test]
+fn a_page_style_for_before_does_not_replace_the_text() {
+    let body = "<style>img::before{content:'broken';font-size:40px} .big{font-size:24px}</style><p id=p><img id=i src=bad alt=Logo></p>";
+    let mut doc = load(body);
+    assert_eq!(text(&doc, "p"), Some("Logo"));
+    change(&mut doc, local_name!("class"), Some("big"));
+    let fresh = load(&body.replace("id=i", "id=i class=big"));
+    assert_eq!(text(&doc, "p"), Some("Logo"));
+    same_layout(&doc, &fresh);
+    change(&mut doc, local_name!("class"), None);
+    same_layout(&doc, &load(body));
+}
