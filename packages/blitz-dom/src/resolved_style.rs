@@ -25,7 +25,7 @@ use style::values::computed::length::CSSPixelLength;
 use style::values::computed::{GridTemplateAreas, GridTemplateComponent, LengthPercentage};
 use style::values::generics::position::{Inset as GenericInset, PreferredRatio};
 use style::values::resolved;
-use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::box_::DisplayInside;
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
 use stylo_taffy::CopyStyleGetters;
 
@@ -33,8 +33,6 @@ use blitz_traits::node_id::NodeId;
 use url::Url;
 
 use crate::BaseDocument;
-use crate::layout::replaced::is_replaced_element;
-use crate::local_name;
 
 /// Serialize a used length (in CSS pixels) the way stylo serializes computed lengths
 fn format_px(px: f32) -> String {
@@ -347,16 +345,7 @@ impl BaseDocument {
         // Non-atomic inline elements are laid out as style spans within their
         // inline root's text layout rather than as boxes of their own, so their
         // layout-dependent properties resolve to computed (not used) values.
-        let is_non_atomic_inline = display.outside() == DisplayOutside::Inline
-            && display.inside() == DisplayInside::Flow
-            && !node.flags.is_inline_root()
-            && node.element_data().is_none_or(|data| {
-                let tag = &data.name.local;
-                !(is_replaced_element(tag)
-                    || *tag == local_name!("input")
-                    || *tag == local_name!("textarea")
-                    || *tag == local_name!("button"))
-            });
+        let is_non_atomic_inline = node.is_non_atomic_inline();
         let generates_box =
             node.flags.is_in_document() && !display.is_none() && stored_styles.is_some();
         let has_layout_box = generates_box && !is_non_atomic_inline;

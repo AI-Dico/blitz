@@ -343,7 +343,12 @@ impl Clone for ElementData {
             dirty_checkedness: self.dirty_checkedness,
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
-            inline_layout_data: self.inline_layout_data.clone(),
+            // The alternative's glyphs refer to a generated pseudo not shared by the clone.
+            inline_layout_data: if self.is_html_img() {
+                None
+            } else {
+                self.inline_layout_data.clone()
+            },
             list_item_data: self.list_item_data.clone(),
             template_contents: self.template_contents,
 

@@ -37,12 +37,16 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                 continue;
             };
 
-            let node_id = glyph_run.style().brush.id;
+            let Some(node) = doc.get_node(glyph_run.style().brush.id) else {
+                continue;
+            };
+            let node = node.inline_text_owner();
+            let node_id = node.id;
             if node_id == inline_root_id {
                 continue;
             }
 
-            let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
+            let Some(styles) = node.primary_styles() else {
                 continue;
             };
 
@@ -165,7 +169,10 @@ pub(crate) fn stroke_text<'a>(
             // (inline root -> run node), keep the shared prefix already on the stack,
             // pop the rest, and resolve styles only for the newly-descended nodes.
             path_scratch.clear();
-            let mut walk_id = Some(style.brush.id);
+            let run_node_id = doc
+                .get_node(style.brush.id)
+                .map_or(style.brush.id, |node| node.inline_text_owner().id);
+            let mut walk_id = Some(run_node_id);
             while let Some(node_id) = walk_id {
                 path_scratch.push(node_id);
                 if node_id == inline_root_id {
@@ -197,7 +204,7 @@ pub(crate) fn stroke_text<'a>(
             let fill_color = brush_override.unwrap_or(fill_color);
             let shadows = shadows.filter(|_| brush_override.is_none());
             line_has_shadows |= shadows.is_some();
-            let sticky_offset = inline_offset(doc, style.brush.id, inline_root_id, scale);
+            let sticky_offset = inline_offset(doc, run_node_id, inline_root_id, scale);
             run_records.push(RunRecord {
                 sticky_offset,
                 fill_color,
@@ -219,7 +226,6 @@ pub(crate) fn stroke_text<'a>(
                 font_size,
                 css_font_size,
             };
-            let run_node_id = style.brush.id;
             let run_x0 = glyph_run.offset() as f64;
             let run_x1 = run_x0 + glyph_run.advance() as f64;
 

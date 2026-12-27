@@ -55,6 +55,7 @@ mod hoisted_child_removal;
 mod hover_dom_ancestors;
 mod html_parsing;
 mod iframe_link_target;
+mod image_alt_text;
 mod image_events;
 mod image_request_accept;
 mod ime_preedit_underline;

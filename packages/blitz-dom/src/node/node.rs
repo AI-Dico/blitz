@@ -69,6 +69,8 @@ bitflags! {
         const STICKY_DEPENDENCY = 0b01000000;
         /// Cell painted in place of its flattened sticky row or row group.
         const IN_STICKY_ROW = 0b10000000;
+        /// An HTML image with no usable source or a failed request (not pending).
+        const IMAGE_UNAVAILABLE = 1 << 8;
     }
 }
 
@@ -262,6 +264,35 @@ impl Node {
             NodeData::Document(data) => data.layout_data.as_deref_mut(),
             _ => None,
         }
+    }
+
+    pub(crate) fn set_image_unavailable(&mut self, unavailable: bool) {
+        if self.flags.contains(NodeFlags::IMAGE_UNAVAILABLE) != unavailable {
+            self.flags.set(NodeFlags::IMAGE_UNAVAILABLE, unavailable);
+            // Switching between a box and a span also rebuilds the enclosing inline layout.
+            self.insert_damage(ALL_DAMAGE);
+        }
+    }
+
+    /// Only a non-empty alternative replaces the image box with phrasing content.
+    pub fn alt_fallback(&self) -> Option<&str> {
+        if !self.flags.contains(NodeFlags::IMAGE_UNAVAILABLE) {
+            return None;
+        }
+        self.attr(local_name!("alt")).filter(|alt| !alt.is_empty())
+    }
+
+    /// The anonymous alternative identifies generated text, but the image itself
+    /// owns the hit target and paint styles (which can change without reflow).
+    pub fn inline_text_owner(&self) -> &Node {
+        if self.is_anonymous()
+            && let Some(parent) = self.parent.and_then(|id| self.tree().get(id))
+            && parent.before() == Some(self.id)
+            && parent.alt_fallback().is_some()
+        {
+            return parent;
+        }
+        self
     }
 
     /// Clear any loaded image on this node and invalidate layout/paint.
@@ -1313,7 +1344,7 @@ impl Node {
 
         let mut flags = stylo_taffy::StyleFlags::empty();
         if let Some(el) = self.data.downcast_element() {
-            if crate::layout::replaced::is_replaced_element(&el.name.local) {
+            if self.is_replaced_element() {
                 flags |= stylo_taffy::StyleFlags::IS_REPLACED;
             }
             if el.name.local == local_name!("button") {
@@ -1791,13 +1822,13 @@ impl Node {
                     && let Some((cluster, _side)) = self.text_cluster_at_point(x, y, true)
                 {
                     let node_id = cluster.style().brush.id;
-                    if let Some(text_node) = self.tree().get(node_id)
+                    if let Some(text_node) = self.tree().get(node_id).map(Node::inline_text_owner)
                         && !text_node.primary_styles().is_some_and(|style| {
                             style.clone_pointer_events() == PointerEvents::None
                         })
                     {
                         return Some(HitResult {
-                            node_id,
+                            node_id: text_node.id,
                             x,
                             y,
                             is_text: true,
@@ -1927,15 +1958,27 @@ impl Node {
         Some(offset)
     }
 
+    pub(crate) fn is_replaced_element(&self) -> bool {
+        self.element_data().is_some_and(|el| {
+            crate::layout::replaced::is_replaced_element(&el.name.local)
+                && self.alt_fallback().is_none()
+        })
+    }
+
+    pub(crate) fn is_inline_box_element(&self) -> bool {
+        self.element_data().is_some_and(|el| {
+            crate::layout::replaced::is_inline_box_element(&el.name.local)
+                && self.alt_fallback().is_none()
+        })
+    }
+
     /// Whether this node is a non-atomic inline element: one that has no layout box of its
     /// own because it is flattened into the containing inline root's text layout as a style
     /// span.
     pub fn is_non_atomic_inline(&self) -> bool {
-        let Some(element) = self.element_data() else {
-            return false;
-        };
         if self.flags.is_inline_root()
-            || crate::layout::replaced::is_inline_box_element(&element.name.local)
+            || self.is_inline_box_element()
+            || self.element_data().is_none()
         {
             return false;
         }

@@ -629,8 +629,7 @@ impl DocumentMutator<'_> {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
         } else if (tag, attr) == tag_and_attr!("img", "src") && node_is_in_document {
-            self.doc.remove_pending_image_waiter(node_id);
-            self.doc.nodes[node_id].clear_image_data();
+            self.load_image(node_id);
         }
         if matches!(
             name.local,
@@ -789,6 +788,7 @@ impl DocumentMutator<'_> {
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
         let read_by_layout = is_svg
+            || (*attr == local_name!("alt") && node.flags.contains(NodeFlags::IMAGE_UNAVAILABLE))
             || matches!(
                 *attr,
                 local_name!("type")
@@ -1623,6 +1623,7 @@ impl<'doc> DocumentMutator<'doc> {
         else {
             if is_html_img {
                 self.doc.nodes[target_id].clear_image_data();
+                self.doc.nodes[target_id].set_image_unavailable(true);
                 if has_src {
                     let timestamp = self.doc.frame_time();
                     self.doc.queue_ua_event(
@@ -1635,6 +1636,9 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         };
 
+        if is_html_img {
+            self.doc.nodes[target_id].set_image_unavailable(false);
+        }
         // Check cache first
         if let Some(cached_image) = self.doc.image_cache.get(src.as_str()) {
             #[cfg(feature = "tracing")]
