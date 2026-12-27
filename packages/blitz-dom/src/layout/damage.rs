@@ -459,6 +459,9 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
     // Table layout bakes the sizes of the table and its internal boxes into the table
     // context when the table is constructed.
     let table_needs_rebuild = || {
+        if new.get_box().display.outside() == DisplayOutside::TableCaption {
+            return old.get_caption_side() != new.get_caption_side();
+        }
         matches!(
             new.get_box().display.inside(),
             DisplayInside::Table

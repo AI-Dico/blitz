@@ -22,11 +22,21 @@ pub(crate) struct RoundedNodeLayout {
 /// device-pixel border snapping) so a non-zero border never rounds to 0 on one side due to the
 /// box's fractional position.
 pub(crate) fn round_node_layout(
-    unrounded: Layout,
+    node: &Node,
+    mut unrounded: Layout,
     parent_pos: Point<f32>,
     rounded_parent_device_pos: Point<f32>,
     scale: f32,
 ) -> RoundedNodeLayout {
+    // CSSOM and child placement use the wrapper. Paint only the grid's border box,
+    // rebasing children against its snapped origin without moving them on screen.
+    let wrapper_pos = parent_pos + unrounded.location;
+    if let Some(table) = node.captioned_table() {
+        let inset = *table.grid_insets.borrow();
+        unrounded.location.x += inset.left;
+        unrounded.location.y += inset.top;
+        unrounded.size = (unrounded.size - inset.sum_axes()).map(|s| s.max(0.));
+    }
     let pos = parent_pos + unrounded.location;
     let end = pos
         + Point {
@@ -97,7 +107,7 @@ pub(crate) fn round_node_layout(
 
     RoundedNodeLayout {
         layout,
-        pos,
+        pos: wrapper_pos,
         rounded_device_pos,
         content_box_subpixel_offset,
     }
@@ -133,7 +143,13 @@ impl LayoutPassState<'_> {
         scale: f32,
     ) {
         let unrounded = self.get_unrounded_layout(node_id);
-        let rounded = round_node_layout(unrounded, parent_pos, rounded_parent_device_pos, scale);
+        let rounded = round_node_layout(
+            self.node_from_id(node_id),
+            unrounded,
+            parent_pos,
+            rounded_parent_device_pos,
+            scale,
+        );
         self.set_final_layout(node_id, &rounded.layout);
         set_content_box_subpixel_offset(
             self.node_from_id_mut(node_id),

@@ -34,6 +34,8 @@ bitflags! {
         const IS_BUTTON = 1 << 3;
         /// Whether the node is a button-type input whose label always uses block layout
         const IS_BUTTON_INPUT = 1 << 4;
+        /// The parent is sizing a table wrapper that also contains captions.
+        const TABLE_WRAPPER = 1 << 5;
     }
 }
 
@@ -250,10 +252,23 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = taffy::Size {
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
-        })
+        };
+        if self.flags.contains(StyleFlags::TABLE_WRAPPER) {
+            // A specified block size belongs to the grid. Measure the wrapper
+            // including captions without allowing auto-size stretching.
+            let block = if self.style.writing_mode.swaps_axes() {
+                &mut size.width
+            } else {
+                &mut size.height
+            };
+            if !block.is_auto() {
+                *block = taffy::Dimension::max_content();
+            }
+        }
+        self.size(size)
     }
 
     #[inline]

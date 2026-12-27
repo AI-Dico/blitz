@@ -256,15 +256,17 @@ impl LayoutPassState<'_> {
         node: &'a Node,
     ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
         #[cfg(feature = "writing-mode")]
-        {
+        let mut style = {
             let mut style = node.layout_style_in(self.layout_wm);
             style.align_axis_is_inline = self.current_align_axis_is_inline;
             style
-        }
+        };
         #[cfg(not(feature = "writing-mode"))]
-        {
-            node.layout_style()
+        let mut style = node.layout_style();
+        if node.captioned_table().is_some() {
+            style.flags.insert(stylo_taffy::StyleFlags::TABLE_WRAPPER);
         }
+        style
     }
 
     fn dispatch_child_layout(
@@ -587,8 +589,9 @@ impl LayoutPassState<'_> {
                     let mut table_wrapper = TableTreeWrapper {
                         doc: self,
                         ctx: context,
+                        grid_offset: 0.,
                     };
-                    let mut output = compute_grid_layout(&mut table_wrapper, node_id, inputs);
+                    let mut output = table_wrapper.layout(node_id, inputs);
 
                     // Absolutely positioned children take no part in the table grid. Their
                     // static position is the top-left of the table's content box.
@@ -605,10 +608,10 @@ impl LayoutPassState<'_> {
                             .resolve_or_zero(parent_width, resolve_calc_value);
                         let static_position = taffy::Point {
                             x: padding.left + border.left,
-                            y: padding.top + border.top,
+                            y: table_wrapper.grid_offset + padding.top + border.top,
                         }
                         .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
-                        let in_flow_count = context.cells.len();
+                        let in_flow_count = context.cells.len() + context.captions.len();
                         for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
                             output.oof_candidates.push(OofCandidate {
                                 node: taffy_node_id(*child_id),

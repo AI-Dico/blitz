@@ -254,6 +254,7 @@ impl LayoutPassState<'_> {
         );
         let size = unrounded.size;
         let rounded = super::round::round_node_layout(
+            node,
             unrounded,
             parent_pos,
             rounded_parent_device_pos,

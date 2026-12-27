@@ -2,7 +2,7 @@ use blitz_traits::node_id::NodeId;
 use std::{range, sync::Arc};
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
-use stylo_taffy::CopyStyleGetters;
+use stylo_taffy::{CopyStyleGetters, WritingModeExt};
 
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
@@ -15,19 +15,22 @@ use style::values::computed::length_percentage::{
 };
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::Optional;
-use style::values::specified::box_::DisplayInside;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
+    computed_values::caption_side::T as CaptionSide,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
 };
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
-    CalcHandle, DetailedGridInfo, LayoutPartialTree as _, ResolveOrZero, TrackSizingFunction,
-    style_helpers,
+    AvailableSpace, CalcHandle, CoreStyle as _, DetailedGridInfo, Layout, LayoutInput,
+    LayoutOutput, LayoutPartialTree as _, MaybeResolve as _, OofCandidates, Point, RequestedAxis,
+    ResolveOrZero, RunMode, Size, TrackSizingFunction, compute_grid_layout, style_helpers,
 };
 
-use crate::BaseDocument;
 use crate::layout::LayoutPassState;
+use crate::node::SpecialElementData;
+use crate::{BaseDocument, Node};
 
 use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
 use super::resolve_calc_value;
@@ -35,6 +38,7 @@ use super::resolve_calc_value;
 pub struct TableTreeWrapper<'a, 'doc> {
     pub(crate) doc: &'a mut LayoutPassState<'doc>,
     pub(crate) ctx: Arc<TableContext>,
+    pub(super) grid_offset: f32,
 }
 
 // Deliberately not `Clone`: `style` may hold raw pointers into `calc_values`.
@@ -42,6 +46,10 @@ pub struct TableTreeWrapper<'a, 'doc> {
 pub struct TableContext {
     pub style: taffy::Style<Atom>,
     pub cells: Vec<TableCell>,
+    pub(super) captions: Vec<NodeId>,
+    top_caption_count: usize,
+    /// Physical offsets from the wrapper to the grid, populated only by full layout.
+    pub(super) grid_insets: AtomicRefCell<taffy::Rect<f32>>,
     /// Absolutely positioned descendants of the table's row groups and rows (and of the
     /// table itself). They take no part in the table grid.
     pub oof_children: Vec<(NodeId, taffy::Position)>,
@@ -54,6 +62,19 @@ pub struct TableContext {
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
     calc_values: Vec<LengthPercentage>,
+}
+
+impl Node {
+    #[inline]
+    pub(super) fn captioned_table(&self) -> Option<&TableContext> {
+        if self.flags.is_table_root()
+            && let SpecialElementData::TableRoot(table) = &self.element_data()?.special_data
+            && !table.captions.is_empty()
+        {
+            return Some(table);
+        }
+        None
+    }
 }
 
 // #[derive(Debug, Clone, Eq, PartialEq)]
@@ -208,6 +229,7 @@ pub(crate) fn build_table_context(
     table_root_node_id: NodeId,
 ) -> (TableContext, Vec<NodeId>) {
     let mut cells: Vec<TableCell> = Vec::new();
+    let mut captions = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
@@ -286,6 +308,7 @@ pub(crate) fn build_table_context(
                 &mut row,
                 &mut cursor,
                 &mut cells,
+                &mut captions,
                 &mut oof_children,
                 &mut rows,
                 &mut column_sizes,
@@ -414,18 +437,33 @@ pub(crate) fn build_table_context(
         };
     }
 
-    let layout_children = cells
+    doc.nodes[table_root_node_id].children = children;
+    // Header/footer reordering affects rows, not the order of captions on each side.
+    let bottom = |id: NodeId| {
+        *doc.nodes[id].primary_styles().unwrap().get_caption_side() == CaptionSide::Bottom
+    };
+    captions.sort_by(|&a, &b| {
+        bottom(a)
+            .cmp(&bottom(b))
+            .then_with(|| doc.compare_document_order(a, b))
+    });
+    let top_caption_count = captions.partition_point(|&id| !bottom(id));
+    let (top, bottom) = captions.split_at(top_caption_count);
+    let layout_children = top
         .iter()
-        .map(|cell| cell.node_id)
+        .copied()
+        .chain(cells.iter().map(|cell| cell.node_id))
+        .chain(bottom.iter().copied())
         .chain(oof_children.iter().map(|(node_id, _)| *node_id))
         .collect();
-    let root_node = &mut doc.nodes[table_root_node_id];
-    root_node.children = children;
 
     (
         TableContext {
             style,
             cells,
+            captions,
+            top_caption_count,
+            grid_insets: AtomicRefCell::new(taffy::Rect::ZERO),
             oof_children,
             rows,
             columns,
@@ -524,6 +562,7 @@ fn collect_table_cells(
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
+    captions: &mut Vec<NodeId>,
     oof_children: &mut Vec<(NodeId, taffy::Position)>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
@@ -557,6 +596,11 @@ fn collect_table_cells(
         return;
     }
 
+    if display.outside() == DisplayOutside::TableCaption {
+        captions.push(node_id);
+        return;
+    }
+
     match display.inside() {
         DisplayInside::TableRowGroup
         | DisplayInside::TableHeaderGroup
@@ -576,6 +620,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -618,6 +663,7 @@ fn collect_table_cells(
                     row,
                     cursor,
                     cells,
+                    captions,
                     oof_children,
                     rows,
                     columns,
@@ -765,6 +811,187 @@ fn collect_table_cells(
     }
 }
 
+impl TableTreeWrapper<'_, '_> {
+    fn wrapper_width(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> f32 {
+        // Measure the grid independently: only the captions' outer min-content
+        // widths, never their max-content widths, contribute to auto sizing.
+        inputs.known_dimensions.width.unwrap_or_else(|| {
+            let mut width = compute_grid_layout(
+                self,
+                id,
+                LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    axis: RequestedAxis::Horizontal,
+                    ..inputs
+                },
+            )
+            .size
+            .width;
+            if self.ctx.style.size.width.is_auto() {
+                for &caption in &self.ctx.captions {
+                    let margin = self
+                        .doc
+                        .child_layout_style(&self.doc.nodes[caption])
+                        .margin()
+                        .resolve_or_zero(None, resolve_calc_value);
+                    let min = self.doc.compute_child_layout(
+                        crate::taffy_node_id(caption),
+                        LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            axis: RequestedAxis::Horizontal,
+                            available_space: Size {
+                                width: AvailableSpace::MinContent,
+                                height: AvailableSpace::MaxContent,
+                            },
+                            ..LayoutInput::HIDDEN
+                        },
+                    );
+                    width = width.max(min.size.width + margin.horizontal_axis_sum());
+                }
+            }
+            width
+        })
+    }
+
+    pub(super) fn layout(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
+        if self.ctx.captions.is_empty() {
+            return compute_grid_layout(self, id, inputs);
+        }
+
+        let width = self.wrapper_width(id, inputs);
+        if inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal {
+            return LayoutOutput::from_outer_size(Size { width, height: 0. });
+        }
+
+        let height = self
+            .ctx
+            .style
+            .size
+            .height
+            .maybe_resolve(inputs.parent_size.height, resolve_calc_value);
+        let (top, bottom) = self.ctx.captions.split_at(self.ctx.top_caption_count);
+        let (above, mut candidates) =
+            layout_captions(self.doc, top, 0, width, height, inputs.run_mode);
+        let (below, mut trailing) = layout_captions(
+            self.doc,
+            bottom,
+            top.len() + self.ctx.cells.len(),
+            width,
+            height,
+            inputs.run_mode,
+        );
+        self.grid_offset = above;
+        let caption_height = above + below;
+        inputs.known_dimensions.width = Some(width);
+        inputs.sizing_mode = taffy::SizingMode::InherentSize;
+        // A flex/grid parent may have already sized the whole wrapper.
+        inputs.known_dimensions.height = if height.is_some() {
+            None
+        } else {
+            inputs
+                .known_dimensions
+                .height
+                .map(|h| (h - caption_height).max(0.))
+        };
+        let mut output = compute_grid_layout(self, id, inputs);
+        let grid_end = above + output.size.height;
+        output.size.height = (grid_end + below).max(0.);
+        if inputs.run_mode == RunMode::PerformLayout {
+            let wm = table_wm(self.doc, crate::dom_node_id(id));
+            *self.ctx.grid_insets.borrow_mut() = wm.physical_rect(taffy::Rect {
+                top: above,
+                bottom: below,
+                ..taffy::Rect::ZERO
+            });
+            for &caption in &self.ctx.captions[self.ctx.top_caption_count..] {
+                self.doc.nodes[caption].unrounded_layout_mut().location.y += grid_end;
+            }
+            output.baselines.first = output.baselines.first.map(|b| b + above);
+            output.baselines.last = output.baselines.last.map(|b| b + above);
+            output.oof_candidates.translate(Point { x: 0., y: above });
+            trailing.translate(Point { x: 0., y: grid_end });
+            candidates.append(&mut output.oof_candidates);
+            candidates.append(&mut trailing);
+            output.oof_candidates = candidates;
+            if let Some(area) = &mut output.oof_positioning_area {
+                area.size.height += caption_height;
+            }
+        }
+        output
+    }
+}
+
+/// Lay out a stack relative to its own start until the grid height is known.
+fn layout_captions(
+    doc: &mut LayoutPassState<'_>,
+    captions: &[NodeId],
+    order: usize,
+    width: f32,
+    height: Option<f32>,
+    run_mode: RunMode,
+) -> (f32, OofCandidates) {
+    let parent_size = Size {
+        width: Some(width),
+        height,
+    };
+    let mut candidates = OofCandidates::new();
+    let mut y = 0.;
+    for (index, &caption) in captions.iter().enumerate() {
+        let style = doc.child_layout_style(&doc.nodes[caption]);
+        let margins = style.margin();
+        let mut margin = margins.resolve_or_zero(Some(width), resolve_calc_value);
+        let padding = style
+            .padding()
+            .resolve_or_zero(Some(width), resolve_calc_value);
+        let border = style
+            .border()
+            .resolve_or_zero(Some(width), resolve_calc_value);
+        let available = (width - margin.horizontal_axis_sum()).max(0.);
+        let auto = style.size().width.is_auto();
+        drop(style);
+        let mut child = doc.compute_child_layout(
+            crate::taffy_node_id(caption),
+            LayoutInput {
+                run_mode,
+                parent_size,
+                known_dimensions: Size {
+                    width: auto.then_some(available),
+                    height: None,
+                },
+                available_space: Size {
+                    width: AvailableSpace::Definite(available),
+                    height: AvailableSpace::MaxContent,
+                },
+                ..LayoutInput::HIDDEN
+            },
+        );
+        y += margin.top;
+        if run_mode == RunMode::PerformLayout {
+            let free = (available - child.size.width).max(0.);
+            match (margins.left.is_auto(), margins.right.is_auto()) {
+                (true, true) => (margin.left, margin.right) = (free / 2., free / 2.),
+                (true, false) => margin.left = free,
+                (false, true) => margin.right = free,
+                _ => {}
+            }
+            let location = Point { x: margin.left, y };
+            *doc.nodes[caption].unrounded_layout_mut() = Layout {
+                location,
+                size: child.size,
+                padding,
+                border,
+                margin,
+                scrollable_overflow_rect: child.scrollable_overflow_rect,
+                ..Layout::with_order((order + index) as u32)
+            };
+            child.oof_candidates.translate(location);
+            candidates.append(&mut child.oof_candidates);
+        }
+        y += child.size.height + margin.bottom;
+    }
+    (y, candidates)
+}
+
 pub struct RangeIter(range::RangeIter<usize>);
 
 impl Iterator for RangeIter {
@@ -816,7 +1043,10 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
         let node_id = crate::taffy_node_id(self.ctx.cells[usize::from(node_id)].node_id);
-        self.doc.set_unrounded_layout(node_id, layout)
+        let mut layout = *layout;
+        layout.location.y += self.grid_offset;
+        layout.order += self.ctx.top_caption_count as u32;
+        self.doc.set_unrounded_layout(node_id, &layout)
     }
 
     fn compute_child_layout(
