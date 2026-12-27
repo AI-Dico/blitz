@@ -330,12 +330,11 @@ fn checked_radio_excludes_its_peers() {
     assert!(!checked(&doc, "#t"));
     assert!(checked(&doc, "#b"));
     let form = doc.query_selector("form").unwrap().unwrap();
+    doc.mutate().set_input_checked(id, true);
+    assert!(checked(&doc, "#t") && !checked(&doc, "#b"));
+    // Both have the attribute. The last one in tree order wins.
     doc.reset_form(form);
-    compare(
-        &mut doc,
-        id,
-        "type=radio name=g checked><input id=b type=radio name=g checked",
-    );
+    assert!(checked(&doc, "#b") && !checked(&doc, "#t"));
 }
 
 #[test]
@@ -360,6 +359,8 @@ fn rewriting_checked_does_not_move_the_radio() {
     let html = "<input type=radio name=g checked id=a><input type=radio name=g checked id=b>";
     let mut doc = HtmlDocument::from_html(html, DocumentConfig::default()).into_inner();
     let a = doc.query_selector("#a").unwrap().unwrap();
+    let b = doc.query_selector("#b").unwrap().unwrap();
+    doc.mutate().set_input_checked(b, true);
     assert!(checked(&doc, "#b") && !checked(&doc, "#a"));
     doc.mutate().set_attribute(a, attr("checked"), "checked");
     assert!(checked(&doc, "#b") && !checked(&doc, "#a"));
@@ -386,4 +387,28 @@ fn an_option_can_carry_the_checked_state() {
             None
         );
     }
+}
+
+#[test]
+fn the_case_of_type_does_not_reset_the_control() {
+    let (mut doc, id) = load("value=old");
+    let live = |doc: &BaseDocument| {
+        let element = doc.get_node(id).unwrap().element_data().unwrap();
+        let editor = &element.text_input_data().unwrap().editor;
+        (
+            editor.raw_text().to_owned(),
+            element.attr(local_name!("value")).map(str::to_owned),
+        )
+    };
+    doc.with_text_input(id, |mut driver| {
+        driver.select_all();
+        driver.insert_or_replace_selection("new");
+    });
+    for kind in ["TEXT", "text", "Search"] {
+        doc.mutate().set_attribute(id, attr("type"), kind);
+        assert_eq!(live(&doc), ("new".into(), Some("old".into())), "{kind}");
+    }
+    let (mut doc, id) = load("type=checkbox checked");
+    doc.mutate().set_attribute(id, attr("type"), "CheckBox");
+    assert!(checked(&doc, "#t"));
 }

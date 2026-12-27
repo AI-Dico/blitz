@@ -183,3 +183,29 @@ fn hidden_inline_drops_the_boxes_inside_it() {
     doc.resolve_at_time_origin();
     assert_eq!(geometry(&doc), geometry(&load(&html(""))));
 }
+
+#[test]
+fn boxes_moved_into_a_hidden_subtree_are_dropped() {
+    let table = "<table id=t><tr><td>cell</td></tr></table>";
+    for hidden in ["", "<p>"] {
+        for moved in ["#t", "tbody", "tr"] {
+            let html = format!("{table}<div style='display:none' id=hidden>{hidden}</div>");
+            let mut doc = load(&html);
+            let id = |s: &str| doc.query_selector(s).unwrap().unwrap();
+            let (moved_id, cell, hidden_id) = (id(moved), id("td"), id("#hidden"));
+            let parent = id(if hidden.is_empty() { "#hidden" } else { "p" });
+            doc.resolve_at_time_origin();
+            {
+                // Restyling the hidden element makes Stylo drop the styles below it first.
+                let mut m = doc.mutate();
+                m.set_style_property(hidden_id, "color", "red");
+                m.append_children(parent, &[moved_id]);
+            }
+            doc.resolve_at_time_origin();
+            let cell = doc.get_node(cell).unwrap();
+            let element = cell.element_data().unwrap();
+            assert!(element.inline_layout_data.is_none(), "{moved} {hidden}");
+            assert!(cell.layout_children.borrow().is_none(), "{moved} {hidden}");
+        }
+    }
+}

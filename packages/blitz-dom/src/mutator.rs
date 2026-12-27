@@ -987,6 +987,9 @@ impl DocumentMutator<'_> {
 
         let new_parent = &mut self.doc.nodes[parent_id];
         new_parent.insert_damage(ALL_DAMAGE);
+        let new_parent_is_hidden = new_parent
+            .primary_styles()
+            .is_none_or(|style| style.get_box().get_display().is_none());
         let index = insert_children_fn(new_parent, child_ids);
 
         if new_parent_is_in_document {
@@ -1004,6 +1007,13 @@ impl DocumentMutator<'_> {
             let child_was_in_doc = child.flags.is_in_document();
             sheets_may_have_moved |= new_parent_is_in_document && child_was_in_doc;
             child.parent = Some(parent_id);
+            // Stylo may drop the styles of a subtree moved out of sight before the damage
+            // pass runs. Mark every node so that the pass still finds their boxes.
+            if child_was_in_doc && new_parent_is_hidden {
+                self.doc
+                    .iter_subtree_mut(child_id, |id, doc| doc.nodes[id].mark_damaged());
+            }
+            let child = &mut self.doc.nodes[child_id];
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
             if new_parent_is_in_document && child.primary_styles().is_some() {
                 child.set_restyle_hint(RestyleHint::restyle_subtree());
@@ -1688,16 +1698,19 @@ impl<'doc> DocumentMutator<'doc> {
         if element.custom_widget_data().is_some() {
             return;
         }
-        let kind = element.attr(local_name!("type")).unwrap_or("text");
+        let kind = element
+            .attr(local_name!("type"))
+            .unwrap_or("text")
+            .to_ascii_lowercase();
+        let kind = kind.as_str();
         // Keep the editor (including selection) between types that share it.
         let uses_editor = matches!(
             kind,
             "text" | "password" | "email" | "number" | "search" | "tel" | "url"
         );
         let checkable = matches!(kind, "checkbox" | "radio");
-        let hidden = kind.eq_ignore_ascii_case("hidden");
-        let reflects_value =
-            checkable || element.is_button_input() || hidden || kind.eq_ignore_ascii_case("image");
+        let hidden = kind == "hidden";
+        let reflects_value = checkable || element.is_button_input() || hidden || kind == "image";
         if self.doc.focus_node_id == Some(id) {
             if hidden {
                 self.doc.clear_focus();
@@ -1730,7 +1743,7 @@ impl<'doc> DocumentMutator<'doc> {
                 element.special_data = SpecialElementData::None;
             }
             #[cfg(feature = "file-input")]
-            SpecialElementData::FileInput(_) => {
+            SpecialElementData::FileInput(_) if kind != "file" => {
                 element.special_data = SpecialElementData::None;
                 // The file picker stores its path separately from the HTML value attribute.
                 self.clear_attribute(id, qual_name!("value", html));
@@ -1841,7 +1854,14 @@ impl<'doc> DocumentMutator<'doc> {
         // Checkbox state must exist even if the input never gets a box (e.g. `display: none`
         // inside a `<label>`), so that it can be toggled and matched by `:checked`.
         if let ("input", Some("checkbox" | "radio")) = (tagname, type_attr) {
-            self.update_checkedness(target_id, data.input_checked());
+            // Joining a group leaves the other radios to the caller, as parsing does.
+            let checked = data.input_checked();
+            if node.flags.is_in_document() {
+                self.doc.sync_checkedness(target_id, checked);
+            } else {
+                let element = self.doc.nodes[target_id].element_data_mut().unwrap();
+                element.sync_checkedness(checked);
+            }
             return;
         }
 
