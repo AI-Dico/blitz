@@ -268,7 +268,7 @@ fn hidden_box_paint_scaling() {
             "<style>i{{display:inline-block;width:9px;height:9px}}</style><div style='{ELLIPSIS}'>{}</div>",
             "<i></i>".repeat(count)
         ));
-        (0..3)
+        (0..20)
             .map(|_| {
                 let start = std::time::Instant::now();
                 assert_eq!(glyphs(&mut doc).len(), 1);

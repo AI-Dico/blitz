@@ -822,42 +822,48 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 }
 
-/// The inputs to look a measured size up by. The parent's height only matters to a box that
-/// resolves a percentage against it. For any other box it would just split the cache, which
-/// nested flex containers pay for many times over.
-fn measure_key(node: &crate::Node, inputs: &taffy::LayoutInput) -> taffy::LayoutInput {
-    let mut inputs = *inputs;
-    if inputs.run_mode == taffy::RunMode::ComputeSize
-        && inputs.parent_size.height.is_some()
-        && !uses_parent_height(node)
-    {
-        inputs.parent_size.height = None;
+impl LayoutPassState<'_> {
+    /// The inputs to look a measured size up by. The parent's height only matters to a box that
+    /// resolves a percentage against it. For any other box it would just split the cache, which
+    /// nested flex containers pay for many times over.
+    fn measure_key(&self, node: &crate::Node, inputs: &taffy::LayoutInput) -> taffy::LayoutInput {
+        let mut inputs = *inputs;
+        if inputs.run_mode == taffy::RunMode::ComputeSize
+            && inputs.parent_size.height.is_some()
+            && !self.uses_parent_height(node)
+        {
+            inputs.parent_size.height = None;
+        }
+        inputs
     }
-    inputs
-}
 
-fn uses_parent_height(node: &crate::Node) -> bool {
-    let Some(style) = node.primary_styles() else {
-        return true;
-    };
-    // In a vertical writing mode the block axis is the other one.
-    #[cfg(feature = "writing-mode")]
-    if style.writing_mode.is_vertical() {
-        return true;
-    }
-    let position = style.get_position();
-    let fixed = |size: &Size| match size {
-        Size::Auto => true,
-        Size::LengthPercentage(size) => !size.0.has_percentage(),
-        _ => false,
-    };
-    !(fixed(&position.height)
-        && fixed(&position.min_height)
-        && match &position.max_height {
-            MaxSize::None => true,
-            MaxSize::LengthPercentage(size) => !size.0.has_percentage(),
+    fn uses_parent_height(&self, node: &crate::Node) -> bool {
+        // An anonymous block hands the height on to its content.
+        if matches!(node.data, NodeData::AnonymousBlock(_)) {
+            return true;
+        }
+        let Some(style) = node.primary_styles() else {
+            return true;
+        };
+        // In a vertical writing mode, of the box or of its parent, the block axis is the other one.
+        #[cfg(feature = "writing-mode")]
+        if style.writing_mode.is_vertical() || self.layout_wm.is_vertical() {
+            return true;
+        }
+        let position = style.get_position();
+        let fixed = |size: &Size| match size {
+            Size::Auto => true,
+            Size::LengthPercentage(size) => !size.0.has_percentage(),
             _ => false,
-        })
+        };
+        !(fixed(&position.height)
+            && fixed(&position.min_height)
+            && match &position.max_height {
+                MaxSize::None => true,
+                MaxSize::LengthPercentage(size) => !size.0.has_percentage(),
+                _ => false,
+            })
+    }
 }
 
 impl taffy::CacheTree for LayoutPassState<'_> {
@@ -869,7 +875,7 @@ impl taffy::CacheTree for LayoutPassState<'_> {
     ) -> Option<taffy::LayoutOutput> {
         let node = self.node_from_id(node_id);
         let cache = &node.try_layout_data()?.cache;
-        cache.get(&measure_key(node, inputs))
+        cache.get(&self.measure_key(node, inputs))
     }
 
     #[inline]
@@ -879,9 +885,10 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         inputs: &taffy::LayoutInput,
         layout_output: taffy::LayoutOutput,
     ) {
-        let node = self.node_from_id_mut(node_id);
-        let inputs = measure_key(node, inputs);
-        node.cache_mut().store(&inputs, layout_output);
+        let inputs = self.measure_key(self.node_from_id(node_id), inputs);
+        self.node_from_id_mut(node_id)
+            .cache_mut()
+            .store(&inputs, layout_output);
     }
 
     #[inline]

@@ -198,6 +198,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     }
 
     #[inline]
+    fn fills_width_as_root(&self) -> bool {
+        // The root element is blockified, so a flex or grid container is block-level here
+        self.is_block() || !convert::is_table(self.effective_display())
+    }
+
+    #[inline]
     fn is_compressible_replaced(&self) -> bool {
         self.flags.contains(StyleFlags::IS_REPLACED)
     }

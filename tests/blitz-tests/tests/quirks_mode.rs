@@ -1094,3 +1094,70 @@ fn a_percentage_child_follows_its_definite_parent() {
         assert_eq!(width, 200., "{mode:?}");
     }
 }
+
+#[test]
+fn a_flex_or_grid_root_fills_its_max_width() {
+    for mode in [Quirks, NoQuirks] {
+        for display in ["block", "flex", "grid;grid-template-columns:100px"] {
+            let doc = load(
+                &format!(
+                    "<style>html{{display:{display};max-width:400px;margin:0 auto}}body{{width:100px;margin:0}}</style><body>x"
+                ),
+                mode,
+            );
+            let root = doc.root_element();
+            let place = (
+                root.absolute_position(0., 0.).x,
+                root.final_layout().size.width,
+            );
+            assert_eq!(place, (100., 400.), "{mode:?} {display}");
+        }
+    }
+}
+
+#[test]
+fn an_anonymous_block_hands_a_definite_height_to_its_content() {
+    let page = |h: u32| {
+        format!(
+            "<main style='height:{h}px'><section style='height:100%;width:600px;justify-items:center'>\
+             <canvas width=100 height=100 style='width:auto;height:50%'></canvas><div></div></section></main>"
+        )
+    };
+    let place = |doc: &BaseDocument| {
+        let node = doc.get_node(id(doc, "canvas")).unwrap();
+        (
+            node.absolute_position(0., 0.).x,
+            node.final_layout().size.width,
+        )
+    };
+    for mode in [Quirks, NoQuirks] {
+        let mut doc = load(&page(200), mode);
+        attr(&mut doc, "main", "style", "height:400px");
+        assert_eq!(place(&doc), place(&load(&page(400), mode)), "{mode:?}");
+        assert_eq!(place(&doc).1, 200., "{mode:?}");
+    }
+}
+
+#[test]
+fn a_measured_width_follows_the_width_of_a_vertical_parent() {
+    let page = |w: u32| {
+        format!(
+            "<main style='writing-mode:vertical-rl;position:relative;width:{w}px;height:300px'>\
+             <section style='writing-mode:horizontal-tb;position:absolute;display:flex;width:max-content;\
+             max-width:50%;height:80px'><div style='width:150px;flex-shrink:0'></div></section></main>"
+        )
+    };
+    let width = |doc: &BaseDocument| {
+        let node = doc.get_node(id(doc, "section")).unwrap();
+        node.final_layout().size.width
+    };
+    let mut doc = load(&page(100), NoQuirks);
+    assert_eq!(width(&doc), 50.);
+    attr(
+        &mut doc,
+        "main",
+        "style",
+        "writing-mode:vertical-rl;position:relative;width:200px;height:300px",
+    );
+    assert_eq!(width(&doc), width(&load(&page(200), NoQuirks)));
+}
