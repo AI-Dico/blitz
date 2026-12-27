@@ -90,16 +90,7 @@ impl Rng {
                 }
             }
             2 if nodes.len() > 3 => doc.mutate().remove_node(child),
-            // Moving a styled node into a hidden parent retains its old primary
-            // style even without relative selectors. Keep move targets visible.
-            3 if doc
-                .get_node(parent)
-                .unwrap()
-                .primary_styles()
-                .is_some_and(|s| !s.get_box().get_display().is_none()) =>
-            {
-                doc.mutate().append_children(parent, &[child])
-            }
+            3 => doc.mutate().append_children(parent, &[child]),
             4 | 8 => {
                 let name = attr(if op == 4 { "data-on" } else { "hidden" });
                 if doc
@@ -215,15 +206,15 @@ fn generated_has_matches_fresh() {
         for _ in 0..4 {
             rng.change(&mut doc, 0);
         }
-        doc.resolve_stylist(0.0);
+        doc.resolve_at_frame_time();
         for step in 0..12 {
             let op = rng.pick(9);
             rng.change(&mut doc, op);
-            doc.resolve_stylist(0.0);
+            doc.resolve_at_frame_time();
             let mut html = String::from("<!doctype html>");
             markup(doc.get_node(root).unwrap(), &mut html);
             let mut fresh = parse(&html);
-            fresh.resolve_stylist(0.0);
+            fresh.resolve_at_frame_time();
             let expected = colours(&fresh);
             for colour in &expected {
                 for i in 0..3 {
