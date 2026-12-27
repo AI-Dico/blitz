@@ -347,7 +347,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
         if svg.paint_cost != 0 {
-            let scale = 1 + width.max(height) as u64 / 4096;
+            // Layers grow with the area.
+            let scale = (1 + width as u64 / 4096) * (1 + height as u64 / 4096);
             let cost = svg.paint_cost.max(16 * 1024).saturating_mul(scale);
             let Some(remaining) = self.svg_budget.get().checked_sub(cost) else {
                 return;

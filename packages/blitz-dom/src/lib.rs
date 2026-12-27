@@ -110,6 +110,8 @@ pub use node::{SvgImageData, SvgParser, SvgSource};
 pub use parley::FontContext;
 pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
 pub use stylo::UserAgentStylesheet;
+#[cfg(feature = "svg")]
+pub use text::svg_fonts::SvgFontResolver;
 pub use tree::NodeTree;
 #[cfg(feature = "svg")]
 pub use usvg;

@@ -18,16 +18,24 @@ use usvg::{Font, FontData, FontKey, FontResolver};
 ///
 /// A [`FontKey`] indexes the faces this resolver has selected, so each SVG is
 /// parsed with a resolver of its own.
-pub(crate) struct SvgFontResolver<'a> {
+pub struct SvgFontResolver<'a> {
     font_ctx: &'a Mutex<FontContext>,
     fonts: Mutex<Vec<QueryFont>>,
+    usable: fn(&[u8], u32) -> bool,
 }
 
 impl<'a> SvgFontResolver<'a> {
-    pub(crate) fn new(font_ctx: &'a Mutex<FontContext>) -> Self {
+    pub fn new(font_ctx: &'a Mutex<FontContext>) -> Self {
+        Self::filtered(font_ctx, |_, _| true)
+    }
+
+    /// Selects only fonts for which `usable` accepts the font file and the index
+    /// of the face in it. The text goes on to the next font of its family list.
+    pub fn filtered(font_ctx: &'a Mutex<FontContext>, usable: fn(&[u8], u32) -> bool) -> Self {
         Self {
             font_ctx,
             fonts: Mutex::new(Vec::new()),
+            usable,
         }
     }
 
@@ -90,7 +98,7 @@ impl<'a> SvgFontResolver<'a> {
 
         let mut found = None;
         query.matches_with(|candidate| {
-            if accept(candidate) {
+            if accept(candidate) && (self.usable)(candidate.blob.as_ref(), candidate.index) {
                 found = Some(candidate.clone());
                 QueryStatus::Stop
             } else {

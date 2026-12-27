@@ -38,6 +38,11 @@ pub trait SvgParser: Send + Sync {
     fn begin_pass(&self) {}
 
     /// `None` refuses the source: nothing is drawn.
+    ///
+    /// `fonts` includes the `@font-face` fonts of the page. usvg parses the SVG and
+    /// COLR glyphs of a font by itself, without this parser and with resolvers that
+    /// open local files, so a host with limits should bring its own fonts, see
+    /// [`SvgFontResolver`](crate::SvgFontResolver).
     fn parse(
         &self,
         source: &[u8],

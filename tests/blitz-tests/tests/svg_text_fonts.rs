@@ -1,8 +1,11 @@
 //! SVG `<text>` selects its fonts from the document's `FontContext`, like HTML text.
 
-use blitz_dom::{DocumentConfig, build_single_font_ctx};
+use blitz_dom::{
+    BULLET_FONT, DocumentConfig, FontContext, SvgFontResolver, build_font_ctx,
+    build_single_font_ctx,
+};
 use blitz_html::{HtmlDocument, HtmlProvider};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 const FONT: &[u8] = include_bytes!("../../../examples/todomvc/assets/DejaVuSans.woff2");
 
@@ -48,4 +51,24 @@ fn svg_text_uses_the_document_fonts() {
         (svg_width - html_width).abs() < 1.0,
         "SVG text is {svg_width}px wide, HTML text {html_width}px"
     );
+}
+
+#[test]
+fn text_goes_on_to_the_next_font_when_one_is_not_usable() {
+    let width = |fonts: FontContext, usable: fn(&[u8], u32) -> bool| {
+        let fonts = Mutex::new(fonts);
+        let resolvers = usvg::Resolvers {
+            font: &SvgFontResolver::filtered(&fonts, usable),
+            ..Default::default()
+        };
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg'><text y='99' font-size='99'>\u{2022}</text></svg>";
+        let tree = usvg::Tree::from_str(svg, &usvg::Options::default(), &resolvers).unwrap();
+        text_width(tree.root())
+    };
+    let both = || build_font_ctx([BULLET_FONT, FONT]);
+    let second = width(build_single_font_ctx(FONT), |_, _| true);
+    assert!(second.is_some());
+    assert_ne!(width(both(), |_, _| true), second);
+    assert_eq!(width(both(), |font, _| font != BULLET_FONT), second);
+    assert_eq!(width(both(), |_, _| false), None);
 }

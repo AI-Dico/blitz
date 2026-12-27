@@ -290,6 +290,11 @@ fn paint_cost_uses_device_pixels() {
         let mut doc = load(&html, with_cost(cost));
         assert_eq!(red_paths(&mut doc), expected, "scale={scale} cost={cost}");
     }
+    // Four times 16 MiB: the cost follows the area.
+    let html = format!(
+        "<style>svg {{ position:absolute; top:0; left:0; transform-origin:0 0; transform:scale(256) }}</style>{SVG}{SVG}"
+    );
+    assert_eq!(red_paths(&mut load(&html, with_cost(16 << 20))), 1);
 }
 
 fn check_reparse(config: impl Fn() -> DocumentConfig, value: &str) {
