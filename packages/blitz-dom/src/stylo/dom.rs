@@ -298,7 +298,9 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Lang(_) => false,
             NonTSPseudoClass::CustomState(_) => false,
             NonTSPseudoClass::Link => self.element_state().contains(ElementState::UNVISITED),
-            NonTSPseudoClass::PlaceholderShown => false,
+            NonTSPseudoClass::PlaceholderShown => self
+                .element_state()
+                .contains(ElementState::PLACEHOLDER_SHOWN),
             NonTSPseudoClass::ReadWrite => false,
             NonTSPseudoClass::ReadOnly => false,
             NonTSPseudoClass::MozTableBorderNonzero => false,
@@ -557,7 +559,16 @@ impl<'a> TElement for BlitzNode<'a> {
 
     unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
         // SAFETY: stylo traversal has exclusive access to nodes
-        unsafe { self.stylo_element_data().ensure_init() }
+        let mut data = unsafe { self.stylo_element_data().ensure_init() };
+        // A restyle can change only the lazy ::placeholder, outside the primary style diff.
+        if self
+            .element_data()
+            .and_then(|el| el.text_input_data())
+            .is_some_and(|input| input.placeholder.is_some())
+        {
+            data.damage.insert(crate::layout::damage::ALL_DAMAGE);
+        }
+        data
     }
 
     unsafe fn clear_data(&self) {

@@ -61,7 +61,7 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
-use style::selector_parser::{ServoElementSnapshot, SnapshotFlags};
+use style::selector_parser::{PseudoElement, ServoElementSnapshot, SnapshotFlags};
 use style::servo_arc::Arc as ServoArc;
 use style::values::GenericAtomIdent;
 use style::values::computed::UserSelect;
@@ -72,7 +72,7 @@ use style::{
     selector_parser::SnapshotMap,
     shared_lock::{SharedRwLock, StylesheetGuards},
     stylesheets::{AllowImportRules, DocumentStyleSheet, Origin, Stylesheet, StylesheetInDocument},
-    stylist::Stylist,
+    stylist::{RuleInclusion, Stylist},
 };
 use style_dom::ElementState;
 use stylo_taffy::CopyStyleGetters;
@@ -752,6 +752,58 @@ impl BaseDocument {
         &self.stylist
     }
 
+    /// The style of a pseudo-element that Stylo cascades lazily, such as `::placeholder` or
+    /// `::marker`, of the element `node_id`: the rules that target it applied over what it
+    /// inherits from the element, or only what it inherits when no rule targets it. `None` when
+    /// the element has no style yet, and for a pseudo-element that is cascaded eagerly, such as
+    /// `::before`, whose style is the element's `before` or `after` node's.
+    pub fn lazy_pseudo_style(
+        &self,
+        node_id: NodeId,
+        pseudo: &PseudoElement,
+    ) -> Option<ServoArc<ComputedValues>> {
+        if !pseudo.is_lazy() {
+            return None;
+        }
+        let node = self.get_node(node_id)?;
+        let originating = node.primary_styles()?;
+        let guard = self.guard.read();
+        let guards = StylesheetGuards::same(&guard);
+        let mut style = self.stylist.lazily_compute_pseudo_element_style(
+            &guards,
+            BlitzNode(node),
+            pseudo,
+            RuleInclusion::All,
+            &originating,
+            false,
+            None,
+        )?;
+        // Stylo excludes line-height from ::placeholder. For the hint's line boxes
+        // cascade that property as text-control content, reusing the matched rules.
+        if *pseudo == PseudoElement::Placeholder
+            && style.rules.as_ref().is_some_and(|rules| {
+                use style::properties::{LonghandId, PropertyDeclarationId};
+                rules.self_and_ancestors().any(|rule| {
+                    rule.style_source().is_some_and(|source| {
+                        source
+                            .read(&guard)
+                            .contains(PropertyDeclarationId::Longhand(LonghandId::LineHeight))
+                    })
+                })
+            })
+        {
+            let inner = self.stylist.compute_pseudo_element_style_with_inputs(
+                style::context::CascadeInputs::new_from_style(&style),
+                &PseudoElement::ServoTextControlInnerEditor,
+                &guards,
+                Some(&originating),
+                Some(BlitzNode(node)),
+            );
+            ServoArc::make_mut(&mut style).mutate_font().line_height = inner.clone_line_height();
+        }
+        Some(style)
+    }
+
     pub fn tree(&self) -> &NodeTree {
         &self.nodes
     }
@@ -906,7 +958,13 @@ impl BaseDocument {
     /// Events generated in the process (focus, input, click, ...) are queued with
     /// [`queue_event`](Self::queue_event).
     pub fn handle_dom_event(&mut self, event: &mut DomEvent, default_prevented: bool) {
-        handle_dom_event(self, event, default_prevented)
+        handle_dom_event(self, event, default_prevented);
+        if matches!(
+            event.data,
+            DomEventData::BeforeInput(_) | DomEventData::Ime(_)
+        ) {
+            self.sync_placeholder(event.target);
+        }
     }
 
     /// Queue an event to be dispatched by an [`EventDriver`](crate::EventDriver).
@@ -1570,6 +1628,12 @@ impl BaseDocument {
             element.input_children = input_children.iter().map(|&i| new_children[i]).collect();
         }
         self.nodes[new_node_id].children = new_children;
+        if self.nodes[new_node_id]
+            .element_data()
+            .is_some_and(|el| el.text_input_data().is_some())
+        {
+            self.sync_placeholder(new_node_id);
+        }
 
         new_node_id
     }
@@ -3529,6 +3593,42 @@ impl BaseDocument {
         self.find_element_by_tag_name(&local_name!("title"))
     }
 
+    /// Before the first layout the value comes from markup. After that, preedit
+    /// text also displaces the hint, even in a masked editor.
+    pub(crate) fn sync_placeholder(&mut self, id: NodeId) {
+        let Some(node) = self.nodes.get(id) else {
+            return;
+        };
+        let Some(element) = node.element_data() else {
+            return;
+        };
+        let state = ElementState::PLACEHOLDER_SHOWN;
+        let shown = element.placeholder_shown(|| node.text_content().is_empty());
+        if shown == element.element_state.contains(state) {
+            return;
+        }
+        let styled = node.flags.is_in_document() && node.primary_styles().is_some();
+        if styled && self.style_depends_on_state(state) {
+            self.snapshot_node_state_only(id);
+        }
+        let node = &mut self.nodes[id];
+        let element = node.element_data_mut().unwrap();
+        element.element_state.set(state, shown);
+        if let Some(input) = element.text_input_data_mut() {
+            if shown {
+                input.scroll_offset = 0.0;
+            } else {
+                input.placeholder = None;
+            }
+        }
+        if styled {
+            if shown {
+                node.insert_damage(ALL_DAMAGE);
+            }
+            node.mark_ancestors_dirty();
+        }
+    }
+
     pub fn with_text_input(
         &mut self,
         node_id: NodeId,
@@ -3543,6 +3643,8 @@ impl BaseDocument {
             .and_then(|el| el.text_input_data_mut())
         {
             let previous = text_input.selection_endpoints();
+            let was_composing = text_input.editor.is_composing();
+            let old_len = text_input.editor.raw_text().len();
             {
                 let mut font_ctx = self.font_ctx.lock().unwrap();
                 let driver = text_input
@@ -3550,9 +3652,16 @@ impl BaseDocument {
                     .driver(&mut font_ctx, &mut self.layout_ctx);
                 cb(driver);
             }
+            if !was_composing
+                && !text_input.editor.is_composing()
+                && text_input.editor.raw_text().len() != old_len
+            {
+                text_input.dirty_value = true;
+            }
             if text_input.selection_endpoints() != previous {
                 self.queue_selectionchange(node_id, self.frame_time());
             }
+            self.sync_placeholder(node_id);
         }
     }
 

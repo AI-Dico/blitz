@@ -120,12 +120,16 @@ impl BaseDocument {
                 } else {
                     element.attr(local_name!("value")).unwrap_or("").to_string()
                 };
-                if input.editor.raw_text() != value {
-                    let input = self.nodes[id]
-                        .element_data_mut()
-                        .unwrap()
-                        .text_input_data_mut()
-                        .unwrap();
+                // A password can show preedit bullets even when its value is still empty.
+                let reset_value = input.editor.raw_text() != value;
+                let reset_composition = self.reset_ime_composition(id);
+                let input = self.nodes[id]
+                    .element_data_mut()
+                    .unwrap()
+                    .text_input_data_mut()
+                    .unwrap();
+                input.dirty_value = false;
+                if reset_composition || reset_value {
                     let previous = input.selection_endpoints();
                     input.set_text(
                         &mut self.font_ctx.lock().unwrap(),
@@ -139,6 +143,7 @@ impl BaseDocument {
                         self.focused_input_committed_value = Some(value);
                     }
                     self.clamp_text_input_scroll(id);
+                    self.sync_placeholder(id);
                     changed = true;
                 }
             } else if let Some(checked) = element.checkbox_input_checked() {

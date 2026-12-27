@@ -500,6 +500,9 @@ impl ElementData {
 
         data.flush_required_state();
         data.flush_open_state();
+        if data.placeholder_shown(|| true) {
+            data.element_state.insert(ElementState::PLACEHOLDER_SHOWN);
+        }
 
         data
     }
@@ -663,11 +666,56 @@ impl ElementData {
         }
     }
 
+    /// Missing and invalid input types default to Text. Number also supports a placeholder.
+    pub(crate) fn is_text_input(&self) -> bool {
+        self.name.local == local_name!("input")
+            && self.attr(local_name!("type")).is_none_or(|kind| {
+                ![
+                    "hidden",
+                    "date",
+                    "month",
+                    "week",
+                    "time",
+                    "datetime-local",
+                    "range",
+                    "color",
+                    "checkbox",
+                    "radio",
+                    "file",
+                    "submit",
+                    "image",
+                    "reset",
+                    "button",
+                ]
+                .iter()
+                .any(|other| kind.eq_ignore_ascii_case(other))
+            })
+    }
+
     pub fn text_input_data(&self) -> Option<&TextInputData> {
         match &self.special_data {
             SpecialElementData::TextInput(data) => Some(data),
             _ => None,
         }
+    }
+
+    pub(crate) fn placeholder_shown(&self, textarea_empty: impl FnOnce() -> bool) -> bool {
+        if !matches!(
+            self.name.local,
+            local_name!("input") | local_name!("textarea")
+        ) {
+            return false;
+        }
+        if let Some(input) = self.text_input_data() {
+            return input.editor.displayed_text().is_empty()
+                && self.has_attr(local_name!("placeholder"));
+        }
+        self.has_attr(local_name!("placeholder"))
+            && if self.name.local == local_name!("textarea") {
+                textarea_empty()
+            } else {
+                self.is_text_input() && self.attr(local_name!("value")).is_none_or(str::is_empty)
+            }
     }
 
     pub fn text_input_data_mut(&mut self) -> Option<&mut TextInputData> {

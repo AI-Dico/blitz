@@ -88,6 +88,7 @@ mod paint_tree_incremental;
 mod password_masking;
 mod pending_images;
 mod physical_cssom_size;
+mod placeholder;
 mod pointer_capture;
 mod pointer_events;
 mod pointer_focus;

@@ -9,6 +9,8 @@ use keyboard_types::{Key, Modifiers, NamedKey};
 use parley::{FontContext, LayoutContext};
 use parley_web::TextEditor;
 use std::range::Range;
+use style::properties::ComputedValues;
+use style::servo_arc::Arc as ServoArc;
 
 use crate::text::parley::TextBrush;
 use crate::util::ACTION_MOD;
@@ -31,9 +33,18 @@ pub(crate) struct TextSelectionEndpoints {
     focus: usize,
 }
 
+/// A separate layout so the hint never enters the value, selection or password mask.
+pub struct TextInputPlaceholder {
+    pub editor: Box<TextEditor<TextBrush>>,
+    pub style: ServoArc<ComputedValues>,
+}
+
 pub struct TextInputData {
     /// The editor holding the input's value, selection and text layout
     pub editor: Box<TextEditor<TextBrush>>,
+    pub placeholder: Option<TextInputPlaceholder>,
+    /// A textarea follows changes to its child text until its value has been edited.
+    pub(crate) dirty_value: bool,
     wrap_width: Option<f32>,
     /// Whether the input is a singleline or multiline input
     pub is_multiline: bool,
@@ -49,10 +60,13 @@ pub struct TextInputData {
     pub content_box_subpixel_offset: taffy::Point<f32>,
 }
 
-// FIXME: Implement Clone for PlainEditor
 impl Clone for TextInputData {
     fn clone(&self) -> Self {
-        TextInputData::new(self.is_multiline)
+        // Cloning copies the live value, not the composition or the old layout.
+        let mut copy = TextInputData::new(self.is_multiline);
+        copy.editor.set_text(&self.editor.text());
+        copy.dirty_value = self.dirty_value;
+        copy
     }
 }
 
@@ -61,6 +75,8 @@ impl TextInputData {
         let editor = Box::new(TextEditor::new(16.0));
         Self {
             editor,
+            placeholder: None,
+            dirty_value: false,
             wrap_width: None,
             is_multiline,
             scroll_offset: 0.0,
@@ -115,16 +131,33 @@ impl TextInputData {
 
     pub(crate) fn set_scale(&mut self, scale: f32) {
         self.editor.set_scale(scale);
+        if let Some(placeholder) = &mut self.placeholder {
+            placeholder.editor.set_scale(scale);
+        }
         if let Some(width) = self.wrap_width {
-            self.editor.set_width(Some(width * scale));
+            self.set_wrap_width(Some(width));
         }
     }
 
     /// Sets the editor's wrap width in CSS pixels.
     pub(crate) fn set_wrap_width(&mut self, width: Option<f32>) {
         self.wrap_width = width;
-        self.editor
-            .set_width(width.map(|width| width * self.editor.scale()));
+        let width = width.map(|width| width * self.editor.scale());
+        self.editor.set_width(width);
+        if let Some(placeholder) = &mut self.placeholder {
+            placeholder.editor.set_width(width);
+        }
+    }
+
+    pub(crate) fn refresh_layout(
+        &mut self,
+        fonts: &mut FontContext,
+        layout: &mut LayoutContext<TextBrush>,
+    ) {
+        self.editor.refresh_layout(fonts, layout);
+        if let Some(placeholder) = &mut self.placeholder {
+            placeholder.editor.refresh_layout(fonts, layout);
+        }
     }
 
     /// Returns the CSS-pixel offset that centers a single line in the content box.
@@ -208,6 +241,10 @@ impl TextInputData {
     /// `content_box_width` and `content_box_height` are the dimensions of the input's content
     /// box in CSS (unscaled) pixels.
     pub fn clamp_scroll_offset(&mut self, content_box_width: f32, content_box_height: f32) {
+        if self.editor.displayed_text().is_empty() {
+            self.scroll_offset = 0.0;
+            return;
+        }
         let Some(size) = self.metrics() else {
             return;
         };
@@ -369,6 +406,7 @@ impl TextInputData {
                 driver.delete_selection();
             }
         }
+        self.dirty_value = true;
         Some(GeneratedTextInputEvent::Input)
     }
 

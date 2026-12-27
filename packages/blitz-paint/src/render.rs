@@ -1122,41 +1122,78 @@ impl ElementCx<'_, '_> {
                         AntiAliasing::Enabled,
                     );
                 }
-                if input_data.editor.selection_is_collapsed()
-                    && let Some(cursor) = input_data.editor.cursor_geometry(1.5)
-                {
-                    let color = self.style.get_inherited_text().color;
-                    let caret_color = match &self.style.get_inherited_ui().caret_color.0 {
-                        ColorOrAuto::Auto => color,
-                        ColorOrAuto::Color(caret_color) => caret_color.resolve_to_absolute(&color),
-                    };
-
-                    scene.fill(
-                        Fill::NonZero,
-                        transform,
-                        caret_color.as_srgb_color(),
-                        None,
-                        &convert_rect(&cursor),
-                        AntiAliasing::Enabled,
-                    );
-                };
             }
 
-            // Render text
-            let mut draw_text_context = self.context.draw_text_context.borrow_mut();
-            crate::text::stroke_text(
-                scene,
-                input_data.editor.try_layout().unwrap().lines(),
-                self.context.dom,
-                transform,
-                TextPaintOptions {
-                    scale: self.scale,
-                    brush_override: None,
-                    hint: self.visual_zoom == 1.0,
-                },
-                self.node.id,
-                &mut draw_text_context,
-            );
+            let placeholder = input_data
+                .placeholder
+                .as_ref()
+                .filter(|_| input_data.editor.displayed_text().is_empty());
+            let (layout, brush_override) = match placeholder {
+                Some(placeholder) => (
+                    placeholder.editor.try_layout(),
+                    Some(
+                        placeholder
+                            .style
+                            .get_inherited_text()
+                            .color
+                            .as_srgb_color()
+                            .multiply_alpha(placeholder.style.get_effects().opacity),
+                    ),
+                ),
+                None => (input_data.editor.try_layout(), None),
+            };
+            if let Some(layout) = layout {
+                // A hint may have a different line height from the caret.
+                let transform = if placeholder.is_some() && !input_data.is_multiline {
+                    let center =
+                        (self.frame.content_box().height() - f64::from(layout.height())) / 2.0;
+                    transform * Affine::translate((0.0, center - y_offset * self.scale))
+                } else {
+                    transform
+                };
+                let mut draw_text_context = self.context.draw_text_context.borrow_mut();
+                crate::text::stroke_text(
+                    scene,
+                    layout.lines(),
+                    self.context.dom,
+                    transform,
+                    TextPaintOptions {
+                        scale: self.scale,
+                        brush_override,
+                        hint: self.visual_zoom == 1.0,
+                    },
+                    self.node.id,
+                    &mut draw_text_context,
+                );
+            }
+
+            // Paint the actual editor's caret over the hint.
+            if self.node.is_focussed()
+                && input_data.editor.selection_is_collapsed()
+                && let Some(cursor) = input_data.editor.cursor_geometry(1.5)
+            {
+                let color = self.style.get_inherited_text().color;
+                let caret_color = match &self.style.get_inherited_ui().caret_color.0 {
+                    ColorOrAuto::Auto => color,
+                    ColorOrAuto::Color(caret_color) => caret_color.resolve_to_absolute(&color),
+                };
+
+                // At an empty right-aligned line's start Parley places the caret outside the clip.
+                let mut cursor = convert_rect(&cursor);
+                let right = self.frame.content_box().width();
+                if input_data.editor.displayed_text().is_empty() && cursor.x1 > right {
+                    cursor.x0 = right - cursor.width();
+                    cursor.x1 = right;
+                }
+                scene.fill(
+                    Fill::NonZero,
+                    transform,
+                    caret_color.as_srgb_color(),
+                    None,
+                    &cursor,
+                    AntiAliasing::Enabled,
+                );
+            }
         }
     }
 
