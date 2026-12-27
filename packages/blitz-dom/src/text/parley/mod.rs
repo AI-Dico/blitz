@@ -16,10 +16,15 @@ pub use parley_web::text_overflow::{Cut as TextOverflowCut, TextOverflowLayout};
 pub struct TextBrush {
     /// The node id for the span
     pub id: NodeId,
+    /// A style-only pseudo. Geometry, selection and DOM queries always use `id`.
+    pub first_letter: Option<NodeId>,
 }
 
 impl TextBrush {
     pub(crate) fn from_id(id: NodeId) -> Self {
-        Self { id }
+        Self {
+            id,
+            first_letter: None,
+        }
     }
 }

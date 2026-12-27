@@ -7,7 +7,9 @@ use markup5ever::{QualName, local_name, ns};
 use parley::StyleProperty;
 use style::{
     computed_values::position::T as PositionProperty,
+    context::CascadeInputs,
     data::ElementData as StyloElementData,
+    selector_parser::PseudoElement,
     shared_lock::StylesheetGuards,
     values::{
         computed::{Content, ContentItem, Display, Float},
@@ -405,8 +407,39 @@ pub(crate) fn collect_layout_children(
     doc: &mut BaseDocument,
     container_node_id: NodeId,
     out: &mut LayoutChildren,
-) {
-    collect_layout_children_with_wrap(doc, container_node_id, out, None)
+) -> Option<NodeId> {
+    collect_layout_children_with_wrap(doc, container_node_id, out, None);
+    let root = &doc.nodes[container_node_id];
+    (!root.flags.is_inline_root() && letter_layout(root).is_some()).then_some(container_node_id)
+}
+
+fn in_flow(node: &Node) -> bool {
+    node.primary_styles().is_none_or(|s| {
+        !s.clone_position().is_absolutely_positioned() && !s.clone_float().is_floating()
+    })
+}
+
+/// Pass the rule down the first in-flow block path. Rebuild the old recipient
+/// too, even if only its siblings or the enclosing rule changed.
+pub(crate) fn inherit_first_letter(child: &mut Node, pending: &mut Option<NodeId>) {
+    let mut parent = None;
+    if pending.is_some()
+        && let Some(d) = child.display_style()
+        && !d.is_none()
+        && in_flow(child)
+    {
+        parent = pending.take().filter(|_| {
+            child.is_anonymous() || (d.outside() == DisplayOutside::Block && is_block_container(d))
+        });
+    }
+    if parent.is_some() || letter_layout(child).is_some_and(|l| l.parent.is_some()) {
+        let el = child.element_data_mut().unwrap();
+        el.first_letter_layout
+            .get_or_insert_with(Default::default)
+            .parent = parent;
+        child.insert_damage(ALL_DAMAGE);
+        child.invalidate_layout_cache();
+    }
 }
 
 fn reset_construction(node: &mut Node) {
@@ -423,6 +456,12 @@ impl BaseDocument {
     // A flattened element isn't visited by resolve_layout_children_recursive.
     // Retire its old box here, before its children acquire new layout parents.
     pub(crate) fn discard_layout_box(&mut self, id: NodeId) {
+        if let Some(el) = self.nodes[id].element_data_mut()
+            && el.first_letter_layout.take().is_some()
+            && let Some(letter) = el.first_letter.take()
+        {
+            self.remove_node_from_tree(letter);
+        }
         // Flattened rows and inline spans still participate. Hidden nodes can
         // already have lost their styles, even when they never owned a box.
         if self.nodes[id].display_style().is_none() || !self.nodes[id].has_boxes() {
@@ -473,6 +512,9 @@ fn collect_layout_children_with_wrap(
     reset_construction(&mut doc.nodes[container_node_id]);
 
     flush_pseudo_elements(doc, container_node_id);
+    // Not in flush_inline_pseudos_recursive: an embedded block may keep its
+    // layout and the letter style already cascaded on its span.
+    flush_first_letter(doc, container_node_id);
 
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
@@ -884,6 +926,122 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
     }
 }
 
+/// Only allocated on the first-line path of a matched rule.
+#[derive(Default)]
+pub(crate) struct FirstLetterLayout {
+    parent: Option<NodeId>,
+    pub target: Option<(NodeId, std::ops::Range<usize>, NodeId)>,
+}
+
+fn letter_layout(node: &Node) -> Option<&FirstLetterLayout> {
+    node.element_data()?.first_letter_layout.as_deref()
+}
+
+fn is_block_container(display: Display) -> bool {
+    matches!(
+        (display.outside(), display.inside()),
+        (
+            DisplayOutside::Block | DisplayOutside::TableCaption,
+            DisplayInside::Flow
+        ) | (_, DisplayInside::FlowRoot | DisplayInside::TableCell)
+    )
+}
+
+fn flush_first_letter(doc: &mut BaseDocument, id: NodeId) {
+    let node = &doc.nodes[id];
+    let Some(el) = node.element_data() else {
+        return;
+    };
+    let style = el
+        .stylo_element_data
+        .get()
+        .and_then(|d| d.styles.pseudos.get(&PseudoElement::FirstLetter).cloned());
+    if style.is_none() && el.first_letter_layout.is_none() {
+        return;
+    }
+    let style = style.filter(|_| {
+        node.display_style().is_some_and(is_block_container)
+            && !matches!(el.name.local.as_ref(), "input" | "textarea")
+    });
+    let existing = node.first_letter();
+    let inherited = letter_layout(node).and_then(|l| l.parent);
+    if let Some(style) = style {
+        let letter = existing.unwrap_or_else(|| {
+            let letter = doc.create_node(NodeData::AnonymousBlock(Box::new(ElementData::new(
+                DUMMY_NAME,
+                Vec::new(),
+            ))));
+            doc.nodes[letter].parent = Some(id);
+            doc.nodes[id].element_data_mut().unwrap().first_letter = Some(letter);
+            letter
+        });
+        doc.nodes[letter]
+            .stylo_element_data_mut()
+            .ensure_init_mut()
+            .styles
+            .primary = Some(style);
+    } else {
+        if let Some(letter) = existing {
+            doc.remove_node_from_tree(letter);
+            doc.nodes[id].element_data_mut().unwrap().first_letter = None;
+        }
+        if inherited.is_none() {
+            doc.nodes[id]
+                .element_data_mut()
+                .unwrap()
+                .first_letter_layout = None;
+            return;
+        }
+    }
+    doc.nodes[id]
+        .element_data_mut()
+        .unwrap()
+        .first_letter_layout
+        .get_or_insert_with(Default::default)
+        .target = None;
+}
+
+// Cascade outer to inner, starting with the actual span, not the block that matched.
+fn style_first_letter(
+    doc: &mut BaseDocument,
+    root: NodeId,
+    text: NodeId,
+    range: std::ops::Range<usize>,
+) {
+    let mut rules = Vec::new();
+    let mut current = Some(root);
+    while let Some(node) = current.map(|id| &doc.nodes[id]) {
+        rules.extend(node.first_letter());
+        current = letter_layout(node).and_then(|l| l.parent);
+    }
+    let parent = doc.nodes[text].parent.unwrap();
+    let mut style = doc.nodes[parent].primary_styles().unwrap().clone();
+    for &id in rules.iter().rev() {
+        let inputs = CascadeInputs::new_from_style(&doc.nodes[id].primary_styles().unwrap());
+        style = doc
+            .stylist
+            .compute_pseudo_element_style_with_inputs::<BlitzNode>(
+                inputs,
+                &PseudoElement::FirstLetter,
+                &StylesheetGuards::same(&doc.guard.read()),
+                Some(&style),
+                None,
+            );
+        doc.nodes[id]
+            .stylo_element_data_mut()
+            .ensure_init_mut()
+            .styles
+            .primary = Some(style.clone());
+    }
+    doc.nodes[root]
+        .element_data_mut()
+        .unwrap()
+        .first_letter_layout
+        .as_mut()
+        .unwrap()
+        .target = Some((text, range, rules[0]));
+}
+
 /// Whether the `display: contents` node `node_id` holds in-flow inline content and nothing
 /// block-level, looking through nested `display: contents` children and pseudo-elements.
 fn contents_holds_only_inlines(doc: &BaseDocument, node_id: NodeId) -> bool {
@@ -1128,6 +1286,8 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     layout_children: &mut ThinVec<NodeId>,
 ) {
     flush_inline_pseudos_recursive(doc, inline_context_root_node_id);
+    let mut first_letter =
+        letter_layout(&doc.nodes[inline_context_root_node_id]).map(|_| inline_context_root_node_id);
 
     iter_children_and_pseudos!(doc.nodes[inline_context_root_node_id], |child_id| {
         find_inline_layout_embedded_boxes_recursive(
@@ -1135,6 +1295,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
             inline_context_root_node_id,
             child_id,
             layout_children,
+            &mut first_letter,
         );
     });
 
@@ -1162,6 +1323,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         parent_id: NodeId,
         node_id: NodeId,
         layout_children: &mut ThinVec<NodeId>,
+        first_letter: &mut Option<NodeId>,
     ) {
         let node = &mut doc.nodes[node_id];
 
@@ -1184,9 +1346,17 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     (DisplayOutside::Inline, DisplayInside::Flow)
                         if !node.is_inline_box_element() =>
                     {
-                        (*tag != local_name!("br")).then_some(node_id)
+                        if *tag == local_name!("br") {
+                            *first_letter = None;
+                            None
+                        } else {
+                            Some(node_id)
+                        }
                     }
                     _ => {
+                        if first_letter.is_some() && in_flow(node) {
+                            *first_letter = None;
+                        }
                         layout_children.push(node_id);
                         return;
                     }
@@ -1200,12 +1370,32 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                             child_parent,
                             child_id,
                             layout_children,
+                            first_letter,
                         );
                     });
                 }
             }
             NodeData::Comment { .. } | NodeData::Text(_) => {
                 node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                if let Some(root) = *first_letter
+                    && let NodeData::Text(data) = &doc.nodes[node_id].data
+                {
+                    let text = &data.content;
+                    let prefix = &text[..text
+                        .find(|c: char| !c.is_whitespace())
+                        .unwrap_or(text.len())];
+                    if prefix.contains(['\r', '\n'])
+                        && doc.nodes[parent_id].primary_styles().is_some_and(|s| {
+                            stylo_to_parley::white_space_collapse(s.clone_white_space_collapse())
+                                != parley::WhiteSpaceCollapse::Collapse
+                        })
+                    {
+                        *first_letter = None;
+                    } else if let Some(range) = parley_web::first_letter(text) {
+                        *first_letter = None;
+                        style_first_letter(doc, root, node_id, range);
+                    }
+                }
             }
             NodeData::Document(_) => unreachable!(),
         }

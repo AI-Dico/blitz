@@ -129,6 +129,9 @@ pub struct ElementData {
     // Pseudo element nodes
     pub before: Option<NodeId>,
     pub after: Option<NodeId>,
+    /// Owned style-only node, never a child in the DOM or layout tree.
+    pub first_letter: Option<NodeId>,
+    pub(crate) first_letter_layout: Option<Box<crate::layout::construct::FirstLetterLayout>>,
 
     /// Detailed layout information from the most recent layout (currently
     /// grid track sizing information for grid containers only). Used by
@@ -343,8 +346,8 @@ impl Clone for ElementData {
             dirty_checkedness: self.dirty_checkedness,
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
-            // The alternative's glyphs refer to a generated pseudo not shared by the clone.
-            inline_layout_data: if self.is_html_img() {
+            // Glyphs referring to generated pseudos can't be shared by the clone.
+            inline_layout_data: if self.is_html_img() || self.first_letter_layout.is_some() {
                 None
             } else {
                 self.inline_layout_data.clone()
@@ -365,6 +368,8 @@ impl Clone for ElementData {
             may_have_animations: AtomicBool::new(false),
             before: None,
             after: None,
+            first_letter: None,
+            first_letter_layout: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
@@ -483,6 +488,8 @@ impl ElementData {
             may_have_animations: AtomicBool::new(false),
             before: None,
             after: None,
+            first_letter: None,
+            first_letter_layout: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,

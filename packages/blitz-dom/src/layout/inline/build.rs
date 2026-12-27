@@ -22,6 +22,7 @@ use crate::{
 use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
 
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
+type Letter<'a> = Option<&'a (NodeId, std::ops::Range<usize>, NodeId)>;
 
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
@@ -99,7 +100,11 @@ pub(crate) fn build_inline_layout_into(
     let boxes = &mut text_layout.boxes;
     boxes.clear();
 
-    build_inline_children(&mut builder, boxes, nodes, root_node);
+    let letter = root_node
+        .element_data()
+        .and_then(|el| el.first_letter_layout.as_ref())
+        .and_then(|l| l.target.as_ref());
+    build_inline_children(&mut builder, boxes, nodes, root_node, letter);
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
@@ -111,15 +116,16 @@ pub(crate) fn build_inline_layout_into(
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node: &crate::Node,
+        letter: Letter,
     ) {
         if let Some(before_id) = node.before() {
-            build_inline_layout_recursive(builder, boxes, nodes, before_id);
+            build_inline_layout_recursive(builder, boxes, nodes, before_id, letter);
         }
         for &child_id in node.children.iter() {
-            build_inline_layout_recursive(builder, boxes, nodes, child_id);
+            build_inline_layout_recursive(builder, boxes, nodes, child_id, letter);
         }
         if let Some(after_id) = node.after() {
-            build_inline_layout_recursive(builder, boxes, nodes, after_id);
+            build_inline_layout_recursive(builder, boxes, nodes, after_id, letter);
         }
     }
 
@@ -128,6 +134,7 @@ pub(crate) fn build_inline_layout_into(
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node_id: NodeId,
+        letter: Letter,
     ) {
         let node = &nodes[node_id];
 
@@ -169,7 +176,7 @@ pub(crate) fn build_inline_layout_into(
                         });
                         builder
                             .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, boxes, nodes, node);
+                        build_inline_children(builder, boxes, nodes, node, letter);
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
@@ -189,7 +196,7 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, boxes, nodes, node);
+                            build_inline_children(builder, boxes, nodes, node, letter);
                             builder.pop_span();
                         }
                     }
@@ -234,7 +241,24 @@ pub(crate) fn build_inline_layout_into(
                     }
                 };
             }
-            NodeData::Text(data) => builder.push_text(node_id.as_u64(), &data.content),
+            NodeData::Text(data) => {
+                if let Some((target, range, id)) = letter
+                    && *target == node_id
+                {
+                    let style = nodes[*id].primary_styles().unwrap();
+                    let mut span = stylo_to_parley::style(node.parent.unwrap(), &style);
+                    span.brush.first_letter = Some(*id);
+                    builder.push_text_with_first_letter(
+                        node_id.as_u64(),
+                        &data.content,
+                        range.clone(),
+                        span,
+                        stylo_to_parley::case_transform(&style),
+                    );
+                } else {
+                    builder.push_text(node_id.as_u64(), &data.content);
+                }
+            }
             NodeData::Comment { .. } => {
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }

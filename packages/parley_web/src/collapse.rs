@@ -113,6 +113,8 @@ pub(crate) struct Collapser {
     next_change: usize,
     /// The last style given a wrapping copy by [`Self::wrappable_style`], and that copy.
     wrappable_style: Option<(u16, u16)>,
+    /// A style override in transformed node offsets. Never splits mapping units.
+    pub(crate) first_letter: Option<(std::ops::Range<usize>, u16)>,
 }
 
 impl Collapser {
@@ -304,6 +306,13 @@ impl Collapser {
             self.map.push(UnitKind::Variable, source, self.text.len());
             return;
         }
+        let style = match &self.first_letter {
+            Some((letter, index)) if letter.contains(&pos) => SpanStyle {
+                style: *index,
+                parent: Some(style.style),
+            },
+            _ => style,
+        };
         let kept_unit = self.map.push(UnitKind::KeptSpace, source, self.text.len());
         self.pending = Some(PendingWhiteSpace {
             kept_unit,
@@ -419,19 +428,26 @@ impl Collapser {
             }
         }
         self.next_change = next;
-        self.push_out(runs, style, &text[range]);
-    }
-
-    fn push_out(
-        &mut self,
-        runs: &mut StyleRunBuilder<'_, impl Brush>,
-        style: SpanStyle,
-        text: &str,
-    ) {
-        let start = self.text.len();
-        self.text.push_str(text);
-        runs.push_style_run(style.style, start..self.text.len());
-        self.ends_with_break = text.ends_with(is_segment_break);
+        self.text.push_str(&text[range]);
+        self.ends_with_break = text[range].ends_with(is_segment_break);
+        // Collapsed white space inside the letter splits it over several commits.
+        let (from, to, index) = match &self.first_letter {
+            Some((letter, index)) => (
+                letter.start.clamp(start, range.end),
+                letter.end.clamp(start, range.end),
+                *index,
+            ),
+            None => (start, start, style.style),
+        };
+        for (index, part) in [
+            (style.style, start..from),
+            (index, from..to),
+            (style.style, to..range.end),
+        ] {
+            if !part.is_empty() {
+                runs.push_style_run(index, layout(part.start)..layout(part.end));
+            }
+        }
     }
 }
 

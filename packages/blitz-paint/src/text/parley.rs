@@ -32,51 +32,72 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     inline_root_id: NodeId,
     scale: f64,
 ) {
+    let mut fill = |node_id, color, rect: Rect| {
+        scene.fill(
+            Fill::NonZero,
+            transform * Affine::translate(inline_offset(doc, node_id, inline_root_id, scale)),
+            color,
+            None,
+            &rect,
+            AntiAliasing::Enabled,
+        );
+    };
     for line in lines {
+        let mut pending: Option<(NodeId, Color, Rect)> = None;
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
 
-            let Some(node) = doc.get_node(glyph_run.style().brush.id) else {
+            let brush = glyph_run.style().brush;
+            let Some(node) = doc.get_node(brush.id) else {
                 continue;
             };
             let node = node.inline_text_owner();
             let node_id = node.id;
-            if node_id == inline_root_id {
-                continue;
+            // Layer the letter over its span, using the span's sticky offset for both.
+            let span = (node_id != inline_root_id).then_some(node);
+            let letter = brush.first_letter.and_then(|id| doc.get_node(id));
+            for node in span.into_iter().chain(letter) {
+                let Some(styles) = node.primary_styles() else {
+                    continue;
+                };
+
+                let current_color = styles.clone_color();
+                let bg_color = styles
+                    .get_background()
+                    .background_color
+                    .resolve_to_absolute(&current_color)
+                    .as_srgb_color();
+                if bg_color == Color::TRANSPARENT {
+                    continue;
+                }
+
+                let metrics = glyph_run.run().font_metrics();
+                let x = glyph_run.offset() as f64;
+                let w = glyph_run.advance() as f64;
+                let baseline = glyph_run.baseline() as f64;
+                let y0 = baseline - metrics.ascent as f64;
+                let y1 = baseline + metrics.descent as f64;
+                let rect = Rect::new(x, y0, x + w, y1);
+
+                // A split at a fractional x must not leave an antialiasing seam
+                // through a continuous background on the containing span.
+                if let Some((id, color, prev)) = &mut pending
+                    && *id == node_id
+                    && *color == bg_color
+                    && prev.x1 == rect.x0
+                    && prev.y0 == rect.y0
+                    && prev.y1 == rect.y1
+                {
+                    prev.x1 = rect.x1;
+                } else if let Some((id, color, rect)) = pending.replace((node_id, bg_color, rect)) {
+                    fill(id, color, rect);
+                }
             }
-
-            let Some(styles) = node.primary_styles() else {
-                continue;
-            };
-
-            let current_color = styles.clone_color();
-            let bg_color = styles
-                .get_background()
-                .background_color
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            if bg_color == Color::TRANSPARENT {
-                continue;
-            }
-
-            let metrics = glyph_run.run().font_metrics();
-            let x = glyph_run.offset() as f64;
-            let w = glyph_run.advance() as f64;
-            let baseline = glyph_run.baseline() as f64;
-            let y0 = baseline - metrics.ascent as f64;
-            let y1 = baseline + metrics.descent as f64;
-            let rect = Rect::new(x, y0, x + w, y1);
-
-            scene.fill(
-                Fill::NonZero,
-                transform * Affine::translate(inline_offset(doc, node_id, inline_root_id, scale)),
-                bg_color,
-                None,
-                &rect,
-                AntiAliasing::Enabled,
-            );
+        }
+        if let Some((id, color, rect)) = pending {
+            fill(id, color, rect);
         }
     }
 }
@@ -231,6 +252,7 @@ pub(crate) fn stroke_text<'a>(
             // (inline root -> run node), keep the shared prefix already on the stack,
             // pop the rest, and resolve styles only for the newly-descended nodes.
             path_scratch.clear();
+            path_scratch.extend(style.brush.first_letter);
             let run_node_id = doc
                 .get_node(style.brush.id)
                 .map_or(style.brush.id, |node| node.inline_text_owner().id);

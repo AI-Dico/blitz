@@ -243,6 +243,12 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
             recalc_style_at(self, context, el, &mut data, note_child);
 
+            // A rule can compute identically on the block yet override an
+            // inherited value when we cascade it again on the letter's span.
+            if el.first_letter().is_some() {
+                data.damage.insert(crate::layout::damage::ALL_DAMAGE);
+            }
+
             if was_displayed && data.styles.is_display_none() {
                 self.newly_hidden_nodes.lock().unwrap().push(el.id);
             }

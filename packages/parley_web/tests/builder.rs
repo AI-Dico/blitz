@@ -158,3 +158,40 @@ fn capitalize_restarts_after_inline_boxes() {
     assert_eq!(map.layout_range(2), Some(Range::from(2..5)));
     assert_eq!(layout.inline_boxes().len(), 1);
 }
+
+#[test]
+fn first_letter_override_preserves_later_changes() {
+    let uppercase = CaseTransform::new(
+        TextTransform {
+            case: TextCase::Uppercase,
+            ..TextTransform::NONE
+        },
+        WhiteSpaceCollapse::Collapse,
+        "",
+    );
+    let (text, _, map) = build(uppercase, |b| {
+        b.push_text_with_first_letter(
+            1,
+            "  aß  z",
+            2..3,
+            normal(),
+            CaseTransform::new(
+                TextTransform {
+                    full_width: true,
+                    ..TextTransform::NONE
+                },
+                WhiteSpaceCollapse::Collapse,
+                "",
+            ),
+        );
+        b.push_text(2, " tail");
+    });
+    assert_eq!(text, "ａSS Z TAIL");
+    assert_eq!(map.layout_offset(1, 3), Some(3));
+    assert_eq!(map.layout_offset(1, 4), Some(5));
+    assert_eq!(map.layout_offset(2, 0), Some(7));
+    assert_eq!(
+        map.source_position(3, parley_web::Affinity::Downstream),
+        Some((1, 3))
+    );
+}

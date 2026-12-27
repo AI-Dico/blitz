@@ -7,7 +7,7 @@ use parley::{
 };
 
 use crate::collapse::{Collapser, SpanStyle, WhiteSpace};
-use crate::{CaseTransform, TextOffsetMap, TextTransformer};
+use crate::{CaseTransform, TextChange, TextOffsetMap, TextTransformer};
 
 /// Buffers an [`InlineBuilder`] reuses between inline formatting contexts. Keep one around and
 /// pass it to each [`InlineBuilder::new`] to avoid reallocating them for every context.
@@ -161,6 +161,74 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             changes,
             white_space,
         );
+    }
+
+    /// Pushes one text node with a separate style for its first letter. `range` is a
+    /// byte range in `source`, not in the transformed layout text, that starts and ends with
+    /// text that isn't white space.
+    pub fn push_text_with_first_letter(
+        &mut self,
+        node: u64,
+        source: &str,
+        range: std::ops::Range<usize>,
+        style: TextStyle<'_, '_, B>,
+        transform: CaseTransform,
+    ) {
+        let parent = self.current_style();
+        let span = self.scratch.spans.last().unwrap();
+        let letter = self.runs.push_style(style, Some(parent.style));
+        // Transform the entire node so the suffix keeps its word and casing context.
+        let (text, changes) = self.scratch.transformer.transform(
+            source,
+            &span.transform,
+            self.collapser.text(),
+            self.collapser.has_pending_whitespace(),
+        );
+        let offset = |at| {
+            changes
+                .iter()
+                .take_while(|c| c.source.end <= at)
+                .last()
+                .map_or(at, |c| c.text.end + (at - c.source.end))
+        };
+        let mut styled = offset(range.start)..offset(range.end);
+        let (mut replaced, mut adjusted);
+        let (text, changes) = if transform == span.transform {
+            (text, changes)
+        } else {
+            let mut transformer = TextTransformer::default();
+            let (unit, edits) =
+                transformer.transform(&source[range.clone()], &transform, "", false);
+            replaced = text.to_owned();
+            replaced.replace_range(styled.clone(), unit);
+            adjusted = changes.to_vec();
+            let start = adjusted.partition_point(|c| c.source.end <= range.start);
+            let end = adjusted.partition_point(|c| c.source.start < range.end);
+            for change in &mut adjusted[end..] {
+                change.text.start = change.text.start - styled.len() + unit.len();
+                change.text.end = change.text.end - styled.len() + unit.len();
+            }
+            adjusted.splice(
+                start..end,
+                edits.iter().map(|c| TextChange {
+                    source: (range.start + c.source.start..range.start + c.source.end).into(),
+                    text: (styled.start + c.text.start..styled.start + c.text.end).into(),
+                }),
+            );
+            styled.end = styled.start + unit.len();
+            (replaced.as_str(), adjusted.as_slice())
+        };
+        self.collapser.first_letter = Some((styled, letter));
+        self.collapser.push_text(
+            &mut self.runs,
+            parent,
+            node,
+            source,
+            text,
+            changes,
+            span.white_space,
+        );
+        self.collapser.first_letter = None;
     }
 
     /// Pushes text generated for `node` (e.g. a list marker), which has no source offsets and

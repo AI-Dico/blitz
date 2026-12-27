@@ -29,6 +29,7 @@ use crate::{
         construct::{
             ConstructionTask, ConstructionTaskData, ConstructionTaskResult,
             ConstructionTaskResultData, LayoutChildren, collect_layout_children,
+            inherit_first_letter,
         },
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         inline::build_inline_layout_into,
@@ -323,12 +324,13 @@ impl BaseDocument {
                 }
 
                 let mut collected = LayoutChildren::default();
-                collect_layout_children(doc, node_id, &mut collected);
+                let mut first_letter = collect_layout_children(doc, node_id, &mut collected);
                 let layout_children = collected.children;
                 doc.nodes[node_id].anonymous_blocks = collected.anonymous_blocks;
 
                 // Recurse into newly collected layout children
                 for child_id in layout_children.iter().copied() {
+                    inherit_first_letter(&mut doc.nodes[child_id], &mut first_letter);
                     resolve_layout_children_recursive(doc, child_id);
                     doc.nodes[child_id].layout_parent.set(Some(node_id));
                     if let Some(mut data) = doc.nodes[child_id]
