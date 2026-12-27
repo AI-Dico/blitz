@@ -424,6 +424,9 @@ pub struct BaseDocument {
     #[cfg(feature = "custom-widget")]
     pub(crate) pending_resource_deallocations: Vec<anyrender::ResourceId>,
 
+    #[cfg(feature = "svg")]
+    pub(crate) svg_parser: Option<Arc<dyn crate::SvgParser>>,
+
     /// Cache of loaded images, keyed by URL. Allows reusing images across multiple
     /// elements without re-fetching from the network.
     pub(crate) image_cache: HashMap<String, ImageData>,
@@ -616,6 +619,8 @@ impl BaseDocument {
 
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
+            #[cfg(feature = "svg")]
+            svg_parser: config.svg_parser,
             image_cache: HashMap::new(),
             pending_images: HashMap::new(),
             pending_style_image_nodes: Vec::new(),
@@ -849,7 +854,12 @@ impl BaseDocument {
             None, // Don't pass node_id, we'll handle it via pending_images
             url.clone(),
             self.shell_provider.clone(),
-            ImageHandler::new(image_type, self.font_ctx.clone()),
+            ImageHandler::for_document(
+                image_type,
+                self.font_ctx.clone(),
+                #[cfg(feature = "svg")]
+                self.svg_parser.clone(),
+            ),
         );
         self.pending_images.insert(
             url.as_str().to_string(),

@@ -568,13 +568,33 @@ impl NetHandler for ResourceHandler<DocumentSrcHandler> {
 
 pub struct ImageHandler {
     kind: ImageType,
+    #[cfg(feature = "svg")]
+    svg_parser: Option<Arc<dyn crate::SvgParser>>,
     /// The document's font context, which SVG text uses
     #[cfg_attr(not(feature = "svg"), allow(dead_code))]
     font_ctx: Arc<Mutex<FontContext>>,
 }
 impl ImageHandler {
     pub fn new(kind: ImageType, font_ctx: Arc<Mutex<FontContext>>) -> Self {
-        Self { kind, font_ctx }
+        Self::for_document(
+            kind,
+            font_ctx,
+            #[cfg(feature = "svg")]
+            None,
+        )
+    }
+
+    pub(crate) fn for_document(
+        kind: ImageType,
+        font_ctx: Arc<Mutex<FontContext>>,
+        #[cfg(feature = "svg")] svg_parser: Option<Arc<dyn crate::SvgParser>>,
+    ) -> Self {
+        Self {
+            kind,
+            font_ctx,
+            #[cfg(feature = "svg")]
+            svg_parser,
+        }
     }
 }
 
@@ -612,10 +632,11 @@ impl ImageHandler {
 
         #[cfg(feature = "svg")]
         let svg_err = {
-            use crate::util::parse_svg;
-            match parse_svg(&bytes, &self.font_ctx, None) {
+            use crate::util::{SvgContext, parse_svg};
+            let context = self.svg_parser.as_deref().map(SvgContext::Image);
+            match parse_svg(&bytes, &self.font_ctx, context) {
                 Ok(svg) => return Ok(Resource::Svg(self.kind, svg)),
-                Err(e) => e.to_string(),
+                Err(e) => e,
             }
         };
         #[cfg(not(feature = "svg"))]

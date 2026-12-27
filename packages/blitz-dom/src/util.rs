@@ -145,29 +145,35 @@ pub fn walk_tree(indent: usize, node: &Node) {
     }
 }
 
-/// Parse an SVG from its serialized `source`.
-///
-/// Pass `images` (the document URL and image cache) for an inline `<svg>` or
-/// the root of an SVG document. The mutator loads the hrefs of its `<image>`
-/// and `<feImage>` elements like `<img src>`, so usvg resolves them from the
-/// image cache. Images still loading are left out until they arrive and
-/// reconstruct the `<svg>`.
-///
-/// Pass `None` for SVG images (`<img src="x.svg">`, CSS images), which don't
-/// load external resources, as browsers render them in "secure animated mode".
-///
-/// Either way usvg never reads a local file.
-///
-/// Text uses the fonts of `font_ctx`, the document's font context.
+#[cfg(feature = "svg")]
+pub(crate) enum SvgContext<'a> {
+    Inline(&'a crate::BaseDocument),
+    Image(&'a dyn crate::SvgParser),
+}
+
+/// Only the built-in inline parser resolves external images, from the
+/// document cache. Standalone images without a host parser pass `None`.
 #[cfg(feature = "svg")]
 pub(crate) fn parse_svg(
     source: &[u8],
     font_ctx: &Mutex<parley::FontContext>,
-    images: Option<(
-        &crate::url::DocumentUrl,
-        &std::collections::HashMap<String, crate::node::ImageData>,
-    )>,
-) -> Result<crate::node::SvgImageData, usvg::Error> {
+    context: Option<SvgContext<'_>>,
+) -> Result<crate::SvgImageData, String> {
+    let fonts = crate::text::svg_fonts::SvgFontResolver::new(font_ctx);
+    let (parser, kind, images) = match context {
+        Some(SvgContext::Inline(doc)) => (
+            doc.svg_parser.as_deref(),
+            crate::SvgSource::Inline,
+            Some((&doc.url, &doc.image_cache)),
+        ),
+        Some(SvgContext::Image(parser)) => (Some(parser), crate::SvgSource::Image, None),
+        None => (None, crate::SvgSource::Image, None),
+    };
+    if let Some(parser) = parser {
+        return parser
+            .parse(source, kind, &fonts)
+            .ok_or_else(|| "SVG refused".into());
+    }
     let resolvers = usvg::Resolvers {
         image_href: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
@@ -176,9 +182,10 @@ pub(crate) fn parse_svg(
                 svg_image_kind(image_cache.get(base_url.resolve_relative(href)?.as_str())?)
             }),
         },
-        font: &crate::text::svg_fonts::SvgFontResolver::new(font_ctx),
+        font: &fonts,
     };
     crate::node::SvgImageData::from_data(source, &usvg::Options::default(), &resolvers)
+        .map_err(|err| err.to_string())
 }
 
 /// A loaded image as an image usvg can render

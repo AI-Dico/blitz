@@ -67,13 +67,17 @@ pub fn paint_scene(
     #[cfg(feature = "custom-widget")]
     build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene);
 
+    // All sub-documents paint into this same scene.
+    #[cfg(feature = "svg")]
+    let svg_budget = std::cell::Cell::new(64 * 1024 * 1024);
     let generator = BlitzDomPainter::new(
         doc,
         visual_zoom,
         width,
         height,
-        x_offset as f64,
-        y_offset as f64,
+        kurbo::Point::new(x_offset as f64, y_offset as f64),
+        #[cfg(feature = "svg")]
+        &svg_budget,
         &custom_widget_scenes,
     );
     generator.paint_scene(scene);

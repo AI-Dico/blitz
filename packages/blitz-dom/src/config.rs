@@ -48,6 +48,9 @@ pub struct DocumentConfig {
     pub shell_provider: Option<Arc<dyn ShellProvider>>,
     /// HTML parser provider. Used to parse HTML for setInnerHTML
     pub html_parser_provider: Option<Arc<dyn HtmlParserProvider>>,
+    /// Replaces SVG parsing and disables fetching images inside inline SVGs.
+    #[cfg(feature = "svg")]
+    pub svg_parser: Option<Arc<dyn crate::SvgParser>>,
     /// Parley `FontContext`
     pub font_ctx: Option<FontContext>,
     /// The CSS media type used to evaluate `@media` rules.
@@ -87,6 +90,8 @@ impl Default for DocumentConfig {
             navigation_provider: None,
             shell_provider: None,
             html_parser_provider: None,
+            #[cfg(feature = "svg")]
+            svg_parser: None,
             font_ctx: None,
             media_type: None,
             style_threading: StyleThreading::default(),

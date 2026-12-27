@@ -4,6 +4,44 @@ use std::sync::Arc;
 
 use usvg::roxmltree;
 
+impl super::Node {
+    /// An SVG snapshot can include HTML descendants, for example inside `<desc>`.
+    pub(crate) fn is_inside_svg(&self) -> bool {
+        let mut node = self;
+        while let Some(parent) = node.parent_node() {
+            if let Some(el) = parent.element_data() {
+                match el.name.expanded() {
+                    crate::nsname!(svg:"svg") => return true,
+                    crate::nsname!(svg:"foreignObject") => return false,
+                    _ => {}
+                }
+            }
+            node = parent;
+        }
+        false
+    }
+}
+
+/// Where an SVG source came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SvgSource {
+    /// An inline `<svg>`, parsed again whenever it changes.
+    Inline,
+    /// The bytes of an image resource.
+    Image,
+}
+
+/// Replaces the document's built-in SVG parser.
+pub trait SvgParser: Send + Sync {
+    /// `None` refuses the source: nothing is drawn.
+    fn parse(
+        &self,
+        source: &[u8],
+        kind: SvgSource,
+        fonts: &dyn usvg::FontResolver,
+    ) -> Option<SvgImageData>;
+}
+
 /// Dimensions declared on the root `<svg>` element, before any resolution.
 ///
 /// Unlike [`usvg::Tree::size`], which always produces a concrete size, this
@@ -80,6 +118,8 @@ pub struct SvgImageData {
     pub tree: Arc<usvg::Tree>,
     /// The dimensions declared on the root `<svg>` element.
     pub intrinsic_dimensions: SvgIntrinsicDimensions,
+    /// Estimated cost in bytes per paint. Zero opts out of the scene budget.
+    pub paint_cost: u64,
 }
 
 impl SvgImageData {
@@ -114,6 +154,7 @@ impl SvgImageData {
         Ok(Self {
             tree: Arc::new(tree),
             intrinsic_dimensions: SvgIntrinsicDimensions::from_xmltree(&doc),
+            paint_cost: 0,
         })
     }
 

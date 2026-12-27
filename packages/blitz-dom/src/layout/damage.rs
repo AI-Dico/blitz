@@ -579,6 +579,11 @@ impl BaseDocument {
             if !self.nodes.contains_key(node_id) {
                 continue;
             }
+            // Only the outer SVG box and HTML in foreignObject use CSS images.
+            #[cfg(feature = "svg")]
+            if self.svg_parser.is_some() && self.nodes[node_id].is_inside_svg() {
+                continue;
+            }
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Background);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Mask);
         }
@@ -656,7 +661,12 @@ impl BaseDocument {
                             None, // Don't pass node_id, we'll handle via pending_images
                             (**new_url).clone(),
                             self.shell_provider.clone(),
-                            ImageHandler::new(kind.image_type(idx), self.font_ctx.clone()),
+                            ImageHandler::for_document(
+                                kind.image_type(idx),
+                                self.font_ctx.clone(),
+                                #[cfg(feature = "svg")]
+                                self.svg_parser.clone(),
+                            ),
                         );
                         self.pending_images.insert(
                             url_str.to_string(),

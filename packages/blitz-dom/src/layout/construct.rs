@@ -511,7 +511,7 @@ fn collect_layout_children_with_wrap(
             match crate::util::parse_svg(
                 outer_html.as_bytes(),
                 &doc.font_ctx,
-                Some((&doc.url, &doc.image_cache)),
+                Some(crate::util::SvgContext::Inline(doc)),
             ) {
                 Ok(svg) => {
                     doc.get_node_mut(container_node_id)
@@ -522,6 +522,10 @@ fn collect_layout_children_with_wrap(
                         SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
                 }
                 Err(err) => {
+                    doc.nodes[container_node_id]
+                        .element_data_mut()
+                        .unwrap()
+                        .special_data = SpecialElementData::None;
                     #[cfg(feature = "tracing")]
                     tracing::warn!(
                         node_id = ?container_node_id,

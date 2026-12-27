@@ -1608,6 +1608,12 @@ impl<'doc> DocumentMutator<'doc> {
         let Some(element) = self.doc.nodes[target_id].element_data() else {
             return;
         };
+        #[cfg(feature = "svg")]
+        if self.doc.svg_parser.is_some()
+            && (element.name.ns == ns!(svg) || self.doc.nodes[target_id].is_inside_svg())
+        {
+            return;
+        }
         let is_html_img = element.is_html_img();
         let raw_src = element.image_source_attr();
         let has_src = raw_src.is_some();

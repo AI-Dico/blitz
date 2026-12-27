@@ -105,10 +105,14 @@ pub use markup5ever::{
 pub use media::{ParsedMediaQuery, parse_media_query};
 pub use mutator::DocumentMutator;
 pub use node::{Attribute, DocumentData, ElementData, Node, NodeData, TextNodeData};
+#[cfg(feature = "svg")]
+pub use node::{SvgImageData, SvgParser, SvgSource};
 pub use parley::FontContext;
 pub use scrolling::{ScrollBehavior, ScrollLogicalPosition};
 pub use stylo::UserAgentStylesheet;
 pub use tree::NodeTree;
+#[cfg(feature = "svg")]
+pub use usvg;
 
 /// Convert a Blitz [`NodeId`] into a [`taffy::NodeId`] (which wraps a `u64`).
 #[inline]

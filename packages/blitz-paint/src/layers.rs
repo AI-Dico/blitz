@@ -16,6 +16,10 @@ pub(crate) struct LayerManager {
 }
 
 impl LayerManager {
+    pub(crate) fn layer_available(&self) -> bool {
+        self.layers_used.get() <= LAYER_LIMIT
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn maybe_with_layer<S: PaintScene, F: FnOnce(&mut S)>(
         &self,
@@ -61,8 +65,7 @@ impl LayerManager {
         self.layers_wanted.update(|x| x + 1);
 
         // Check if clips are above limit
-        let layers_available = self.layers_used.get() <= LAYER_LIMIT;
-        if !layers_available {
+        if !self.layer_available() {
             return false;
         }
 

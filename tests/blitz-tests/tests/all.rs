@@ -126,6 +126,7 @@ mod stylesheet_move_order;
 mod submit_event;
 mod svg_attr_sizing;
 mod svg_background_size;
+mod svg_host_parser;
 mod svg_text_fonts;
 mod table_caption;
 mod text_decoration_snapping;

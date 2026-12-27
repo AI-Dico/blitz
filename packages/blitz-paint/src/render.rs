@@ -133,6 +133,8 @@ pub struct BlitzDomPainter<'dom, 'a> {
     #[cfg(feature = "scrollbars")]
     pub(crate) scrollbar_drag_target: Option<blitz_dom::node::ScrollbarRef>,
     pub(crate) layer_manager: LayerManager,
+    #[cfg(feature = "svg")]
+    svg_budget: &'a std::cell::Cell<u64>,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
@@ -149,8 +151,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         visual_zoom: f64,
         width: u32,
         height: u32,
-        initial_x: f64,
-        initial_y: f64,
+        origin: Point,
+        #[cfg(feature = "svg")] svg_budget: &'a std::cell::Cell<u64>,
         custom_widget_scenes: &'a CustomWidgetSceneMap,
     ) -> Self {
         let scale = dom.viewport().scale_f64();
@@ -186,8 +188,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             visual_zoom,
             width,
             height,
-            initial_x,
-            initial_y,
+            initial_x: origin.x,
+            initial_y: origin.y,
+            #[cfg(feature = "svg")]
+            svg_budget,
             root_element_id,
             canvas_background_node_id,
             #[cfg(feature = "scrollbars")]
@@ -325,9 +329,32 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     pub(crate) fn draw_svg_image(
         &self,
         scene: &mut impl PaintScene,
-        tree: &anyrender_svg::usvg::Tree,
+        svg: &blitz_dom::SvgImageData,
         transform: Affine,
     ) {
+        if !self.layer_manager.layer_available() || !transform.is_finite() {
+            return;
+        }
+
+        // Bound the transformed tree in device pixels, independent of translation.
+        let [a, b, c, d, _, _] = transform.as_coeffs();
+        let size = svg.tree.size();
+        let (w, h) = (f64::from(size.width()), f64::from(size.height()));
+        let width = a.abs() * w + c.abs() * h;
+        let height = b.abs() * w + d.abs() * h;
+        const MAX_SIDE: f64 = (1 << 18) as f64;
+        if !(width <= MAX_SIDE && height <= MAX_SIDE) {
+            return;
+        }
+        if svg.paint_cost != 0 {
+            let scale = 1 + width.max(height) as u64 / 4096;
+            let cost = svg.paint_cost.max(16 * 1024).saturating_mul(scale);
+            let Some(remaining) = self.svg_budget.get().checked_sub(cost) else {
+                return;
+            };
+            self.svg_budget.set(remaining);
+        }
+
         // `1.0 - EPSILON` stops the layer from being demoted to a non-isolating clip layer.
         self.layer_manager.maybe_with_layer(
             scene,
@@ -343,7 +370,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             ),
             None,
             None,
-            |scene| anyrender_svg::render_svg_tree(scene, tree, transform),
+            |scene| anyrender_svg::render_svg_tree(scene, &svg.tree, transform),
         );
     }
 
@@ -1423,7 +1450,7 @@ impl ElementCx<'_, '_> {
                 x_offset.px(),
                 y_offset.px(),
                 |scene| {
-                    self.draw_svg_image(scene, &svg.tree, transform);
+                    self.draw_svg_image(scene, svg, transform);
                 },
             );
             return;
@@ -1449,7 +1476,7 @@ impl ElementCx<'_, '_> {
             None,
             None,
             |scene| {
-                self.draw_svg_image(scene, &svg.tree, transform);
+                self.draw_svg_image(scene, svg, transform);
             },
         );
     }
@@ -1556,16 +1583,15 @@ impl ElementCx<'_, '_> {
 
             // TODO: Support arbitrary transforms of subdocuments
             let origin = self.transform * content_box.origin();
-            let initial_x = origin.x;
-            let initial_y = origin.y;
 
             let painter = BlitzDomPainter::new(
                 &sub_doc,
                 self.visual_zoom,
                 width,
                 height,
-                initial_x,
-                initial_y,
+                origin,
+                #[cfg(feature = "svg")]
+                self.svg_budget,
                 self.custom_widget_scenes,
             );
             painter.paint_scene(scene);
