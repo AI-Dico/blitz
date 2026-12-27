@@ -85,3 +85,32 @@ fn huge_spans_are_capped() {
     let [width] = widths(&html, ["#table"]);
     assert!((600.0..2000.0).contains(&width), "{width}");
 }
+
+#[test]
+fn columns_share_the_width_that_the_limits_of_the_table_leave() {
+    for caption in ["", "<caption>c</caption>"] {
+        for (style, wanted) in [
+            ("width:400px;max-width:200px", 200.0),
+            ("width:100px;min-width:300px", 300.0),
+            ("max-width:200px", 200.0),
+            ("min-width:700px", 700.0),
+            (
+                "width:400px;max-width:200px;box-sizing:border-box;border:5px solid",
+                200.0,
+            ),
+        ] {
+            let html = format!(
+                r#"<table id="table" style="border-spacing:0;{style}">{caption}<tr>
+                    <td id="a">some words that can wrap onto several lines</td><td id="b">B</td>
+                </tr></table>"#
+            );
+            let [table, a, b] = widths(&html, ["#table", "#a", "#b"]);
+            let border = if style.contains("border:") { 10.0 } else { 0.0 };
+            assert_eq!(table, wanted, "{style} {caption}");
+            assert!(
+                (a + b + border - wanted).abs() < 1.0,
+                "{style} {caption}: {a} + {b}"
+            );
+        }
+    }
+}

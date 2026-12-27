@@ -122,6 +122,25 @@ impl TableTreeWrapper<'_, '_> {
             .resolve_or_zero(parent_width, resolve_calc_value);
         let extras = padding.left + padding.right + border.left + border.right;
         let gaps = gap * (n - 1) as f32;
+        // `min-width` and `max-width` limit the box that the columns share. A width the
+        // parent has already fixed takes them into account.
+        let border_box_width = |width: Option<f32>| {
+            width.map(|width| match style.box_sizing {
+                taffy::BoxSizing::ContentBox => width + extras,
+                taffy::BoxSizing::BorderBox => width,
+            })
+        };
+        let min_width = style
+            .min_size
+            .width
+            .maybe_resolve(parent_width, resolve_calc_value);
+        let min_width = border_box_width(min_width).unwrap_or(0.0);
+        let max_width = style
+            .max_size
+            .width
+            .maybe_resolve(parent_width, resolve_calc_value);
+        let max_width = border_box_width(max_width).unwrap_or(f32::INFINITY);
+        let limit = |width: f32| width.min(max_width).max(min_width);
         // The table's border-box width if it is known or specified; otherwise
         // (`width: auto`) it is clamped to the columns' content widths below.
         let specified = inputs.known_dimensions.width.or_else(|| {
@@ -131,11 +150,8 @@ impl TableTreeWrapper<'_, '_> {
             let width = style
                 .size
                 .width
-                .maybe_resolve(parent_width, resolve_calc_value)?;
-            Some(match style.box_sizing {
-                taffy::BoxSizing::ContentBox => width + extras,
-                taffy::BoxSizing::BorderBox => width,
-            })
+                .maybe_resolve(parent_width, resolve_calc_value);
+            border_box_width(width).map(limit)
         });
 
         // Min- and max-content widths of the columns, from the cells that span
@@ -262,17 +278,7 @@ impl TableTreeWrapper<'_, '_> {
             (None, None) => (available_width - extras - gaps).min(wanted).max(sum_min),
         };
         if specified.is_none() {
-            let min_width = self
-                .ctx
-                .style
-                .min_size
-                .width
-                .maybe_resolve(parent_width, resolve_calc_value)
-                .map_or(0.0, |min_width| match self.ctx.style.box_sizing {
-                    taffy::BoxSizing::ContentBox => min_width,
-                    taffy::BoxSizing::BorderBox => min_width - extras,
-                });
-            available = available.max(min_width - gaps);
+            available = limit(available + extras + gaps) - extras - gaps;
         }
         let mut style = self.ctx.style.clone();
         if available + 0.01 < sum_min {
