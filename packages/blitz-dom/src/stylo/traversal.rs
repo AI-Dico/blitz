@@ -75,6 +75,7 @@ impl crate::document::BaseDocument {
 
         let mut nodes_needing_style_image_flush = Vec::new();
         let mut newly_hidden_nodes = Vec::new();
+        let mut placeholder_nodes = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
             let mut traverser = RecalcStyle::new(context);
@@ -94,6 +95,7 @@ impl crate::document::BaseDocument {
             // Clear its hoisted lists so rounding won't visit boxes from the
             // last visible layout that have lost their styles or been removed.
             newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
+            placeholder_nodes = traverser.placeholder_nodes.into_inner().unwrap();
             for &node_id in &newly_hidden_nodes {
                 self.clear_subtree_hoisted_children(node_id);
             }
@@ -113,6 +115,9 @@ impl crate::document::BaseDocument {
         for node_id in newly_hidden_nodes {
             self.discard_layout_box(node_id);
             self.clear_hidden_descendants(node_id, true);
+        }
+        for node_id in placeholder_nodes {
+            self.damage_changed_placeholder(node_id);
         }
 
         for event in animation_driver.finish(self) {
@@ -204,6 +209,8 @@ pub struct RecalcStyle<'a> {
     /// because their style changed during this traversal.
     nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
+    /// Restyled text controls that show a placeholder.
+    placeholder_nodes: Mutex<Vec<NodeId>>,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -212,6 +219,7 @@ impl<'a> RecalcStyle<'a> {
             context,
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
+            placeholder_nodes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -233,6 +241,13 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
 
             if was_displayed && data.styles.is_display_none() {
                 self.newly_hidden_nodes.lock().unwrap().push(el.id);
+            }
+            if el
+                .element_data()
+                .and_then(|el| el.text_input_data())
+                .is_some_and(|input| input.placeholder.is_some())
+            {
+                self.placeholder_nodes.lock().unwrap().push(el.id);
             }
             sync_pseudo_element_styles(
                 el.0,

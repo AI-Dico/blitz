@@ -559,16 +559,7 @@ impl<'a> TElement for BlitzNode<'a> {
 
     unsafe fn ensure_data(&self) -> ElementDataMut<'_> {
         // SAFETY: stylo traversal has exclusive access to nodes
-        let mut data = unsafe { self.stylo_element_data().ensure_init() };
-        // A restyle can change only the lazy ::placeholder, outside the primary style diff.
-        if self
-            .element_data()
-            .and_then(|el| el.text_input_data())
-            .is_some_and(|input| input.placeholder.is_some())
-        {
-            data.damage.insert(crate::layout::damage::ALL_DAMAGE);
-        }
-        data
+        unsafe { self.stylo_element_data().ensure_init() }
     }
 
     unsafe fn clear_data(&self) {

@@ -140,7 +140,8 @@ pub fn build_single_font_ctx(font_data: &[u8]) -> FontContext {
 }
 
 /// Like [`build_single_font_ctx`] for several fonts. A character that one font
-/// lacks comes from the next one that has it.
+/// lacks comes from the next one that has it. Fonts with the same family name
+/// are weights and styles of one family, not fallbacks for each other.
 pub fn build_font_ctx<'a>(fonts: impl IntoIterator<Item = &'a [u8]>) -> FontContext {
     use parley::fontique::{Blob, Collection, CollectionOptions, GenericFamily, SourceCache};
     use std::sync::Arc;

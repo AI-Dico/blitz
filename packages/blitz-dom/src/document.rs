@@ -61,7 +61,7 @@ use style::invalidation::element::restyle_hints::RestyleHint;
 use style::media_queries::MediaType;
 use style::properties::ComputedValues;
 use style::properties::style_structs::Font;
-use style::selector_parser::{PseudoElement, ServoElementSnapshot, SnapshotFlags};
+use style::selector_parser::{PseudoElement, RestyleDamage, ServoElementSnapshot, SnapshotFlags};
 use style::servo_arc::Arc as ServoArc;
 use style::values::GenericAtomIdent;
 use style::values::computed::UserSelect;
@@ -3688,9 +3688,12 @@ impl BaseDocument {
         self.find_element_by_tag_name(&local_name!("title"))
     }
 
+    /// Show or hide the placeholder according to the current value. Call it after
+    /// changing the editor of a text control directly.
+    ///
     /// Before the first layout the value comes from markup. After that, preedit
     /// text also displaces the hint, even in a masked editor.
-    pub(crate) fn sync_placeholder(&mut self, id: NodeId) {
+    pub fn sync_placeholder(&mut self, id: NodeId) {
         let Some(node) = self.nodes.get(id) else {
             return;
         };
@@ -3721,6 +3724,23 @@ impl BaseDocument {
                 node.insert_damage(ALL_DAMAGE);
             }
             node.mark_ancestors_dirty();
+        }
+    }
+
+    /// The style of `::placeholder` is cascaded lazily, outside the diff of the control's own.
+    pub(crate) fn damage_changed_placeholder(&mut self, id: NodeId) {
+        let old = self.nodes[id]
+            .element_data()
+            .and_then(|el| el.text_input_data())
+            .and_then(|input| input.placeholder.as_ref())
+            .map(|placeholder| placeholder.style.clone());
+        let new = self.lazy_pseudo_style(id, &PseudoElement::Placeholder);
+        if let (Some(old), Some(new)) = (old, new)
+            && !RestyleDamage::compute_style_difference::<BlitzNode>(&old, &new)
+                .damage
+                .is_empty()
+        {
+            self.nodes[id].insert_damage(ALL_DAMAGE);
         }
     }
 

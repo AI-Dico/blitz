@@ -488,3 +488,42 @@ fn attribute_changes_match_a_fresh_parse() {
         compare(&mut doc, &format!("<input id=t {attrs}>"));
     }
 }
+
+#[test]
+fn restyling_the_control_rebuilds_only_a_changed_hint() {
+    let css = "<style>input{border-color:red} .c::placeholder{color:blue} .o::placeholder{opacity:.5}\
+        .l::placeholder{line-height:40px}</style>";
+    let mut h = load(&format!("{css}<input id=t placeholder=Hint>"));
+    let mut doc = h.base_mut();
+    let t = id(&doc, "#t");
+    doc.resolve_at_time_origin();
+    let hint = |doc: &BaseDocument| -> *const _ {
+        &*input(doc, "#t").placeholder.as_ref().unwrap().editor
+    };
+    let before = hint(&doc);
+    doc.mutate()
+        .set_attribute(t, attr("style"), "border-color:green");
+    doc.resolve_at_time_origin();
+    assert!(
+        std::ptr::eq(before, hint(&doc)),
+        "the hint was laid out again"
+    );
+    doc.mutate().clear_attribute(t, attr("style"));
+    for class in ["c", "o", "l"] {
+        doc.mutate().set_attribute(t, attr("class"), class);
+        compare(
+            &mut doc,
+            &format!("{css}<input id=t class={class} placeholder=Hint>"),
+        );
+        let style = &input(&doc, "#t").placeholder.as_ref().unwrap().style;
+        let new = doc.lazy_pseudo_style(t, &PseudoElement::Placeholder);
+        let new = new.unwrap();
+        assert_eq!(style.clone_color(), new.clone_color(), "{class}");
+        assert_eq!(style.clone_opacity(), new.clone_opacity(), "{class}");
+        assert_eq!(
+            style.clone_line_height(),
+            new.clone_line_height(),
+            "{class}"
+        );
+    }
+}
