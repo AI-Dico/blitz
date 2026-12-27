@@ -105,12 +105,7 @@ pub(super) fn get_checked(
         let doc = ctx.doc.borrow();
         doc.get_node(node_id)
             .and_then(|node| node.element_data())
-            .map(|element| {
-                element
-                    .checkbox_input_checked()
-                    .unwrap_or_else(|| element.attr(blitz_dom::local_name!("checked")).is_some())
-            })
-            .unwrap_or(false)
+            .is_some_and(|element| element.input_checked())
     };
     Ok(JsValue::from(checked))
 }
@@ -123,13 +118,10 @@ pub(super) fn set_checked(
     let ctx = dom_ctx(context)?;
     let node_id = this_node_id(this)?;
     let checked = args.first().map(JsValue::to_boolean).unwrap_or(false);
-    // blitz-dom's checked handling parses the value as a boolean
-    write_attr(
-        &ctx,
-        node_id,
-        "checked",
-        if checked { "true" } else { "false" },
-    );
+    ctx.doc
+        .borrow_mut()
+        .mutate()
+        .set_input_checked(node_id, checked);
     Ok(JsValue::undefined())
 }
 

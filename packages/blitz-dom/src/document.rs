@@ -1539,6 +1539,14 @@ impl BaseDocument {
         }
 
         let children = node.children.clone();
+        // Positions of the children generated for an input. The clone owns their copies.
+        let input_children: Vec<usize> = node
+            .element_data()
+            .map(|el| &el.input_children)
+            .into_iter()
+            .flatten()
+            .filter_map(|id| children.iter().position(|child| child == id))
+            .collect();
 
         // Create new node
         let new_node_id = self.create_node(data);
@@ -1550,6 +1558,9 @@ impl BaseDocument {
             .collect();
         for &child_id in &new_children {
             self.nodes[child_id].parent = Some(new_node_id);
+        }
+        if let Some(element) = self.nodes[new_node_id].element_data_mut() {
+            element.input_children = input_children.iter().map(|&i| new_children[i]).collect();
         }
         self.nodes[new_node_id].children = new_children;
 

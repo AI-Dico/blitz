@@ -351,6 +351,9 @@ impl DocumentMutator<'_> {
                 .attribute_changed(&name.local, old_value, Some(value));
         }
 
+        let input_type_changed = element.name.local == local_name!("input")
+            && name.local == local_name!("type")
+            && element.attr(local_name!("type")) != Some(value);
         element.attrs.set(name.clone(), value);
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
@@ -388,6 +391,18 @@ impl DocumentMutator<'_> {
         let tag = &element.name.local;
         let attr = &name.local;
 
+        if input_type_changed {
+            self.input_type_changed(node_id);
+            return;
+        }
+
+        if (tag, attr) == tag_and_attr!("input", "checked") {
+            if element.dirty_checkedness.is_none() {
+                self.update_checkedness(node_id, true);
+            }
+            return;
+        }
+
         if name.expanded() == nsname!("media") && matches!(tag.as_ref(), "style" | "link") {
             self.doc.update_stylesheet_media(node_id, value);
             return;
@@ -402,7 +417,9 @@ impl DocumentMutator<'_> {
         }
 
         if *attr == local_name!("value") {
-            if let Some(input_data) = element.text_input_data_mut() {
+            if element.is_button_input() && node_is_in_document {
+                self.process_button_input(node_id);
+            } else if let Some(input_data) = element.text_input_data_mut() {
                 // Update text input value
                 if input_data.editor.raw_text() != value {
                     let previous = input_data.selection_endpoints();
@@ -438,12 +455,6 @@ impl DocumentMutator<'_> {
         // If node if not in the document, then don't apply any special behaviours
         // and simply set the attribute value
         if !node.flags.is_in_document() {
-            // Except checkedness, which is read back from the checkbox state once it exists
-            if (tag, attr) == tag_and_attr!("input", "checked")
-                && element.checkbox_input_checked().is_some()
-            {
-                set_input_checked_state(element, value.to_string());
-            }
             return;
         }
 
@@ -453,9 +464,7 @@ impl DocumentMutator<'_> {
             return;
         }
 
-        if (tag, attr) == tag_and_attr!("input", "checked") {
-            set_input_checked_state(element, value.to_string());
-        } else if (tag, attr) == tag_and_attr!("img", "src")
+        if (tag, attr) == tag_and_attr!("img", "src")
             || (cfg!(feature = "svg")
                 && matches!(
                     element.name.expanded(),
@@ -557,7 +566,10 @@ impl DocumentMutator<'_> {
         let mut selection_changed = false;
         // Update text input value
         if name.local == local_name!("value") {
-            if let Some(input_data) = element.text_input_data_mut() {
+            if element.is_button_input() {
+                self.remove_input_children(node_id);
+                return;
+            } else if let Some(input_data) = element.text_input_data_mut() {
                 if input_data.editor.raw_text() != "" {
                     let previous = input_data.selection_endpoints();
                     input_data.set_text(
@@ -589,8 +601,12 @@ impl DocumentMutator<'_> {
         if name.expanded() == nsname!("style") {
             element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+        } else if (tag, attr) == tag_and_attr!("input", "type") {
+            self.input_type_changed(node_id);
         } else if (tag, attr) == tag_and_attr!("input", "checked") {
-            element.set_checkbox_input_checked(false);
+            if element.dirty_checkedness.is_none() {
+                self.update_checkedness(node_id, false);
+            }
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.recompute_is_animating = true;
         } else if (tag, attr) == tag_and_attr!("link", "href") {
@@ -1337,8 +1353,10 @@ impl<'doc> DocumentMutator<'doc> {
                     .eager_op_queue
                     .push(SpecialOp::LoadCustomPaintSource(node_id)),
                 "button" | "fieldset" | "input" | "select" | "textarea" | "object" | "output" => {
-                    self.eager_op_queue
-                        .push(SpecialOp::ProcessButtonInput(node_id));
+                    if tag == "input" {
+                        self.eager_op_queue
+                            .push(SpecialOp::ProcessButtonInput(node_id));
+                    }
                     self.form_nodes.insert(node_id);
                 }
                 _ => {}
@@ -1635,11 +1653,170 @@ impl<'doc> DocumentMutator<'doc> {
         }
     }
 
+    fn remove_input_children(&mut self, id: NodeId) {
+        let element = self.doc.nodes[id].element_data_mut().unwrap();
+        for child in mem::take(&mut element.input_children) {
+            if self.doc.nodes[id].children.contains(&child) {
+                // A file button may still be waiting for form association on flush.
+                self.form_nodes.remove(&child);
+                self.doc.controls_to_form.remove(&child);
+                self.remove_and_drop_node(child);
+            }
+        }
+    }
+
+    fn input_type_changed(&mut self, id: NodeId) {
+        let element = self.doc.nodes[id].element_data_mut().unwrap();
+        element.flush_is_focussable();
+        #[cfg(feature = "custom-widget")]
+        if element.custom_widget_data().is_some() {
+            return;
+        }
+        let kind = element.attr(local_name!("type")).unwrap_or("text");
+        // Keep the editor (including selection) between types that share it.
+        let uses_editor = matches!(
+            kind,
+            "text" | "password" | "email" | "number" | "search" | "tel" | "url"
+        );
+        let checkable = matches!(kind, "checkbox" | "radio");
+        let hidden = kind.eq_ignore_ascii_case("hidden");
+        let reflects_value =
+            checkable || element.is_button_input() || hidden || kind.eq_ignore_ascii_case("image");
+        if self.doc.focus_node_id == Some(id) {
+            if hidden {
+                self.doc.clear_focus();
+            } else if !uses_editor && element.text_input_data().is_some() {
+                self.doc.cancel_ime_composition(id, self.doc.frame_time());
+                self.doc.shell_provider.set_ime_enabled(false);
+                self.doc.focused_input_committed_value = None;
+            }
+        }
+
+        self.remove_input_children(id);
+        let element = self.doc.nodes[id].element_data_mut().unwrap();
+        if !checkable {
+            element.element_state.remove(ElementState::CHECKED);
+        }
+        match &element.special_data {
+            SpecialElementData::TextInput(input) if !uses_editor => {
+                // Value -> default or default/on copies only a nonempty live value.
+                let text = input.editor.raw_text();
+                let value = (reflects_value
+                    && !text.is_empty()
+                    && element.attr(local_name!("value")) != Some(text))
+                .then(|| text.to_owned());
+                element.special_data = SpecialElementData::None;
+                if let Some(value) = value {
+                    self.set_attribute(id, qual_name!("value"), &value);
+                }
+            }
+            SpecialElementData::CheckboxInput(_) if !checkable => {
+                element.special_data = SpecialElementData::None;
+            }
+            #[cfg(feature = "file-input")]
+            SpecialElementData::FileInput(_) => {
+                element.special_data = SpecialElementData::None;
+                // The file picker stores its path separately from the HTML value attribute.
+                self.clear_attribute(id, qual_name!("value", html));
+            }
+            _ => {}
+        }
+        // Layout initializes a new editor from the value attribute.
+        if self.doc.nodes[id].flags.is_in_document() || checkable {
+            self.process_button_input(id);
+        }
+    }
+
+    /// Set the checked IDL property without modifying the reset default.
+    pub fn set_input_checked(&mut self, id: NodeId, checked: bool) {
+        let Some(element) = self.doc.nodes[id].element_data_mut() else {
+            return;
+        };
+        if element.name.local != local_name!("input") {
+            return;
+        }
+        element.dirty_checkedness = Some(checked);
+        self.update_checkedness(id, checked);
+    }
+
+    fn update_checkedness(&mut self, id: NodeId, checked: bool) {
+        let node = &self.doc.nodes[id];
+        let element = node.element_data().unwrap();
+        #[cfg(feature = "custom-widget")]
+        if element.custom_widget_data().is_some() {
+            return;
+        }
+        let kind = element.attr(local_name!("type"));
+        if !matches!(kind, Some("checkbox" | "radio")) {
+            return;
+        }
+        if !node.flags.is_in_document() {
+            self.doc.nodes[id]
+                .element_data_mut()
+                .unwrap()
+                .sync_checkedness(checked);
+            return;
+        }
+        let group = element
+            .attr(local_name!("name"))
+            .filter(|name| checked && kind == Some("radio") && !name.is_empty())
+            .map(str::to_owned);
+        self.mutations_occurred = true;
+        self.doc.sync_checkedness(id, checked);
+        if let Some(name) = group {
+            self.check_radio_group(id, name);
+        }
+    }
+
+    fn check_radio_group(&mut self, id: NodeId, name: String) {
+        // toggle_radio matches by name alone. Use it unless that would also
+        // change a checkbox, a detached input or a different form's radio.
+        let owner = self.doc.form_owner(id);
+        let mut collision = false;
+        let mut peers = Vec::new();
+        for (other, node) in self.doc.nodes.iter() {
+            let Some(el) = node.element_data() else {
+                continue;
+            };
+            if other == id
+                || el.checkbox_input_checked().is_none()
+                || el.attr(local_name!("name")) != Some(&name)
+            {
+                continue;
+            }
+            if !node.flags.is_in_document()
+                || el.attr(local_name!("type")) != Some("radio")
+                || self.doc.form_owner(other) != owner
+            {
+                collision = true;
+            } else if el.input_checked() {
+                peers.push(other);
+            }
+        }
+        if collision {
+            for peer in peers {
+                self.doc.sync_checkedness(peer, false);
+            }
+        } else if !peers.is_empty() {
+            let dirty = self.doc.nodes[id].element_data().unwrap().dirty_checkedness;
+            self.doc.toggle_radio(name, id);
+            // Unlike a click, applying the default doesn't dirty the target.
+            self.doc.nodes[id]
+                .element_data_mut()
+                .unwrap()
+                .dirty_checkedness = dirty;
+        }
+    }
+
     fn process_button_input(&mut self, target_id: NodeId) {
         let node = &self.doc.nodes[target_id];
         let Some(data) = node.element_data() else {
             return;
         };
+        #[cfg(feature = "custom-widget")]
+        if data.custom_widget_data().is_some() {
+            return;
+        }
 
         let tagname = data.name.local.as_ref();
         let type_attr = data.attr(local_name!("type"));
@@ -1648,23 +1825,38 @@ impl<'doc> DocumentMutator<'doc> {
         // Checkbox state must exist even if the input never gets a box (e.g. `display: none`
         // inside a `<label>`), so that it can be toggled and matched by `:checked`.
         if let ("input", Some("checkbox" | "radio")) = (tagname, type_attr) {
-            let element = self.doc.nodes[target_id].element_data_mut().unwrap();
-            if element.checkbox_input_checked().is_none() {
-                let checked = element.has_attr(local_name!("checked"));
-                element.special_data = SpecialElementData::CheckboxInput(checked);
-                element.set_checkbox_input_checked(checked);
-            }
+            self.update_checkedness(target_id, data.input_checked());
             return;
         }
 
         if let Some(value) = value.filter(|_| data.is_button_input()) {
             let value = value.to_string();
+            if let Some(&id) = data
+                .input_children
+                .first()
+                .filter(|id| node.children.contains(id))
+            {
+                self.set_node_text(id, &value);
+                return;
+            }
             let id = self.create_text_node(&value);
+            let element = self.doc.nodes[target_id].element_data_mut().unwrap();
+            element.input_children.clear();
+            element.input_children.push(id);
             self.append_children(target_id, &[id]);
             return;
         }
         #[cfg(feature = "file-input")]
         if let ("input", Some("file")) = (tagname, type_attr) {
+            if data.input_children.len() == 2
+                && data
+                    .input_children
+                    .iter()
+                    .all(|id| node.children.contains(id))
+            {
+                return;
+            }
+            self.remove_input_children(target_id);
             let button_id = self.create_element(
                 qual_name!("button", html),
                 vec![
@@ -1681,6 +1873,8 @@ impl<'doc> DocumentMutator<'doc> {
             let label_id = self.create_element(qual_name!("label", html), vec![]);
             let text_id = self.create_text_node(crate::form::EMPTY_FILE_INPUT_LABEL);
             let button_text_id = self.create_text_node("Browse");
+            let element = self.doc.nodes[target_id].element_data_mut().unwrap();
+            element.input_children.extend([button_id, label_id]);
             self.append_children(target_id, &[button_id, label_id]);
             self.append_children(label_id, &[text_id]);
             self.append_children(button_id, &[button_text_id]);
@@ -1688,29 +1882,10 @@ impl<'doc> DocumentMutator<'doc> {
     }
 }
 
-/// Set 'checked' state on an input based on given attributevalue
 pub(crate) fn is_data_url(url: &str) -> bool {
     url.trim_start()
         .get(..5)
         .is_some_and(|scheme| scheme.eq_ignore_ascii_case("data:"))
-}
-
-fn set_input_checked_state(element: &mut ElementData, value: String) {
-    let Ok(checked) = value.parse() else {
-        return;
-    };
-    match element.special_data {
-        SpecialElementData::CheckboxInput(_) => element.set_checkbox_input_checked(checked),
-        // If we have just constructed the element, set the node attribute,
-        // and NodeSpecificData will be created from that later
-        // this simulates the checked attribute being set in html,
-        // and the element's checked property being set from that
-        SpecialElementData::None => element.attrs.push(Attribute {
-            name: qual_name!("checked", html),
-            value: checked.to_string(),
-        }),
-        _ => {}
-    }
 }
 
 /// Type that allows mutable access to the viewport

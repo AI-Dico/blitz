@@ -44,6 +44,7 @@ mod focusability_updates;
 mod font_element_attributes;
 mod font_family_fallback;
 mod form_change_event;
+mod form_control_attributes;
 mod fragment_navigation;
 mod harness_smoke;
 mod hidden_checkbox_input;

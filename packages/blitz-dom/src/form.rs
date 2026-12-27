@@ -41,13 +41,15 @@ impl BaseDocument {
     ///
     /// <https://html.spec.whatwg.org/multipage/form-control-infrastructure.html#reset-the-form-owner>
     pub fn reset_form_owner(&mut self, node_id: NodeId) {
-        let node = &self.nodes[node_id];
-        let Some(element) = node.element_data() else {
-            return;
-        };
+        if let Some(owner) = self.form_owner(node_id) {
+            self.controls_to_form.insert(node_id, owner);
+        }
+    }
 
+    pub(crate) fn form_owner(&self, node_id: NodeId) -> Option<NodeId> {
         // First try explicit form attribute
-        let final_owner_id = element
+        self.nodes[node_id]
+            .element_data()?
             .attr(local_name!("form"))
             .and_then(|owner| self.get_element_by_id(owner))
             .filter(|owner_id| {
@@ -60,11 +62,7 @@ impl BaseDocument {
                         .data
                         .is_element_with_tag_name(&local_name!("form"))
                 })
-            });
-
-        if let Some(final_owner_id) = final_owner_id {
-            self.controls_to_form.insert(node_id, final_owner_id);
-        }
+            })
     }
 
     pub(crate) fn queue_submit_form(
@@ -86,6 +84,13 @@ impl BaseDocument {
         self.queue_ua_event(form_id, DomEventData::Reset(BlitzResetEvent), timestamp);
     }
 
+    pub(crate) fn sync_checkedness(&mut self, id: NodeId, checked: bool) {
+        self.snapshot_node_and(id, ElementState::CHECKED, |node| {
+            node.element_data_mut().unwrap().sync_checkedness(checked);
+            node.mark_ancestors_dirty();
+        });
+    }
+
     /// Restore the default values of the controls owned by this form.
     pub fn reset_form(&mut self, form_id: NodeId) {
         if !self
@@ -101,6 +106,7 @@ impl BaseDocument {
             .filter_map(|(&id, &owner)| (owner == form_id).then_some(id))
             .collect();
         let mut changed = false;
+        let mut radio_defaults = std::collections::HashMap::new();
         for id in controls {
             let Some(node) = self.get_node(id).filter(|node| node.flags.is_in_document()) else {
                 continue;
@@ -136,17 +142,27 @@ impl BaseDocument {
                     changed = true;
                 }
             } else if let Some(checked) = element.checkbox_input_checked() {
-                let default_checked = element.has_attr(local_name!("checked"));
+                let mut default_checked = element.has_attr(local_name!("checked"));
+                // Controls come from a hash map, but the last checked radio in tree order wins.
+                if default_checked
+                    && element.attr(local_name!("type")) == Some("radio")
+                    && let Some(name) = element.attr(local_name!("name")).filter(|s| !s.is_empty())
+                {
+                    let winner = radio_defaults.entry(name.to_owned()).or_insert(id);
+                    if self.compare_document_order(*winner, id).is_lt() {
+                        self.sync_checkedness(*winner, false);
+                        changed = true;
+                        *winner = id;
+                    }
+                    default_checked = *winner == id;
+                }
                 if checked != default_checked {
-                    self.snapshot_node_and(id, ElementState::CHECKED, |node| {
-                        node.element_data_mut()
-                            .unwrap()
-                            .set_checkbox_input_checked(default_checked);
-                        node.mark_ancestors_dirty();
-                    });
+                    self.sync_checkedness(id, default_checked);
                     changed = true;
                 }
             }
+
+            self.nodes[id].element_data_mut().unwrap().dirty_checkedness = None;
 
             #[cfg(feature = "file-input")]
             if self.nodes[id]

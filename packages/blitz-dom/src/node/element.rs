@@ -81,6 +81,11 @@ pub struct ElementData {
     ///   - The text editor for input/textarea elements
     pub special_data: SpecialElementData,
 
+    /// Only these children, not any added by script, belong to the input's UI.
+    pub(crate) input_children: ThinVec<NodeId>,
+    /// A dirty checkedness survives even when the input changes type.
+    pub(crate) dirty_checkedness: Option<bool>,
+
     pub background_images: ThinVec<Option<ImageResourceData>>,
 
     pub mask_images: ThinVec<Option<ImageResourceData>>,
@@ -325,6 +330,8 @@ impl Clone for ElementData {
             is_focussable: self.is_focussable,
             style_attribute: self.style_attribute.clone(),
             special_data: self.special_data.clone(),
+            input_children: ThinVec::new(),
+            dirty_checkedness: self.dirty_checkedness,
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
             inline_layout_data: self.inline_layout_data.clone(),
@@ -445,6 +452,8 @@ impl ElementData {
             inline_layout_data: None,
             list_item_data: None,
             special_data: SpecialElementData::None,
+            input_children: ThinVec::new(),
+            dirty_checkedness: None,
             template_contents: None,
             background_images: ThinVec::new(),
             mask_images: ThinVec::new(),
@@ -698,13 +707,29 @@ impl ElementData {
         }
     }
 
-    /// Set the checked state of a checkbox/radio input, keeping the
-    /// `ElementState::CHECKED` bit (used for `:checked` selector matching and
-    /// invalidation) in sync with the special data.
+    /// The live checkedness, including for an input without a checkbox widget.
+    pub fn input_checked(&self) -> bool {
+        self.checkbox_input_checked()
+            .or(self.dirty_checkedness)
+            .unwrap_or_else(|| self.has_attr(local_name!("checked")))
+    }
+
+    /// Activation dirties the target, not the other radios unchecked by the group.
     pub fn set_checkbox_input_checked(&mut self, checked: bool) {
-        if let Some(is_checked) = self.checkbox_input_checked_mut() {
-            *is_checked = checked;
+        if self.checkbox_input_checked().is_none() {
+            return;
         }
+        if checked || self.attr(local_name!("type")) != Some("radio") {
+            self.dirty_checkedness = Some(checked);
+        }
+        self.sync_checkedness(checked);
+    }
+
+    pub(crate) fn sync_checkedness(&mut self, checked: bool) {
+        if let Some(value) = &mut self.dirty_checkedness {
+            *value = checked;
+        }
+        self.special_data = SpecialElementData::CheckboxInput(checked);
         self.element_state.set(ElementState::CHECKED, checked);
     }
 
@@ -725,6 +750,14 @@ impl ElementData {
     }
 
     pub fn flush_is_focussable(&mut self) {
+        if self.name.local == local_name!("input")
+            && self
+                .attr(local_name!("type"))
+                .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"))
+        {
+            self.is_focussable = false;
+            return;
+        }
         let disabled: bool = self.attr_parsed(local_name!("disabled")).unwrap_or(false);
         let tabindex: Option<i32> = self.attr_parsed(local_name!("tabindex"));
         let contains_sub_document: bool = self.sub_doc_data().is_some();
@@ -898,8 +931,11 @@ impl ElementData {
 
     pub(crate) fn is_button_input(&self) -> bool {
         self.name.local == local_name!("input")
-            && (matches!(self.attr(local_name!("type")), Some("button" | "submit"))
-                || self.is_reset_button())
+            && self.attr(local_name!("type")).is_some_and(|ty| {
+                ty.eq_ignore_ascii_case("button")
+                    || ty.eq_ignore_ascii_case("submit")
+                    || ty.eq_ignore_ascii_case("reset")
+            })
     }
 
     pub fn is_submit_button(&self) -> bool {
