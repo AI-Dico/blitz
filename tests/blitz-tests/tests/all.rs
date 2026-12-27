@@ -116,6 +116,8 @@ mod stale_dirty_descendants;
 mod stale_interaction_state;
 mod stale_node_mapping;
 mod style_property_invalidation;
+mod stylesheet_insertion_order;
+mod stylesheet_move_order;
 mod submit_event;
 mod svg_attr_sizing;
 mod svg_background_size;

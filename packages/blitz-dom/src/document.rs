@@ -1729,12 +1729,52 @@ impl BaseDocument {
         let element = &mut self.nodes[node_id].element_data_mut().unwrap();
         element.special_data = SpecialElementData::Stylesheet(stylesheet.clone());
 
+        self.insert_stylesheet_in_tree_order(stylesheet, node_id);
+    }
+
+    /// Restore the cascade order after the nodes `child_ids` have been moved or inserted into
+    /// the connected node `parent_id`. The sheets stay the same objects, so they keep their
+    /// CSSOM state and nothing is loaded again.
+    pub(crate) fn reposition_moved_stylesheets(&mut self, parent_id: NodeId, child_ids: &[NodeId]) {
+        // Walk up from the few owner nodes rather than down the moved subtrees
+        let is_moved = |mut id: NodeId| {
+            while let Some(ancestor_id) = self.get_node(id).and_then(|node| node.parent) {
+                if ancestor_id == parent_id {
+                    return child_ids.contains(&id);
+                }
+                id = ancestor_id;
+            }
+            false
+        };
+        let mut moved: Vec<(NodeId, DocumentStyleSheet)> = self
+            .nodes_to_stylesheet
+            .iter()
+            .filter(|&(&id, _)| is_moved(id))
+            .map(|(&id, sheet)| (id, sheet.clone()))
+            .collect();
+        moved.sort_by_cached_key(|&(id, _)| self.tree_path(id));
+
+        // Take all of them out first, and put them back last to first, so that each one
+        // is only placed relative to sheets which are already in their right position.
+        for (_, sheet) in &moved {
+            self.stylist
+                .remove_stylesheet(sheet.clone(), &self.guard.read());
+        }
+        for (id, sheet) in moved.into_iter().rev() {
+            self.insert_stylesheet_in_tree_order(sheet, id);
+        }
+    }
+
+    /// Add the sheet owned by `node_id` to the stylist, at the position given by the
+    /// node's place in the tree. The other sheets of connected nodes must already be in
+    /// tree order, except that ones whose node precedes `node_id` may be missing.
+    fn insert_stylesheet_in_tree_order(&mut self, stylesheet: DocumentStyleSheet, node_id: NodeId) {
         // Sheets of an origin cascade in document order: on equal specificity the sheet
         // whose owner node comes later in tree order wins (CSS Cascade 4 § 6.4, CSSOM
-        // "document or shadow root CSS style sheets"). So insert the new sheet before the
+        // "document or shadow root CSS style sheets"). So insert the sheet before the
         // first sheet *of the same origin* whose node follows `node_id` in tree order.
         // `NodeId` order can't be used for this as slab slots are reused, and Stylo
-        // panics if the `before` sheet is not in the new sheet's origin collection.
+        // panics if the `before` sheet is not in the inserted sheet's origin collection.
         let insertion_point = {
             let guard = self.guard.read();
             let origin = stylesheet.contents(&guard).origin;

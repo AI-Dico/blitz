@@ -401,7 +401,8 @@ impl Clone for SpecialElementData {
             Self::SubDocument(_) => Self::None, // TODO
             #[cfg(feature = "custom-widget")]
             Self::CustomWidget(_) => Self::None, // TODO
-            Self::Stylesheet(data) => Self::Stylesheet(data.clone()),
+            // A sheet belongs to one node. The clone gets its own when it is inserted.
+            Self::Stylesheet(_) => Self::None,
             Self::Image(data) => Self::Image(data.clone()),
             Self::Canvas(data) => Self::Canvas(data.clone()),
             Self::TableRoot(data) => Self::TableRoot(data.clone()),

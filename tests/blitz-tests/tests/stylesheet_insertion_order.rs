@@ -16,7 +16,7 @@ fn load(html: &str) -> BaseDocument {
         ..Default::default()
     };
     let mut doc = HtmlDocument::from_html(html, config).into_inner();
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     doc
 }
 
@@ -67,7 +67,7 @@ fn appended_style_in_reused_slot_wins() {
     let body = query(&doc, "body");
     let new_style = create_style(&mut doc, "#t{color:rgb(2,2,2)}");
     doc.mutate().append_children(body, &[new_style]);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     assert!(
         new_style < body_style,
@@ -93,14 +93,14 @@ fn style_inserted_before_existing_style_loses() {
     let head = query(&doc, "head");
     let new_style = create_style(&mut doc, "#t{color:rgb(2,2,2)}");
     doc.mutate().prepend_nodes(head, &[new_style]);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(color(&doc, "#t"), [1, 1, 1]);
 
     // A later sibling of the existing `<style>` wins
     let body = query(&doc, "body");
     let later_style = create_style(&mut doc, "#t{color:rgb(4,4,4)}");
     doc.mutate().prepend_nodes(body, &[later_style]);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
     assert_eq!(color(&doc, "#t"), [4, 4, 4]);
 }
 
@@ -124,7 +124,7 @@ fn user_agent_sheet_for_earlier_node_does_not_panic() {
         Origin::UserAgent,
     );
     doc.add_stylesheet_for_node(sheet, a);
-    doc.resolve(0.0);
+    doc.resolve_at_time_origin();
 
     // The UA sheet applies, but cascades below the author sheet
     assert_eq!(color(&doc, "#u"), [5, 5, 5]);

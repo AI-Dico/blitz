@@ -910,6 +910,10 @@ impl DocumentMutator<'_> {
         child_ids: &[NodeId],
         insert_children_fn: &dyn Fn(&mut Node, &[NodeId]) -> usize,
     ) {
+        if self.would_make_a_cycle(child_ids, parent_id) {
+            return;
+        }
+
         let new_parent_is_in_document = self.doc.nodes[parent_id].flags.is_in_document();
         self.mutations_occurred |= new_parent_is_in_document && !child_ids.is_empty();
 
@@ -967,9 +971,13 @@ impl DocumentMutator<'_> {
             );
         }
 
+        // Whether any sheet may be out of place in the cascade. A connected child may own one
+        // anywhere in its subtree. So may a detached one, from before it is inserted.
+        let mut sheets_may_have_moved = false;
         for child_id in child_ids.iter().copied() {
             let child = &mut self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
+            sheets_may_have_moved |= new_parent_is_in_document && child_was_in_doc;
             child.parent = Some(parent_id);
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
             if new_parent_is_in_document && child.primary_styles().is_some() {
@@ -988,10 +996,14 @@ impl DocumentMutator<'_> {
             }
 
             if new_parent_is_in_document && !child_was_in_doc {
-                self.process_added_subtree(child_id);
+                sheets_may_have_moved |= self.process_added_subtree(child_id);
             } else if !new_parent_is_in_document && child_was_in_doc {
                 self.process_removed_subtree(child_id);
             }
+        }
+
+        if sheets_may_have_moved {
+            self.doc.reposition_moved_stylesheets(parent_id, child_ids);
         }
 
         // Transfer :focus-within from the old ancestor chain to the new one (the
@@ -1024,6 +1036,29 @@ impl DocumentMutator<'_> {
         self.maybe_record_node(parent_id);
     }
 
+    /// Whether any of `node_ids` is `parent_id` or an ancestor of it. The DOM forbids to insert
+    /// such nodes: every walk up the ancestors would follow the cycle forever. Methods which
+    /// detach nodes before they insert them check this first, so as not to lose the nodes.
+    fn would_make_a_cycle(&self, node_ids: &[NodeId], parent_id: NodeId) -> bool {
+        // Most inserted nodes are new and have no children (such as every node while parsing)
+        if !node_ids
+            .iter()
+            .any(|&id| id == parent_id || !self.doc.nodes[id].children.is_empty())
+        {
+            return false;
+        }
+        let mut current = Some(parent_id);
+        while let Some(id) = current {
+            if node_ids.contains(&id) {
+                #[cfg(feature = "tracing")]
+                tracing::warn!("Not inserting nodes: one of them contains the new parent");
+                return true;
+            }
+            current = self.doc.nodes[id].parent;
+        }
+        false
+    }
+
     /// The nearest preceding sibling of `node_id` in `parent_id`'s children
     /// that devtools show (not a whitespace-only text node or anonymous block)
     #[cfg(feature = "devtools")]
@@ -1048,6 +1083,9 @@ impl DocumentMutator<'_> {
     }
 
     pub fn reparent_children(&mut self, old_parent_id: NodeId, new_parent_id: NodeId) {
+        if self.would_make_a_cycle(&self.doc.nodes[old_parent_id].children, new_parent_id) {
+            return;
+        }
         let child_ids = std::mem::take(&mut self.doc.nodes[old_parent_id].children);
         self.maybe_record_node(old_parent_id);
         self.append_children(new_parent_id, &child_ids);
@@ -1101,6 +1139,9 @@ impl DocumentMutator<'_> {
     /// ParentNode's `prepend()`: insert the nodes at the start of `parent_id`'s
     /// children (ParentNode's `append()` is [`append_children`](Self::append_children))
     pub fn prepend_nodes(&mut self, parent_id: NodeId, node_ids: &[NodeId]) {
+        if self.would_make_a_cycle(node_ids, parent_id) {
+            return;
+        }
         self.detach_all(node_ids);
         match self.child_ids(parent_id).first().copied() {
             Some(first_child_id) => self.insert_nodes_before(first_child_id, node_ids),
@@ -1112,6 +1153,9 @@ impl DocumentMutator<'_> {
     /// with the given nodes. The existing children are detached rather than
     /// dropped, so that references to them remain valid.
     pub fn replace_children(&mut self, parent_id: NodeId, node_ids: &[NodeId]) {
+        if self.would_make_a_cycle(node_ids, parent_id) {
+            return;
+        }
         self.detach_all(node_ids);
         for child_id in self.child_ids(parent_id) {
             self.remove_node(child_id);
@@ -1127,6 +1171,9 @@ impl DocumentMutator<'_> {
         let Some(parent_id) = self.parent_id(anchor_id) else {
             return;
         };
+        if self.would_make_a_cycle(node_ids, parent_id) {
+            return;
+        }
         let viable_prev = self.viable_sibling(anchor_id, -1, node_ids);
         self.detach_all(node_ids);
         match viable_prev {
@@ -1146,6 +1193,9 @@ impl DocumentMutator<'_> {
         let Some(parent_id) = self.parent_id(anchor_id) else {
             return;
         };
+        if self.would_make_a_cycle(node_ids, parent_id) {
+            return;
+        }
         let viable_next = self.viable_sibling(anchor_id, 1, node_ids);
         self.detach_all(node_ids);
         match viable_next {
@@ -1163,6 +1213,9 @@ impl DocumentMutator<'_> {
         let Some(parent_id) = self.parent_id(anchor_id) else {
             return;
         };
+        if self.would_make_a_cycle(node_ids, parent_id) {
+            return;
+        }
         let viable_next = self.viable_sibling(anchor_id, 1, node_ids);
         self.detach_all(node_ids);
         if self.node_has_parent(anchor_id) {
@@ -1240,7 +1293,9 @@ impl<'doc> DocumentMutator<'doc> {
         self.eager_op_queue = ops;
     }
 
-    fn process_added_subtree(&mut self, node_id: NodeId) {
+    /// Returns whether a node of the subtree already owns a stylesheet
+    fn process_added_subtree(&mut self, node_id: NodeId) -> bool {
+        let mut owns_stylesheet = false;
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
             let node = &mut doc.nodes[node_id];
             node.flags.set(NodeFlags::IS_IN_DOCUMENT, true);
@@ -1255,6 +1310,8 @@ impl<'doc> DocumentMutator<'doc> {
             let NodeData::Element(ref mut element) = node.data else {
                 return;
             };
+
+            owns_stylesheet |= matches!(element.special_data, SpecialElementData::Stylesheet(_));
 
             // Custom widgets replace the element's built-in tag-specific behaviour
             #[cfg(feature = "custom-widget")]
@@ -1303,6 +1360,7 @@ impl<'doc> DocumentMutator<'doc> {
         });
 
         self.flush_eager_ops();
+        owns_stylesheet
     }
 
     fn process_removed_subtree(&mut self, node_id: NodeId) {
