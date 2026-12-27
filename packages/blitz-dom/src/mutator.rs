@@ -170,7 +170,11 @@ impl DocumentMutator<'_> {
 
     pub fn create_element(&mut self, name: QualName, attrs: Vec<Attribute>) -> NodeId {
         let mut data = ElementData::new(name, attrs);
-        data.flush_style_attribute(self.doc.guard(), &self.doc.url.url_extra_data());
+        data.flush_style_attribute(
+            self.doc.guard(),
+            &self.doc.url.url_extra_data(),
+            self.doc.quirks_mode(),
+        );
 
         // Stylo data is created by the style traversal (`ensure_data`): Stylo treats an
         // element having data as it having been styled.
@@ -215,9 +219,21 @@ impl DocumentMutator<'_> {
 
     // Node mutation methods
 
+    fn restyle_quirks_margins(&mut self, parent: NodeId, text: NodeId) {
+        let node = &self.doc.nodes[parent];
+        if node.selector_flags().get().intersects(
+            ElementSelectorFlags::HAS_EMPTY_SELECTOR
+                | ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR,
+        ) && let Some(i) = node.children.iter().position(|&id| id == text)
+        {
+            self.restyle_for_child_list_change(parent, (i..i + 1).into());
+        }
+    }
+
     /// Set the text of a text or comment node
     pub fn set_node_text(&mut self, node_id: NodeId, value: &str) {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        let quirks = self.doc.quirks_mode() == crate::QuirksMode::Quirks;
         let node = &mut self.doc.nodes[node_id];
 
         let text = match node.data {
@@ -241,6 +257,10 @@ impl DocumentMutator<'_> {
 
         let changed = text.content != value;
         if changed {
+            let substantial_changed = node_is_in_document
+                && quirks
+                && crate::quirks::substantial_text(&text.content)
+                    != crate::quirks::substantial_text(value);
             let emptiness_changed = text.content.is_empty() != value.is_empty();
             self.mutations_occurred |= node_is_in_document;
             text.content.clear();
@@ -260,6 +280,9 @@ impl DocumentMutator<'_> {
             // Also insert damage on the parent element, since text content changes
             // affect the parent's layout (text may wrap differently, change size, etc.)
             if let Some(parent_id) = parent_id {
+                if substantial_changed {
+                    self.restyle_quirks_margins(parent_id, node_id);
+                }
                 if node_is_in_document && emptiness_changed {
                     self.doc.invalidate_relative_selectors_for_empty(parent_id);
                 }
@@ -277,12 +300,17 @@ impl DocumentMutator<'_> {
         text: &str,
     ) -> Result<(), AppendTextErr> {
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
+        let quirks = self.doc.quirks_mode() == crate::QuirksMode::Quirks;
         let node = &mut self.doc.nodes[node_id];
         node.insert_damage(ALL_DAMAGE);
         node.mark_ancestors_dirty();
         let parent_id = node.parent;
         match node.text_data_mut() {
             Some(data) => {
+                let substantial_changed = node_is_in_document
+                    && quirks
+                    && !crate::quirks::substantial_text(&data.content)
+                    && crate::quirks::substantial_text(text);
                 let emptiness_changed = data.content.is_empty() && !text.is_empty();
                 data.content += text;
                 self.mutations_occurred |= node_is_in_document;
@@ -293,6 +321,9 @@ impl DocumentMutator<'_> {
                     );
                 }
                 if let Some(parent_id) = parent_id {
+                    if substantial_changed {
+                        self.restyle_quirks_margins(parent_id, node_id);
+                    }
                     if node_is_in_document && emptiness_changed {
                         self.doc.invalidate_relative_selectors_for_empty(parent_id);
                     }
@@ -466,7 +497,11 @@ impl DocumentMutator<'_> {
         }
 
         if name.expanded() == nsname!("style") {
-            element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
+            element.flush_style_attribute(
+                &self.doc.guard,
+                &self.doc.url.url_extra_data(),
+                self.doc.stylist.quirks_mode(),
+            );
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
             return;
         }
@@ -625,7 +660,11 @@ impl DocumentMutator<'_> {
         }
 
         if name.expanded() == nsname!("style") {
-            element.flush_style_attribute(&self.doc.guard, &self.doc.url.url_extra_data());
+            element.flush_style_attribute(
+                &self.doc.guard,
+                &self.doc.url.url_extra_data(),
+                self.doc.stylist.quirks_mode(),
+            );
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
         } else if (tag, attr) == tag_and_attr!("input", "type") {
             self.input_type_changed(node_id);
@@ -1423,6 +1462,12 @@ impl<'doc> DocumentMutator<'doc> {
             let tag = element.name.local.as_ref();
             match tag {
                 "title" => self.title_node = Some(node_id),
+                "table"
+                    if element.name.ns == ns!(html)
+                        && doc.stylist.quirks_mode() == crate::QuirksMode::Quirks =>
+                {
+                    doc.quirks_tables.insert(node_id);
+                }
                 "style" => {
                     self.style_nodes.insert(node_id);
                 }
@@ -1497,6 +1542,9 @@ impl<'doc> DocumentMutator<'doc> {
                 return;
             };
 
+            if element.name.local == local_name!("table") {
+                doc.quirks_tables.remove(&node_id);
+            }
             match &element.special_data {
                 SpecialElementData::SubDocument(_) => {
                     self.eager_op_queue
@@ -1588,6 +1636,7 @@ impl<'doc> DocumentMutator<'doc> {
             url.clone(),
             self.doc.shell_provider.clone(),
             StylesheetHandler {
+                quirks_mode: self.doc.quirks_mode(),
                 guard: self.doc.guard.clone(),
                 net_provider: self.doc.net_provider.clone(),
                 abort_signal: self.doc.abort_signal.clone(),

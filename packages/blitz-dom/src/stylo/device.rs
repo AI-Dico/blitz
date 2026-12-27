@@ -68,13 +68,14 @@ pub(crate) fn make_device(
     viewport: &Viewport,
     media_type: MediaType,
     font_ctx: Arc<Mutex<FontContext>>,
+    quirks_mode: QuirksMode,
 ) -> Device {
     Device::new(
         ComputedValues::initial_values_with_font_override(Font::initial_values()),
         Box::new(BlitzFontMetricsProvider { font_ctx }),
         "Submit Query".into(),
         document_random_hasher_key(),
-        make_media_data(viewport, media_type),
+        make_media_data(viewport, media_type, quirks_mode),
     )
 }
 
@@ -87,7 +88,11 @@ fn document_random_hasher_key() -> (u64, u64) {
 
 /// The [`MediaData`] (the media-query-visible state of the [`Device`]) for the given viewport
 /// and media type.
-pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> MediaData {
+pub(crate) fn make_media_data(
+    viewport: &Viewport,
+    media_type: MediaType,
+    quirks_mode: QuirksMode,
+) -> MediaData {
     let (width, height) = viewport.logical_size();
     let viewport_size = euclid::Size2D::new(width, height);
     let device_pixel_ratio = euclid::Scale::new(viewport.scale());
@@ -96,7 +101,7 @@ pub(crate) fn make_media_data(viewport: &Viewport, media_type: MediaType) -> Med
         viewport_size,
         device_size: viewport_size * device_pixel_ratio,
         device_pixel_ratio,
-        quirks_mode: QuirksMode::NoQuirks,
+        quirks_mode,
         prefers_color_scheme: match viewport.color_scheme {
             ColorScheme::Light => PrefersColorScheme::Light,
             ColorScheme::Dark => PrefersColorScheme::Dark,

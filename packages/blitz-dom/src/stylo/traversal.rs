@@ -6,8 +6,12 @@ use std::sync::Mutex;
 use crate::StyleThreading;
 use crate::node::{Node, NodeFlags};
 use style::global_style_data::STYLE_THREAD_POOL;
-use style::properties::ComputedValues;
+use style::invalidation::element::restyle_hints::RestyleHint;
+use style::properties::{
+    CSSWideKeyword, ComputedValues, LonghandId, PropertyDeclaration, PropertyDeclarationId,
+};
 use style::selector_parser::{PseudoElement, RestyleDamage};
+use style::values::specified::Color;
 use style::{
     Atom,
     context::{
@@ -36,6 +40,14 @@ static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
 
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
+        if self.quirks_tables.is_empty() {
+            self.resolve_stylist_inner::<false>(now);
+        } else {
+            self.resolve_stylist_inner::<true>(now);
+        }
+    }
+
+    fn resolve_stylist_inner<const QUIRKS_TABLES: bool>(&mut self, now: f64) {
         style::thread_state::enter(ThreadState::LAYOUT);
 
         let guard = &self.guard;
@@ -71,14 +83,14 @@ impl crate::document::BaseDocument {
         // components/layout_2020/lib.rs:983
         let root = BlitzNode(self.root_element());
         // dbg!(root);
-        let token = RecalcStyle::pre_traverse(root, &context);
+        let token = RecalcStyle::<QUIRKS_TABLES>::pre_traverse(root, &context);
 
         let mut nodes_needing_style_image_flush = Vec::new();
         let mut newly_hidden_nodes = Vec::new();
         let mut placeholder_nodes = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
-            let mut traverser = RecalcStyle::new(context);
+            let mut traverser = RecalcStyle::<QUIRKS_TABLES>::new(context);
             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
             let parallel = matches!(self.style_threading, StyleThreading::Parallel);
             let _traversal_lock = parallel.then(|| {
@@ -88,7 +100,32 @@ impl crate::document::BaseDocument {
             });
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
+            let before = QUIRKS_TABLES.then(|| self.stylist.device().body_text_color());
             style::driver::traverse_dom(&traverser, token, rayon_pool);
+            if let Some(before) = before {
+                // Stylo updates -moz-inherit-from-body, but does not invalidate its
+                // users when normal inheritance stops at an intervening element.
+                let color = crate::quirks::body_of(root.0)
+                    .and_then(Node::primary_styles)
+                    .map_or(style::color::AbsoluteColor::BLACK, |s| {
+                        *s.get_inherited_text().get_color()
+                    });
+                if color != before || color != self.stylist.device().body_text_color() {
+                    self.stylist.device().set_body_text_color(color);
+                    for &id in &self.quirks_tables {
+                        let table = BlitzNode(&self.nodes[id]);
+                        if let Some(mut data) = table.mutate_data() {
+                            data.hint |= RestyleHint::RECASCADE_SELF;
+                            table.mark_ancestors_dirty();
+                        }
+                    }
+                    let token =
+                        RecalcStyle::<QUIRKS_TABLES>::pre_traverse(root, &traverser.context);
+                    if token.should_traverse() {
+                        style::driver::traverse_dom(&traverser, token, rayon_pool);
+                    }
+                }
+            }
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
             // A subtree that becomes `display: none` skips the out-of-flow pass.
@@ -202,7 +239,7 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
     }
 }
 
-pub struct RecalcStyle<'a> {
+pub struct RecalcStyle<'a, const QUIRKS_TABLES: bool> {
     context: SharedStyleContext<'a>,
     /// Nodes whose `background-image`/`mask-image` layers need flushing to
     /// dedicated storage on the node (see `flush_image_layers_from_style`)
@@ -213,7 +250,7 @@ pub struct RecalcStyle<'a> {
     placeholder_nodes: Mutex<Vec<NodeId>>,
 }
 
-impl<'a> RecalcStyle<'a> {
+impl<'a, const QUIRKS_TABLES: bool> RecalcStyle<'a, QUIRKS_TABLES> {
     pub fn new(context: SharedStyleContext<'a>) -> Self {
         RecalcStyle {
             context,
@@ -224,8 +261,38 @@ impl<'a> RecalcStyle<'a> {
     }
 }
 
+/// What the winning `color` declaration asks for: a colour, or a CSS-wide keyword. Without a
+/// declaration, and for `currentcolor`, the colour is inherited.
+fn declared_color(style: &ComputedValues, guards: &StylesheetGuards) -> Option<CSSWideKeyword> {
+    for rule in style.rules().self_and_ancestors() {
+        let Some(source) = rule.style_source() else {
+            continue;
+        };
+        let level = rule.cascade_level();
+        for (decl, importance) in source
+            .read(level.guard(guards))
+            .declaration_importance_iter()
+            .rev()
+        {
+            if level.is_important() == importance.important()
+                && decl.id() == PropertyDeclarationId::Longhand(LonghandId::Color)
+            {
+                return match decl {
+                    PropertyDeclaration::Color(color) if color.0 == Color::CurrentColor => {
+                        Some(CSSWideKeyword::Inherit)
+                    }
+                    _ => decl.get_css_wide_keyword(),
+                };
+            }
+        }
+    }
+    Some(CSSWideKeyword::Inherit)
+}
+
 #[allow(unsafe_code)]
-impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
+impl<'dom, const QUIRKS_TABLES: bool> DomTraversal<BlitzNode<'dom>>
+    for RecalcStyle<'_, QUIRKS_TABLES>
+{
     fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
         &self,
         context: &mut StyleContext<BlitzNode<'dom>>,
@@ -245,7 +312,45 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             let on_letter_path = (el.flags.contains(NodeFlags::ON_FIRST_LETTER_PATH)
                 || el.first_letter().is_some())
             .then(|| letter_styles(&data));
+            let recascade_table = QUIRKS_TABLES
+                && el.element_data().is_some_and(|e| {
+                    e.name.local == markup5ever::local_name!("table")
+                        && e.name.ns == markup5ever::ns!(html)
+                })
+                && data.restyle_kind().is_some();
+            if recascade_table && data.has_styles() {
+                // Stylo's style diff precedes the correction below.
+                data.hint |= RestyleHint::RECASCADE_DESCENDANTS;
+            }
             recalc_style_at(self, context, el, &mut data, note_child);
+            // The UA declaration handles the default, but an explicit `initial` wins over
+            // that declaration. Only that CSS-wide value also uses §3.12.
+            let guards = &self.context.guards;
+            if recascade_table
+                && let Some(style) = data.styles.primary.as_mut()
+                && declared_color(style, guards) == Some(CSSWideKeyword::Initial)
+            {
+                let color = self.context.stylist.device().body_text_color();
+                Arc::make_mut(style)
+                    .mutate_inherited_text()
+                    .set_color(color);
+                // The pseudo-elements have inherited the colour already.
+                for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                    let Some(style) = data.styles.pseudos.get(&pseudo) else {
+                        continue;
+                    };
+                    if matches!(
+                        declared_color(style, guards),
+                        Some(CSSWideKeyword::Inherit | CSSWideKeyword::Unset)
+                    ) {
+                        let mut style = style.clone();
+                        Arc::make_mut(&mut style)
+                            .mutate_inherited_text()
+                            .set_color(color);
+                        data.styles.pseudos.set(&pseudo, style);
+                    }
+                }
+            }
 
             // A rule can compute identically on the block yet override an
             // inherited value when we cascade it again on the letter's span.

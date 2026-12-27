@@ -1,7 +1,7 @@
 //! An implementation for Html5ever's sink trait, allowing us to parse HTML into a DOM.
 
 use html5ever::ParseOpts;
-use html5ever::tokenizer::TokenizerOpts;
+use html5ever::tokenizer::{Doctype, DoctypeToken, TokenSink, TokenizerOpts};
 use html5ever::tree_builder::TreeBuilderOpts;
 use std::borrow::Cow;
 use std::cell::{Cell, Ref, RefCell, RefMut};
@@ -41,6 +41,11 @@ impl HtmlParserProvider for HtmlProvider {
         html: &str,
         config: blitz_dom::DocumentConfig,
     ) -> Box<dyn blitz_dom::Document> {
+        if config.iframe_srcdoc {
+            let mut doc = blitz_dom::BaseDocument::new(config);
+            DocumentHtmlParser::parse_html(&mut doc.mutate(), html, true);
+            return Box::new(blitz_dom::PlainDocument(doc));
+        }
         Box::new(crate::HtmlDocument::from_markup(html, config))
     }
 }
@@ -96,22 +101,39 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     /// [`parse_markup_into_mutator`](Self::parse_markup_into_mutator) to sniff the
     /// content and choose between HTML and XML parsing automatically.
     pub fn parse_into_mutator<'a, 'd>(mutr: &'a mut DocumentMutator<'d>, html: &str) {
-        let mut sink = DocumentHtmlParser::new(mutr);
-        sink.is_xml = false;
+        Self::parse_html(mutr, html, false);
+    }
+
+    fn parse_html(mutr: &mut DocumentMutator<'_>, html: &str, iframe_srcdoc: bool) {
+        // A document that already has content keeps its mode (setting it is refused), so
+        // the tree has to be built in that mode too.
+        let mode = mutr.doc.quirks_mode();
+        let forced =
+            (mutr.doc.has_quirks_override() || !mutr.doc.set_quirks_mode(mode)).then_some(mode);
+        let sink = DocumentHtmlParser::new(mutr);
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
             tree_builder: TreeBuilderOpts {
                 exact_errors: false,
                 scripting_enabled: false, // Enables parsing of <noscript> tags
-                iframe_srcdoc: false,
+                iframe_srcdoc,
                 drop_doctype: true,
                 quirks_mode: QuirksMode::NoQuirks,
             },
         };
-        html5ever::parse_document(sink, opts)
-            .from_utf8()
-            .read_from(&mut html.as_bytes())
-            .unwrap();
+        let parser = html5ever::parse_document(sink, opts);
+        if let Some(mode) = forced {
+            // TreeBuilderOpts only sets the *initial* mode. Consume the initial
+            // insertion mode with a dropped doctype so that a real (or absent)
+            // doctype cannot override how the builder handles <p><table>.
+            let dt = Doctype {
+                name: Some("html".into()),
+                force_quirks: mode == blitz_dom::QuirksMode::Quirks,
+                ..Default::default()
+            };
+            let _ = parser.tokenizer.sink.process_token(DoctypeToken(dt), 1);
+        }
+        parser.from_utf8().read_from(&mut html.as_bytes()).unwrap();
     }
 
     /// Parse the input as XML (XHTML), regardless of its content.
@@ -122,6 +144,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
     /// as content sniffing cannot detect all XHTML documents (e.g. ones with a plain
     /// `<!DOCTYPE html>` doctype).
     pub fn parse_xml_into_mutator<'a, 'd>(mutr: &'a mut DocumentMutator<'d>, xml: &str) {
+        mutr.doc.set_quirks_mode(blitz_dom::QuirksMode::NoQuirks);
         let mut sink = DocumentHtmlParser::new(mutr);
         sink.is_xml = true;
         xml5ever::driver::parse_document(sink, Default::default())
@@ -156,6 +179,11 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
         element_id: NodeId,
         html: &str,
     ) {
+        let quirks_mode = match mutr.doc.quirks_mode() {
+            blitz_dom::QuirksMode::Quirks => QuirksMode::Quirks,
+            blitz_dom::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
+            blitz_dom::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
+        };
         let sink = DocumentHtmlParser::new(mutr);
 
         let opts = ParseOpts {
@@ -165,7 +193,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
                 scripting_enabled: false, // Enables parsing of <noscript> tags
                 iframe_srcdoc: false,
                 drop_doctype: true,
-                quirks_mode: QuirksMode::NoQuirks,
+                quirks_mode,
             },
         };
         html5ever::driver::parse_fragment_for_element(sink, opts, element_id, false, None)
@@ -311,6 +339,16 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
 
     fn set_quirks_mode(&self, mode: QuirksMode) {
         self.quirks_mode.set(mode);
+        // html5ever calls this before creating the first element, which can
+        // itself have a style attribute. Waiting for finish() is too late.
+        let mut mutr = self.mutr();
+        if !self.is_xml && !mutr.doc.has_quirks_override() {
+            mutr.doc.set_quirks_mode(match mode {
+                QuirksMode::Quirks => blitz_dom::QuirksMode::Quirks,
+                QuirksMode::LimitedQuirks => blitz_dom::QuirksMode::LimitedQuirks,
+                QuirksMode::NoQuirks => blitz_dom::QuirksMode::NoQuirks,
+            });
+        }
     }
 
     fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<html5ever::Attribute>) {

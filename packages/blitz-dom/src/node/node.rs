@@ -2,6 +2,7 @@ use super::SpecialElementData;
 use crate::Document;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
+use crate::stylo::BlitzNode;
 use bitflags::bitflags;
 use blitz_traits::events::{
     BlitzPointerEvent, BlitzPointerId, BlitzScrollEvent, DomEventData, HitResult, PointerCoords,
@@ -22,7 +23,7 @@ use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::overflow_x::T as Overflow;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
-use style::dom::OpaqueNode;
+use style::dom::{OpaqueNode, TDocument};
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -1514,9 +1515,10 @@ impl Node {
     }
 
     pub fn flush_style_attribute(&mut self, url_extra_data: &UrlExtraData) {
+        let quirks_mode = BlitzNode(self).quirks_mode();
         if let NodeData::Element(ref mut elem_data) = self.data {
             if let Some(guard) = elem_data.guard.clone() {
-                elem_data.flush_style_attribute(&guard, url_extra_data);
+                elem_data.flush_style_attribute(&guard, url_extra_data, quirks_mode);
             }
         }
     }

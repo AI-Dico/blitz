@@ -7,6 +7,8 @@ use selectors::sink::Push;
 use style::Atom;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::color::AbsoluteColor;
+use style::context::QuirksMode;
+use style::dom::TDocument;
 use style::properties::{Importance, PropertyDeclaration, PropertyDeclarationBlock};
 use style::rule_tree::{CascadeLevel, CascadeOrigin, StyleSourceBorrow};
 use style::servo_arc::Arc as ServoArc;
@@ -14,10 +16,13 @@ use style::shared_lock::Locked;
 use style::stylesheets::layer_rule::LayerOrder;
 use style::values::computed::text::TextAlign as StyloTextAlign;
 use style::values::generics::{NonNegative, length::Size};
+use style::values::specified::text::{TextWrapMode, WhiteSpaceCollapse};
 use style::values::specified::{
     BorderSideWidth, Color, ColorPropertyValue, LengthPercentage, Margin, NoCalcLength,
     NoCalcPercentage, XLang,
 };
+
+use super::BlitzNode;
 
 use crate::node::{ElementData, Node};
 use crate::{matches_tag, nsname};
@@ -451,6 +456,22 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             let is_cell = matches_tag!(tag, "td" | "th");
             let ignoring_zero = is_cell || (is_width && *tag == local_name!("table"));
             if let Some(length) = parse_size_attr(value, ignoring_zero) {
+                // A cell with a length as its width ignores `nowrap` in quirks mode.
+                // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
+                if is_cell
+                    && is_width
+                    && matches!(length, LengthPercentage::Length(_))
+                    && elem
+                        .attrs()
+                        .iter()
+                        .any(|attr| attr.name.expanded() == nsname!("nowrap"))
+                    && BlitzNode(node).quirks_mode() == QuirksMode::Quirks
+                {
+                    hints.push(PropertyDeclaration::TextWrapMode(TextWrapMode::Wrap));
+                    hints.push(PropertyDeclaration::WhiteSpaceCollapse(
+                        WhiteSpaceCollapse::Collapse,
+                    ));
+                }
                 hints.push(if is_width {
                     PropertyDeclaration::Width(size(length))
                 } else {

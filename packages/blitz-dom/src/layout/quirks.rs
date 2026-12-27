@@ -1,278 +1,317 @@
-//! The quirks-mode rules for the root and the body of a quirks-mode document.
-//!
-//! In quirks mode the `html` element fills the viewport and the `body` element fills the
-//! `html` element (the quirks standard, §3.6 and §3.7). Both rules are about the *used*
-//! height of a box, and a used height is not something a stylesheet can say: the rule is a
-//! border box of the viewport's height less the box's own margins, and no `height` or
-//! `min-height` declaration can say that. The layout applies the rules here instead, as a
-//! minimum height on the two boxes.
-//!
-//! A minimum is what the rules come to: they take the larger of the viewport's height and the
-//! height the box would have anyway, so a document whose content is taller than the viewport
-//! still grows with its content, and one whose content is shorter has the viewport's height.
-//!
-//! The rules are written in terms of the block axis, which for a horizontal writing mode is
-//! the vertical one. A document with a vertical writing mode is laid out with the rules for
-//! its horizontal axis, which the rules do not ask for.
-
-use style::properties::ComputedValues;
-use style::properties::generated::longhands::box_sizing::computed_value::T as BoxSizing;
-use style::values::computed::length_percentage::Unpacked;
-use style::values::computed::{BorderSideWidth, LengthPercentage};
-use style::values::generics::NonNegative;
-use style::values::generics::length::{GenericMargin, GenericSize};
-use style::values::specified::border::BorderStyle;
-use style::values::specified::box_::{Display, DisplayInside, DisplayOutside};
+//! Quirks Standard §§3.5-7. Taffy works in logical axes: height is the block size,
+//! including when the root takes its writing mode from the body. Resolve the two
+//! floors with the same style getters and percentage bases as the layout itself.
 
 use blitz_traits::node_id::NodeId;
-#[cfg(feature = "floats")]
+use markup5ever::{local_name, ns};
+use style::values::computed::ColumnSpan;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use stylo_taffy::CopyStyleGetters;
+use taffy::{
+    BoxSizing, CompactLength, CoreStyle, LayoutInput, MaybeMath, MaybeResolve, ResolveOrZero, Size,
+};
 
-use crate::document::BaseDocument;
-use crate::node::Node;
-use crate::quirks::QuirksMode;
+use super::{LayoutPassState, resolve_calc_value};
+use crate::quirks::body_of;
+use crate::{BaseDocument, dom_node_id};
 
-/// A margin value: a length, a percentage, `auto`, or one of the anchor-sizing functions.
-type MarginVal = GenericMargin<LengthPercentage>;
-/// A `height` or `width` value.
-type Size = GenericSize<NonNegative<LengthPercentage>>;
-
-/// The minimum heights the quirks-mode rules give the root and the body of a document.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Floors {
-    /// The document element and the minimum height the rules give it, in the terms of the box's
-    /// own `box-sizing`.
-    pub(crate) root: Option<(NodeId, f32)>,
-    /// The body element and the minimum height the rules give it, in the terms of the box's own
-    /// `box-sizing`.
-    pub(crate) body: Option<(NodeId, f32)>,
+    pub(super) root: Option<(NodeId, f32)>,
+    pub(super) body: Option<(NodeId, f32)>,
+    // Taffy's root auto-width stretch otherwise bypasses min/max constraints.
+    root_inline: Option<(NodeId, f32)>,
 }
 
-/// The measurements the rules need from a box.
+/// Both rules compare border boxes, but Taffy's minimum is in box-sizing units.
 struct Edges {
-    /// The used margins on the block axis, top and bottom together.
-    block_margin: f32,
-    /// The used padding and border on the block axis, top and bottom together.
-    block_padding_border: f32,
-    /// The used margins on the inline axis, left and right together.
-    inline_margin: f32,
-    /// The used padding and border on the inline axis, left and right together.
-    inline_padding_border: f32,
-    /// Whether the box's height is its border box rather than its content box.
-    border_box: bool,
-    /// The box's own `min-height`, in the terms of its `box-sizing`.
-    min_height: Option<f32>,
+    margin: Size<f32>,
+    padding_border: Size<f32>,
+    adjustment: Size<f32>,
+    min: Size<Option<f32>>,
 }
 
-/// The floors for a document, from the mode it is in.
-pub(crate) fn floors_for(doc: &BaseDocument) -> Floors {
-    let root = doc.try_root_element();
-    let body = root.and_then(|root| body_of(doc, root));
-    let viewport = doc.stylist.device().au_viewport_size();
-    Floors::for_document(
-        doc.quirks_mode(),
-        root,
-        body,
-        (viewport.width.to_f32_px(), viewport.height.to_f32_px()),
-    )
-}
+impl Edges {
+    fn new(style: &impl CoreStyle, parent: Size<f32>) -> Self {
+        let inline = Some(parent.width);
+        let margin = style
+            .margin()
+            .resolve_or_zero(inline, resolve_calc_value)
+            .sum_axes();
+        let padding = style.padding().resolve_or_zero(inline, resolve_calc_value);
+        let border = style.border().resolve_or_zero(inline, resolve_calc_value);
+        let padding_border = (padding + border).sum_axes();
+        let adjustment = if style.box_sizing() == BoxSizing::ContentBox {
+            padding_border
+        } else {
+            Size::ZERO
+        };
+        let min = style
+            .min_size()
+            .maybe_resolve(parent.map(Some), resolve_calc_value);
+        Self {
+            margin,
+            padding_border,
+            adjustment,
+            min,
+        }
+    }
 
-/// The document's body element, if it has one.
-fn body_of<'doc>(doc: &'doc BaseDocument, root: &Node) -> Option<&'doc Node> {
-    root.children.iter().find_map(|id| {
-        let node = doc.get_node(*id)?;
-        node.data
-            .downcast_element()
-            .is_some_and(|element| element.name.local == markup5ever::local_name!("body"))
-            .then_some(node)
-    })
+    fn floor(&self, block: f32) -> f32 {
+        (block - self.margin.height - self.adjustment.height).max(self.min.height.unwrap_or(0.))
+    }
 }
 
 impl Floors {
-    /// The floors for a document in `mode`.
-    ///
-    /// `root` is the document element and `body` the document's body element; `viewport` is
-    /// the size of the initial containing block in CSS pixels.
-    pub(crate) fn for_document(
-        mode: QuirksMode,
-        root: Option<&Node>,
-        body: Option<&Node>,
-        viewport: (f32, f32),
-    ) -> Floors {
-        let mut floors = Floors::default();
-        // The rules apply to quirks-mode documents only: a limited-quirks document is laid out
-        // by the CSS rules alone.
-        if mode != QuirksMode::Quirks {
+    fn for_document(doc: &BaseDocument) -> Self {
+        let mut floors = Self::default();
+        let Some(root) = doc.try_root_element() else {
+            return floors;
+        };
+        if !root
+            .element_data()
+            .is_some_and(|el| el.name.ns == ns!(html) && el.name.local == local_name!("html"))
+            || root.primary_styles().is_none()
+        {
             return floors;
         }
-        let (width, height) = viewport;
-        let Some(root) = root else {
-            return floors;
+        let viewport = doc.stylist.device().au_viewport_size();
+        let viewport = Size {
+            width: viewport.width.to_f32_px(),
+            height: viewport.height.to_f32_px(),
         };
-        let Some(root_style) = root.primary_styles() else {
-            return floors;
+        #[cfg(feature = "writing-mode")]
+        let (style, viewport) = {
+            let wm = doc.root_layout_wm(root.id);
+            (
+                root.layout_style_in(wm),
+                if wm.is_vertical() {
+                    viewport.transpose()
+                } else {
+                    viewport
+                },
+            )
         };
-        // The rules apply to a root element whose height is not set: a root element with a
-        // height of its own is laid out by the CSS rules alone.
-        if !height_is_auto(&root_style) {
-            return floors;
-        }
-        let Some(root_edges) = edges(&root_style, width, height) else {
-            return floors;
-        };
+        #[cfg(not(feature = "writing-mode"))]
+        let style = root.layout_style();
 
-        // The root element fills the viewport: its border box is the viewport's height less its
-        // own margins (§3.6).
-        let root_border_box = height - root_edges.block_margin;
-        let root_content_box = root_border_box - root_edges.block_padding_border;
-        floors.root = Some((
-            root.id,
-            minimum(
-                root_border_box,
-                root_content_box,
-                root_edges.border_box,
-                root_edges.min_height,
-            ),
-        ));
+        let edges = Edges::new(&style, viewport);
+        let size = style.size();
+        let max = style
+            .max_size()
+            .maybe_resolve(viewport.map(Some), resolve_calc_value);
+        let specified = size.maybe_resolve(viewport.map(Some), resolve_calc_value);
+        let stretch = viewport - edges.margin - edges.adjustment;
+        let used = specified.unwrap_or(stretch).maybe_clamp(edges.min, max) + edges.adjustment;
+        if size.width.is_auto()
+            && !style.position().is_out_of_flow()
+            && used.width != viewport.width - edges.margin.width
+        {
+            floors.root_inline = Some((root.id, used.width.max(edges.padding_border.width)));
+        }
+        let mut content = (used - edges.padding_border).map(|v| v.max(0.));
+        if size.height.is_auto() {
+            let floor = edges.floor(viewport.height);
+            floors.root = Some((root.id, floor));
+            content.height =
+                (floor + edges.adjustment.height - edges.padding_border.height).max(0.);
+        }
 
-        // The body fills the html element: its border box is the html element's content box
-        // less its own margins (§3.7).
-        let Some(body) = body else {
+        let Some(body) = body_of(root) else {
             return floors;
         };
-        let Some(body_style) = body.primary_styles() else {
+        let Some(computed) = body.primary_styles() else {
             return floors;
         };
-        if !height_is_auto(&body_style) || !body_is_in_flow(&body_style) {
+        let body_style = body.layout_style();
+        if !body_style.size().height.is_auto()
+            || body_style.position().is_out_of_flow()
+            || computed.clone_float() != style::values::computed::Float::None
+            || computed.clone_display().outside() != DisplayOutside::Block
+            || (computed.get_column().column_span == ColumnSpan::All
+                && style.style.get_column().is_multicol())
+        {
             return floors;
         }
-        // The body's margins and padding resolve against the html element's content width.
-        let containing_width = width - root_edges.inline_margin - root_edges.inline_padding_border;
-        let Some(body_edges) = edges(&body_style, containing_width, root_content_box) else {
-            return floors;
-        };
-        let body_border_box = root_content_box - body_edges.block_margin;
-        let body_content_box = body_border_box - body_edges.block_padding_border;
-        floors.body = Some((
-            body.id,
-            minimum(
-                body_border_box,
-                body_content_box,
-                body_edges.border_box,
-                body_edges.min_height,
-            ),
-        ));
+        let edges = Edges::new(&body_style, content);
+        #[cfg(feature = "writing-mode")]
+        let content =
+            if doc.root_layout_wm(root.id).is_vertical() != body.writing_mode().is_vertical() {
+                content.transpose()
+            } else {
+                content
+            };
+        floors.body = Some((body.id, edges.floor(content.height)));
         floors
     }
-}
 
-/// The minimum height a box gets, in the terms of its own `box-sizing`.
-fn minimum(
-    border_box: f32,
-    content_box: f32,
-    sizes_with_border_box: bool,
-    own_min_height: Option<f32>,
-) -> f32 {
-    let floor = if sizes_with_border_box {
-        border_box
-    } else {
-        content_box
-    };
-    // The box's own `min-height` is a floor as well, and the larger of the two wins.
-    own_min_height.map_or(floor, |own| own.max(floor))
-}
-
-/// Whether the box's height is not set, which is when the quirks-mode rules apply to it.
-fn height_is_auto(style: &ComputedValues) -> bool {
-    matches!(style.get_position().height, Size::Auto)
-}
-
-/// Whether the body is laid out in flow, which the quirks-mode rules ask for.
-fn body_is_in_flow(style: &ComputedValues) -> bool {
-    let position = stylo_taffy::convert::position(style.get_box().position);
-    if matches!(position, taffy::Position::Absolute | taffy::Position::Fixed) {
-        return false;
+    pub(super) fn update(doc: &mut BaseDocument) {
+        let floors = Self::for_document(doc);
+        let old = std::mem::replace(&mut doc.quirks_floors, floors);
+        if old != floors {
+            // Neither floor is part of Taffy's input key. The former body may
+            // still be in the tree after a different body became the first.
+            for (id, _) in [
+                old.root,
+                old.body,
+                floors.root,
+                floors.body,
+                old.root_inline,
+                floors.root_inline,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let mut next = Some(id);
+                while let Some(node) = next.and_then(|id| doc.nodes.get_mut(id)) {
+                    node.clear_layout_cache();
+                    next = node.layout_parent.get();
+                }
+            }
+        }
     }
-    #[cfg(feature = "floats")]
-    if !matches!(style.clone_float(), style::values::computed::Float::None) {
-        return false;
-    }
-    !is_inline_level(&style.get_box().display)
-}
 
-/// Whether the box is inline-level, which the quirks-mode rules exclude.
-fn is_inline_level(display: &Display) -> bool {
-    match (display.outside(), display.inside()) {
-        (DisplayOutside::Inline, _) => true,
-        // An inline block is a flow root inside a block, as a flow root is.
-        (DisplayOutside::Block, DisplayInside::FlowRoot) => true,
-        _ => false,
+    /// The inputs of the root with its used width, if Taffy would get that wrong.
+    pub(super) fn root_inputs(&self, id: NodeId, inputs: &LayoutInput) -> Option<LayoutInput> {
+        let (_, inline) = self.root_inline.filter(|(root, _)| *root == id)?;
+        let mut inputs = *inputs;
+        inputs.known_dimensions.width = Some(inline);
+        Some(inputs)
+    }
+
+    pub(super) fn minimum(&self, id: NodeId) -> Option<f32> {
+        self.root
+            .filter(|(node, _)| *node == id)
+            .or_else(|| self.body.filter(|(node, _)| *node == id))
+            .map(|(_, value)| value)
     }
 }
 
-/// The measurements the rules need from a box, or `None` when one of them cannot be known
-/// without laying the box out.
-fn edges(style: &ComputedValues, containing_width: f32, containing_height: f32) -> Option<Edges> {
-    let margin = style.get_margin();
-    let block_margin = used_margin(&margin.margin_top, containing_width)?
-        + used_margin(&margin.margin_bottom, containing_width)?;
-    let inline_margin = used_margin(&margin.margin_left, containing_width)?
-        + used_margin(&margin.margin_right, containing_width)?;
-
-    let padding = style.get_padding();
-    let block_padding = used_length(&padding.padding_top.0, containing_width)?
-        + used_length(&padding.padding_bottom.0, containing_width)?;
-    let inline_padding = used_length(&padding.padding_left.0, containing_width)?
-        + used_length(&padding.padding_right.0, containing_width)?;
-
-    let border = style.get_border();
-    let block_border = border_width(&border.border_top_width, border.border_top_style)
-        + border_width(&border.border_bottom_width, border.border_bottom_style);
-    let inline_border = border_width(&border.border_left_width, border.border_left_style)
-        + border_width(&border.border_right_width, border.border_right_style);
-
-    let min_height = match &style.get_position().height {
-        Size::Auto => None,
-        Size::LengthPercentage(length) => Some(used_length(&length.0, containing_height)?),
-        // The sizing keywords are not lengths.
-        _ => return None,
-    };
-
-    Some(Edges {
-        block_margin,
-        block_padding_border: block_padding + block_border,
-        inline_margin,
-        inline_padding_border: inline_padding + inline_border,
-        border_box: matches!(style.get_position().box_sizing, BoxSizing::BorderBox),
-        min_height,
-    })
-}
-
-/// The used width of a border side, in pixels. A border with no style has no width.
-fn border_width(width: &BorderSideWidth, style: BorderStyle) -> f32 {
-    if style.none_or_hidden() {
-        return 0.0;
+impl LayoutPassState<'_> {
+    pub(super) fn quirks_layout(
+        &mut self,
+        node_id: taffy::NodeId,
+        mut inputs: LayoutInput,
+        block_ctx: Option<&mut taffy::BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        let id = dom_node_id(node_id);
+        let parent_height = inputs.parent_size.height;
+        let (basis, mut depends) = self.percentage_basis(id, &mut inputs);
+        let inherited = self.quirks_basis;
+        // Taffy keys a measured size by the parent's width alone, so the parent's height has
+        // to be compared here as well. Only a definite one resolves min-height and max-height.
+        let given = parent_height.or(inherited);
+        let key = (parent_height.is_some(), given);
+        if let Some(&cached) = self.quirks_bases.get(&id) {
+            if cached != key {
+                self.nodes[id].clear_layout_cache();
+                self.quirks_bases.remove(&id);
+            } else {
+                depends = true;
+            }
+        }
+        // Tables use a prebuilt grid rather than the core style. Preserve the
+        // author's minimum in case this box is no longer the body next time.
+        let old_min = self.quirks_floors.minimum(id).and_then(|floor| {
+            Some(std::mem::replace(
+                self.table_minimum(id)?,
+                taffy::LengthPercentageAuto::length(floor),
+            ))
+        });
+        let used = std::mem::take(&mut self.used_quirks_basis);
+        self.quirks_basis = basis;
+        let output = self.cached_layout(node_id, inputs, block_ctx);
+        self.quirks_basis = inherited;
+        if let Some(min) = old_min {
+            *self.table_minimum(id).unwrap() = min;
+        }
+        // Record a dependency only on the path back up to the containing block.
+        depends |= self.used_quirks_basis && basis == given;
+        if depends {
+            self.quirks_bases.insert(id, key);
+        }
+        self.used_quirks_basis = used || (depends && parent_height.is_none());
+        output
     }
-    width.0.to_f32_px()
-}
 
-/// The used value of a margin, in pixels. A percentage resolves against the containing block's
-/// width.
-fn used_margin(value: &MarginVal, containing_width: f32) -> Option<f32> {
-    match value {
-        MarginVal::Auto => Some(0.0),
-        MarginVal::LengthPercentage(length) => used_length(length, containing_width),
-        // The anchor-sizing functions need the anchor, which the layout has not found yet.
-        _ => None,
+    fn table_minimum(&mut self, id: NodeId) -> Option<&mut taffy::LengthPercentageAuto> {
+        let crate::node::SpecialElementData::TableRoot(ctx) =
+            &mut self.nodes[id].element_data_mut()?.special_data
+        else {
+            return None;
+        };
+        Some(&mut std::sync::Arc::get_mut(ctx)?.style.min_size.height)
     }
-}
 
-/// The used value of a length or percentage, in pixels, or `None` when it is a `calc()`, which
-/// the layout resolves itself.
-fn used_length(value: &LengthPercentage, basis: f32) -> Option<f32> {
-    match value.unpack() {
-        Unpacked::Length(length) => Some(length.px()),
-        Unpacked::Percentage(percentage) => Some(percentage.0 * basis),
-        Unpacked::Calc(_) => None,
+    /// §3.5: only a percentage block size can use the more distant containing
+    /// block. Auto flow boxes pass the fallback down without becoming definite.
+    fn percentage_basis(&self, id: NodeId, inputs: &mut LayoutInput) -> (Option<f32>, bool) {
+        if let Some(changed) = self.quirks_floors.root_inputs(id, inputs) {
+            *inputs = changed;
+        }
+        let node = &self.nodes[id];
+        let Some(computed) = node.primary_styles() else {
+            return (None, false);
+        };
+        let display = computed.clone_display();
+        let position = stylo_taffy::convert::position(computed.get_box().position);
+        #[cfg(feature = "writing-mode")]
+        if self.layout_wm_of(id).is_vertical() != self.layout_wm.is_vertical() {
+            return (None, false);
+        }
+        #[cfg(feature = "writing-mode")]
+        let style = node.layout_style_in(self.layout_wm_of(id));
+        #[cfg(not(feature = "writing-mode"))]
+        let style = node.layout_style();
+        let height = style.size().height;
+        if height.is_auto()
+            && position != taffy::Position::Absolute
+            && matches!(
+                display.inside(),
+                DisplayInside::Flow | DisplayInside::FlowRoot
+            )
+        {
+            return (inputs.parent_size.height.or(self.quirks_basis), false);
+        }
+        if inputs.parent_size.height.is_none()
+            && inputs.known_dimensions.height.is_none()
+            && !position.is_out_of_flow()
+            && height.into_raw().tag() == CompactLength::PERCENT_TAG
+            && display.outside() != DisplayOutside::TableCaption
+            && !matches!(
+                display.inside(),
+                DisplayInside::TableRow
+                    | DisplayInside::TableRowGroup
+                    | DisplayInside::TableHeaderGroup
+                    | DisplayInside::TableFooterGroup
+                    | DisplayInside::TableCell
+            )
+        {
+            // The containing block is another one, so min-height and max-height use it too
+            // (https://github.com/whatwg/quirks/issues/95).
+            if let Some(value) = height.maybe_resolve(self.quirks_basis, resolve_calc_value) {
+                let inline = inputs.parent_size.width;
+                let padding = style.padding().resolve_or_zero(inline, resolve_calc_value);
+                let border = style.border().resolve_or_zero(inline, resolve_calc_value);
+                let pb = (padding + border).sum_axes().height;
+                let min = style
+                    .min_size()
+                    .height
+                    .maybe_resolve(self.quirks_basis, resolve_calc_value);
+                let max = style
+                    .max_size()
+                    .height
+                    .maybe_resolve(self.quirks_basis, resolve_calc_value);
+                let adjustment = if style.box_sizing() == BoxSizing::ContentBox {
+                    pb
+                } else {
+                    0.
+                };
+                inputs.known_dimensions.height =
+                    Some((value.maybe_clamp(min, max) + adjustment).max(pb));
+            }
+            return (None, true);
+        }
+        (None, false)
     }
 }

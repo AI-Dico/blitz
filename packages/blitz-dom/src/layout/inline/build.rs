@@ -84,13 +84,19 @@ pub(crate) fn build_inline_layout_into(
             // path already asks for it; without the same span here a marker like
             // disclosure-closed (U+25B8) falls back to the element's own font and
             // renders as a missing glyph.
+            // The glyph stands in for one of the element's font, so it must not make the line
+            // taller. The space is in that font and gives the line its height.
             Marker::Char(char) => {
                 builder.push_modified_span(
-                    [parley::StyleProperty::FontFamily(BULLET_FONT_FAMILY.into())],
+                    [
+                        parley::StyleProperty::FontFamily(BULLET_FONT_FAMILY.into()),
+                        parley::StyleProperty::LineHeight(parley::LineHeight::Absolute(0.)),
+                    ],
                     CaseTransform::NONE,
                 );
-                builder.push_generated_text(marker_id, &format!("{char} "));
+                builder.push_generated_text(marker_id, char.encode_utf8(&mut [0u8; 4]));
                 builder.pop_span();
+                builder.push_generated_text(marker_id, " ");
             }
             Marker::String(str) => builder.push_generated_text(marker_id, str),
         }

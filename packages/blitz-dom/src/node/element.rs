@@ -866,7 +866,12 @@ impl ElementData {
                 })
     }
 
-    pub fn flush_style_attribute(&mut self, guard: &SharedRwLock, url_extra_data: &UrlExtraData) {
+    pub fn flush_style_attribute(
+        &mut self,
+        guard: &SharedRwLock,
+        url_extra_data: &UrlExtraData,
+        quirks_mode: QuirksMode,
+    ) {
         let style = self
             .attrs
             .iter()
@@ -876,7 +881,7 @@ impl ElementData {
                 &attr.value,
                 url_extra_data,
                 None,
-                QuirksMode::NoQuirks,
+                quirks_mode,
                 CssRuleType::Style,
             )))
         });
@@ -888,9 +893,9 @@ impl ElementData {
         value: &str,
         guard: &SharedRwLock,
         url_extra_data: UrlExtraData,
+        quirks_mode: QuirksMode,
     ) -> bool {
-        let mut context =
-            author_parser_context(&url_extra_data, CssRuleType::Style, QuirksMode::NoQuirks);
+        let mut context = author_parser_context(&url_extra_data, CssRuleType::Style, quirks_mode);
 
         let Ok(property_id) = PropertyId::parse(name, &context) else {
             #[cfg(feature = "tracing")]

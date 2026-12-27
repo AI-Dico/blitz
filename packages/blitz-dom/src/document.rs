@@ -291,8 +291,13 @@ pub struct BaseDocument {
     /// How deeply this document is nested within other documents
     /// (0 for a root document). Used to limit `<iframe>` nesting depth.
     pub(crate) subdocument_depth: usize,
-    /// The rendering mode the document is in (see [`QuirksMode`]).
-    pub(crate) quirks_mode: QuirksMode,
+    /// Whether to ignore the HTML parser’s doctype decision.
+    quirks_override: bool,
+    pub(crate) quirks_floors: crate::layout::quirks::Floors,
+    /// Only layouts that looked past auto-height blocks need a second cache key.
+    pub(crate) quirks_bases: HashMap<NodeId, (bool, Option<f32>)>,
+    /// Tables whose color can depend on the body across an intervening color override.
+    pub(crate) quirks_tables: HashSet<NodeId>,
 
     // Events
     pub(crate) tx: Sender<DocumentEvent>,
@@ -536,8 +541,8 @@ impl BaseDocument {
 
         let viewport = config.viewport.unwrap_or_default();
         let media_type = config.media_type.unwrap_or_else(MediaType::screen);
-        let device = make_device(&viewport, media_type.clone(), font_ctx.clone());
-        let quirks_mode = config.quirks_mode.unwrap_or(QuirksMode::NoQuirks);
+        let quirks_mode = QuirksMode::NoQuirks;
+        let device = make_device(&viewport, media_type.clone(), font_ctx.clone(), quirks_mode);
         let stylist = Stylist::new(device, quirks_mode);
         let snapshots = SnapshotMap::new();
         let nodes = Box::new(NodeTree::new());
@@ -588,7 +593,10 @@ impl BaseDocument {
             time_origin: config.time_origin,
             frame_time: config.time_origin,
             subdocument_depth: config.subdocument_depth,
-            quirks_mode,
+            quirks_override: config.quirks_mode.is_some(),
+            quirks_floors: Default::default(),
+            quirks_tables: HashSet::new(),
+            quirks_bases: HashMap::new(),
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
@@ -658,15 +666,14 @@ impl BaseDocument {
 
         // Initialise document with root Document node
         doc.root_node_id = doc.create_node(NodeData::Document(Box::default()));
-        // The document node carries the mode, so that the style engine can ask the document
-        // which mode it is in (see `BlitzNode::quirks_mode`).
-        if let NodeData::Document(data) = &mut doc.root_node_mut().data {
-            data.quirks_mode = quirks_mode;
-        }
         doc.root_node_mut().flags.insert(NodeFlags::IS_IN_DOCUMENT);
 
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
+        }
+
+        if let Some(mode) = config.quirks_mode {
+            doc.set_quirks_mode(mode);
         }
 
         // Stylo data on the root node container is needed to render the node
@@ -827,11 +834,56 @@ impl BaseDocument {
     ///
     /// A document with no doctype, or with a doctype from before HTML 4, is a quirks-mode
     /// document, which browsers lay out by the rules of the quirks standard
-    /// (<https://quirks.spec.whatwg.org/>) rather than by the CSS rules alone. The mode is set
-    /// with [`DocumentConfig::quirks_mode`], and the rules themselves are applied by the
-    /// layout.
+    /// (<https://quirks.spec.whatwg.org/>) rather than by the CSS rules alone. The HTML parser sets the mode
+    /// unless overridden by [`DocumentConfig::quirks_mode`].
     pub fn quirks_mode(&self) -> QuirksMode {
-        self.quirks_mode
+        self.stylist.quirks_mode()
+    }
+
+    /// Whether `DocumentConfig::quirks_mode` overrides the HTML parser.
+    pub fn has_quirks_override(&self) -> bool {
+        self.quirks_override
+    }
+
+    /// Set the rendering mode before creating elements or parsing author CSS.
+    /// Returns false without changing anything if there are already elements
+    /// (including detached ones) or author sheets. Leading comments are fine.
+    pub fn set_quirks_mode(&mut self, mode: QuirksMode) -> bool {
+        if !self.nodes_to_stylesheet.is_empty() || self.nodes.iter().any(|(_, n)| n.is_element()) {
+            return false;
+        }
+        let old = self.quirks_mode();
+        if old == mode {
+            return true;
+        }
+        if let NodeData::Document(data) = &mut self.root_node_mut().data {
+            data.quirks_mode = mode;
+        }
+        self.stylist.set_quirks_mode(mode);
+        self.stylist.device_mut().set_media_data(make_media_data(
+            &self.viewport,
+            self.media_type.clone(),
+            mode,
+        ));
+        // The companion belongs to the default UA sheet. Keep custom sheets
+        // in their configured order, even when they replace the default.
+        if mode == QuirksMode::Quirks {
+            let default = UserAgentStylesheet::default_sheet();
+            let index = self.useragent_stylesheets().position(|s| *s == default.0);
+            if let Some(index) = index {
+                let next = self.useragent_stylesheets().nth(index + 1).cloned();
+                let sheet = UserAgentStylesheet::quirks_sheet();
+                if let Some(next) = next {
+                    self.stylist
+                        .insert_stylesheet_before(sheet.0, next, &self.guard.read());
+                } else {
+                    self.add_user_agent_stylesheet(sheet);
+                }
+            }
+        } else if old == QuirksMode::Quirks {
+            self.remove_user_agent_stylesheet(&UserAgentStylesheet::quirks_sheet());
+        }
+        true
     }
 
     pub fn tree(&self) -> &NodeTree {
@@ -1289,12 +1341,14 @@ impl BaseDocument {
     }
 
     pub fn set_style_property(&mut self, node_id: NodeId, name: &str, value: &str) {
+        let quirks_mode = self.quirks_mode();
         let node = &mut self.nodes[node_id];
         let did_change = node.element_data_mut().unwrap().set_style_property(
             name,
             value,
             &self.guard,
             self.url.url_extra_data(),
+            quirks_mode,
         );
         if did_change {
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
@@ -1440,6 +1494,7 @@ impl BaseDocument {
                 }
             }
         }
+        self.quirks_bases.remove(&node_id);
         self.nodes.remove(node_id)
     }
 
@@ -1738,6 +1793,7 @@ impl BaseDocument {
                                 resolved_href,
                                 self.shell_provider.clone(),
                                 StylesheetHandler {
+                                    quirks_mode: self.quirks_mode(),
                                     guard: self.guard.clone(),
                                     net_provider: self.net_provider.clone(),
                                     abort_signal: self.abort_signal.clone(),
@@ -1769,6 +1825,11 @@ impl BaseDocument {
         if self.useragent_stylesheets().any(|s| *s == sheet.0) {
             self.stylist
                 .remove_stylesheet(sheet.0.clone(), &self.guard.read());
+            if self.quirks_mode() == QuirksMode::Quirks
+                && *sheet == UserAgentStylesheet::default_sheet()
+            {
+                self.remove_user_agent_stylesheet(&UserAgentStylesheet::quirks_sheet());
+            }
         }
     }
 
@@ -1794,10 +1855,20 @@ impl BaseDocument {
         if self.useragent_stylesheets().any(|s| *s == sheet.0) {
             return;
         }
+        let add_quirks = self.quirks_mode() == QuirksMode::Quirks
+            && sheet == UserAgentStylesheet::default_sheet();
         self.stylist.append_stylesheet(sheet.0, &self.guard.read());
+        if add_quirks {
+            self.add_user_agent_stylesheet(UserAgentStylesheet::quirks_sheet());
+        }
     }
 
     pub fn make_stylesheet(&self, css: impl AsRef<str>, origin: Origin) -> DocumentStyleSheet {
+        let quirks_mode = if origin == Origin::Author {
+            self.quirks_mode()
+        } else {
+            QuirksMode::NoQuirks
+        };
         let data = Stylesheet::from_str(
             css.as_ref(),
             self.url.url_extra_data(),
@@ -1810,10 +1881,11 @@ impl BaseDocument {
                 net_provider: self.net_provider.clone(),
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.abort_signal.clone(),
+                quirks_mode,
                 import_depth: 0,
             }),
             None,
-            QuirksMode::NoQuirks,
+            quirks_mode,
             AllowImportRules::Yes,
         );
 
@@ -3202,7 +3274,8 @@ impl BaseDocument {
             return;
         }
 
-        let media_data = make_media_data(&self.viewport, self.media_type.clone());
+        let media_data =
+            make_media_data(&self.viewport, self.media_type.clone(), self.quirks_mode());
         let device = self.stylist.device_mut();
         let new_css_size = media_data.viewport_size;
         let viewport_size_changed = device.viewport_size() != new_css_size;

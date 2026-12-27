@@ -331,6 +331,7 @@ impl BaseDocument {
 
     fn stylesheet_loader(&self) -> StylesheetLoader {
         StylesheetLoader {
+            quirks_mode: self.quirks_mode(),
             tx: self.tx.clone(),
             doc_id: self.id(),
             net_provider: self.net_provider.clone(),
@@ -748,7 +749,7 @@ impl BaseDocument {
                     &url_data,
                     None,
                     ParsingMode::DEFAULT,
-                    QuirksMode::NoQuirks,
+                    self.quirks_mode(),
                     rule_type,
                 )
                 .is_err()
@@ -941,7 +942,7 @@ impl BaseDocument {
             css,
             &self.url.url_extra_data(),
             None,
-            QuirksMode::NoQuirks,
+            self.quirks_mode(),
             rule_type,
         );
         let lock = &self.guard;

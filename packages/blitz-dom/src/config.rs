@@ -78,10 +78,12 @@ pub struct DocumentConfig {
     /// Devtools provider notified of DOM mutations (e.g. by a remote inspector)
     #[cfg(feature = "devtools")]
     pub devtools_provider: Option<Arc<dyn DevtoolsProvider>>,
-    /// The rendering mode the document is in. A document with no doctype, or with a doctype
+    /// Parse the document using the HTML iframe srcdoc rules.
+    pub iframe_srcdoc: bool,
+    /// Override the HTML parser's rendering mode. A document with no doctype, or with a doctype
     /// from before HTML 4, is a quirks-mode document, which browsers lay out by the rules of
     /// the quirks standard (<https://quirks.spec.whatwg.org/>) rather than by the CSS rules
-    /// alone. `None` means the document is in no-quirks mode.
+    /// alone. `None` starts in no-quirks mode and uses the parser’s decision.
     pub quirks_mode: Option<QuirksMode>,
 }
 
@@ -106,6 +108,7 @@ impl Default for DocumentConfig {
             time_origin: Timestamp::ZERO,
             #[cfg(feature = "devtools")]
             devtools_provider: None,
+            iframe_srcdoc: false,
             quirks_mode: None,
         }
     }

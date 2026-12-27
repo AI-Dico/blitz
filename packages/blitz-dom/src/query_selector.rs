@@ -12,6 +12,36 @@ use crate::stylo::BlitzNode;
 use crate::{BaseDocument, Node};
 
 impl BaseDocument {
+    /// Snapshot of `document.getElementsByClassName(names)` in tree order.
+    pub fn get_elements_by_class_name(&self, names: &str) -> Vec<NodeId> {
+        self.get_elements_by_class_name_in(self.root_node_id, names)
+    }
+
+    /// Snapshot of `scope.getElementsByClassName(names)` in tree order.
+    pub fn get_elements_by_class_name_in(&self, scope: NodeId, names: &str) -> Vec<NodeId> {
+        let names: SmallVec<[_; 4]> = names.split_ascii_whitespace().collect();
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let insensitive = self.quirks_mode() == crate::QuirksMode::Quirks;
+        crate::traversal::TreeTraverser::new_with_root(self, scope)
+            .skip(1)
+            .filter(|&id| {
+                self.nodes[id].element_data().is_some_and(|el| {
+                    names.iter().all(|name| {
+                        el.classes.iter().any(|class| {
+                            if insensitive {
+                                str::eq_ignore_ascii_case(class, name)
+                            } else {
+                                &**class == *name
+                            }
+                        })
+                    })
+                })
+            })
+            .collect()
+    }
+
     /// Find the node with the specified id attribute (if one exists).
     /// If multiple nodes have the same id, the first in tree order is returned.
     pub fn get_element_by_id(&self, id: &str) -> Option<NodeId> {
@@ -260,7 +290,7 @@ impl Node {
             return false;
         }
 
-        let quirks_mode = BlitzNode(self.owner_doc()).quirks_mode();
+        let quirks_mode = BlitzNode(self).quirks_mode();
         element_matches(&BlitzNode(self), selector_list, quirks_mode)
     }
 
@@ -272,7 +302,7 @@ impl Node {
             return None;
         }
 
-        let quirks_mode = BlitzNode(self.owner_doc()).quirks_mode();
+        let quirks_mode = BlitzNode(self).quirks_mode();
         element_closest(BlitzNode(self), selector_list, quirks_mode).map(|node| node.id)
     }
 }

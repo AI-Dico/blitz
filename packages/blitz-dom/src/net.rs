@@ -138,6 +138,7 @@ pub struct ResourceLoadResponse {
 }
 
 pub struct StylesheetHandler {
+    pub quirks_mode: QuirksMode,
     pub guard: SharedRwLock,
     pub net_provider: Arc<dyn NetProvider>,
     pub abort_signal: Option<AbortSignal>,
@@ -166,10 +167,11 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
                 net_provider: self.data.net_provider.clone(),
                 shell_provider: self.shell_provider.clone(),
                 abort_signal: self.data.abort_signal.clone(),
+                quirks_mode: self.data.quirks_mode,
                 import_depth: 0,
             }),
             None, // error_reporter
-            QuirksMode::NoQuirks,
+            self.data.quirks_mode,
         );
 
         self.respond(
@@ -187,6 +189,7 @@ const MAX_IMPORT_DEPTH: usize = 16;
 
 #[derive(Clone)]
 pub(crate) struct StylesheetLoader {
+    pub(crate) quirks_mode: QuirksMode,
     pub(crate) tx: Sender<DocumentEvent>,
     pub(crate) doc_id: usize,
     pub(crate) net_provider: Arc<dyn NetProvider>,
@@ -284,7 +287,7 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
             self.data.lock.clone(),
             Some(&self.data.loader),
             None, // error_reporter
-            QuirksMode::NoQuirks,
+            self.data.loader.quirks_mode,
         ));
 
         // Fetch @font-face fonts
@@ -753,6 +756,7 @@ mod tests {
         let net = Arc::new(CountingNetProvider::default());
         let (tx, _rx) = std::sync::mpsc::channel();
         let loader = StylesheetLoader {
+            quirks_mode: QuirksMode::NoQuirks,
             tx,
             doc_id: 0,
             net_provider: net.clone(),

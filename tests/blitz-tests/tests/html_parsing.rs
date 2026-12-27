@@ -58,9 +58,12 @@ fn from_html_parses_xml_prolog_as_html() {
     let p_id = doc.query_selector("#p").unwrap().expect("#p");
     let body_id = doc.query_selector("body").unwrap().expect("body");
     assert_eq!(doc.get_node(p_id).unwrap().final_layout().size.width, 123.0);
+    assert_eq!(doc.get_node(p_id).unwrap().final_layout().size.height, 20.0);
+    // To the HTML parser the prolog is a comment, so there is no doctype and the
+    // document is in quirks mode: the body fills the viewport (Quirks 3.7).
     assert_eq!(
         doc.get_node(body_id).unwrap().final_layout().size.height,
-        20.0
+        600.0
     );
 }
 

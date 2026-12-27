@@ -91,6 +91,7 @@ impl BaseDocument {
             // The frame's own document is parsed from its content, and the doctype of that
             // content decides the mode it is in; until the parser has run, the frame's
             // document is in no-quirks mode.
+            iframe_srcdoc: false,
             quirks_mode: None,
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]
@@ -119,18 +120,17 @@ impl BaseDocument {
 
     /// Parse `html` and attach the resulting document as `node_id`'s
     /// sub-document.
-    pub(crate) fn attach_iframe_document(
+    fn attach_iframe_document(
         &mut self,
         node_id: NodeId,
         html: &str,
         base_url: Option<String>,
         abort_signal: AbortSignal,
+        srcdoc: bool,
     ) {
-        let config = self.iframe_document_config(node_id, base_url, abort_signal);
-        let sub_doc = self
-            .html_parser_provider
-            .clone()
-            .parse_document(html, config);
+        let mut config = self.iframe_document_config(node_id, base_url, abort_signal);
+        config.iframe_srcdoc = srcdoc;
+        let sub_doc = self.html_parser_provider.parse_document(html, config);
         self.set_sub_document(node_id, sub_doc);
         self.shell_provider.request_redraw();
     }
@@ -141,7 +141,7 @@ impl BaseDocument {
     pub(crate) fn load_iframe_srcdoc(&mut self, node_id: NodeId, srcdoc: &str) {
         let signal = self.new_iframe_generation(node_id, None);
         let base_url = Some(self.url.to_string());
-        self.attach_iframe_document(node_id, srcdoc, base_url, signal);
+        self.attach_iframe_document(node_id, srcdoc, base_url, signal, true);
     }
 
     /// Start fetching HTML for an iframe from `url`. The parsed document is
@@ -203,6 +203,6 @@ impl BaseDocument {
             return;
         }
 
-        self.attach_iframe_document(node_id, html, resolved_url, signal);
+        self.attach_iframe_document(node_id, html, resolved_url, signal, false);
     }
 }

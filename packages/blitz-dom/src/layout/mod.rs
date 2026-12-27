@@ -86,6 +86,13 @@ pub(crate) fn resolve_calc_value(calc: CalcHandle, parent_size: f32) -> f32 {
     result.px()
 }
 
+type ChildLayout<'doc> = fn(
+    &mut LayoutPassState<'doc>,
+    NodeId,
+    taffy::LayoutInput,
+    Option<&mut BlockContext<'_>>,
+) -> taffy::LayoutOutput;
+
 /// Per-pass layout state: wraps the document for the duration of a layout pass and carries
 /// the Taffy tree trait implementations. Derefs to [`BaseDocument`].
 ///
@@ -111,9 +118,10 @@ pub struct LayoutPassState<'doc> {
     /// size, against which its percentage padding resolves (see `layout::writing_mode`).
     #[cfg(feature = "writing-mode")]
     pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
-    /// The minimum heights the quirks-mode rules give the root and the body (see
-    /// `layout::quirks`).
-    quirks_floors: quirks::Floors,
+    // Select the cache path once, not at every node in a standards document.
+    layout_child: ChildLayout<'doc>,
+    quirks_basis: Option<f32>,
+    used_quirks_basis: bool,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -138,7 +146,12 @@ impl<'doc> LayoutPassState<'doc> {
     pub fn new(doc: &'doc mut BaseDocument) -> Self {
         #[cfg(feature = "writing-mode")]
         let root_id = doc.try_root_element().map(|root| root.id);
-        let quirks_floors = quirks::floors_for(doc);
+        let layout_child: ChildLayout<'doc> = if doc.quirks_mode() == crate::QuirksMode::Quirks {
+            quirks::Floors::update(doc);
+            Self::quirks_layout
+        } else {
+            Self::cached_layout
+        };
         Self {
             #[cfg(feature = "writing-mode")]
             root_wm: root_id.map_or(stylo_taffy::WritingMode::empty(), |id| {
@@ -153,7 +166,9 @@ impl<'doc> LayoutPassState<'doc> {
             current_align_axis_is_inline: false,
             #[cfg(feature = "writing-mode")]
             orthogonal_percent_basis: None,
-            quirks_floors,
+            layout_child,
+            quirks_basis: None,
+            used_quirks_basis: false,
         }
     }
 }
@@ -220,20 +235,25 @@ impl LayoutPassState<'_> {
     }
 
     /// Gives the root or the body the minimum height the quirks-mode rules ask for.
-    fn apply_quirks_floor(
+    pub(super) fn apply_quirks_floor(
         &self,
         dom_id: crate::NodeId,
         style: &mut TaffyStyloStyle<ComputedStyleRef<'_>>,
     ) {
-        let min_height = self
-            .quirks_floors
-            .root
-            .filter(|(id, _)| *id == dom_id)
-            .or_else(|| self.quirks_floors.body.filter(|(id, _)| *id == dom_id))
-            .map(|(_, min_height)| min_height);
-        if let Some(min_height) = min_height {
+        if let Some(min_height) = self.quirks_floors.minimum(dom_id) {
             style.set_quirks_min_height(min_height);
         }
+    }
+
+    fn cached_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+    ) -> taffy::LayoutOutput {
+        compute_cached_layout(self, node_id, inputs, |tree, id, inputs| {
+            tree.compute_child_layout_internal(id, inputs, block_ctx)
+        })
     }
 
     /// Run the node's layout algorithm, then lay out the out-of-flow (absolute/fixed)
@@ -763,9 +783,7 @@ impl LayoutPartialTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: taffy::LayoutInput,
     ) -> taffy::LayoutOutput {
-        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
-            tree.compute_child_layout_internal(node_id, inputs, None)
-        })
+        (self.layout_child)(self, node_id, inputs, None)
     }
 }
 
@@ -811,10 +829,12 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
+        // Taffy asks for the root by the inputs it made, before `quirks_layout` changes them.
+        let changed = self.quirks_floors.root_inputs(dom_node_id(node_id), inputs);
         self.node_from_id(node_id)
             .try_layout_data()?
             .cache
-            .get(inputs)
+            .get(changed.as_ref().unwrap_or(inputs))
     }
 
     #[inline]
@@ -861,9 +881,7 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
-        compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
-            tree.compute_child_layout_internal(node_id, inputs, block_ctx)
-        })
+        (self.layout_child)(self, node_id, inputs, block_ctx)
     }
 }
 

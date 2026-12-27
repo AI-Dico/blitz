@@ -191,6 +191,42 @@ pub(crate) fn stroke_text<'a>(
     context: &mut DrawTextContext,
     text_overflow_cuts: &[(usize, TextOverflowCut)],
 ) {
+    if doc.quirks_mode() == blitz_dom::QuirksMode::Quirks {
+        stroke_text_in::<true>(
+            scene,
+            lines,
+            doc,
+            transform,
+            options,
+            inline_root_id,
+            context,
+            text_overflow_cuts,
+        )
+    } else {
+        stroke_text_in::<false>(
+            scene,
+            lines,
+            doc,
+            transform,
+            options,
+            inline_root_id,
+            context,
+            text_overflow_cuts,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_text_in<'a, const QUIRKS: bool>(
+    scene: &mut impl PaintScene,
+    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    doc: &BaseDocument,
+    transform: Affine,
+    options: TextPaintOptions,
+    inline_root_id: NodeId,
+    context: &mut DrawTextContext,
+    text_overflow_cuts: &[(usize, TextOverflowCut)],
+) {
     let TextPaintOptions {
         marker_clip,
         scale,
@@ -228,6 +264,7 @@ pub(crate) fn stroke_text<'a>(
         // draws one decoration per box rather than one stepped segment per differently-sized
         // run. Clearing preserves the allocation for the next line and inline context.
         deco_boxes.clear();
+        let mut decoration_start = 0;
         run_records.clear();
         let mut line_has_shadows = false;
         // The underline of the text an input method is composing on this line, spanning its runs.
@@ -262,7 +299,19 @@ pub(crate) fn stroke_text<'a>(
                 if node_id == inline_root_id {
                     break;
                 }
-                walk_id = doc.get_node(node_id).and_then(|node| node.parent);
+                let Some(node) = doc.get_node(node_id) else {
+                    break;
+                };
+                // §3.11 also applies when CSS makes a table an inline box.
+                if QUIRKS
+                    && node.element_data().is_some_and(|el| {
+                        el.name.ns == blitz_dom::ns!(html)
+                            && el.name.local == blitz_dom::local_name!("table")
+                    })
+                {
+                    break;
+                }
+                walk_id = node.parent;
             }
             path_scratch.reverse();
 
@@ -271,6 +320,11 @@ pub(crate) fn stroke_text<'a>(
                 .zip(path_scratch.iter())
                 .take_while(|(entry, node_id)| entry.node_id == **node_id)
                 .count();
+            // Entering or leaving an inline table changes the root of the
+            // decoration path. Don't join runs across that gap.
+            if QUIRKS && shared == 0 {
+                decoration_start = deco_boxes.len();
+            }
             stack.truncate(shared);
             for &node_id in &path_scratch[shared..] {
                 let entry = resolve_decoration_entry(doc, node_id, stack.last(), scale);
@@ -333,24 +387,24 @@ pub(crate) fn stroke_text<'a>(
                 if entry.decoration.is_none() {
                     continue;
                 }
-                let idx = match deco_boxes
-                    .iter()
-                    .position(|d| d.node_id == entry.node_id && d.sticky_offset == sticky_offset)
-                {
-                    Some(idx) => idx,
-                    None => {
-                        deco_boxes.push(LineDecoration {
-                            node_id: entry.node_id,
-                            sticky_offset,
-                            deco: entry.decoration.clone().unwrap(),
-                            min_x: f64::INFINITY,
-                            max_x: f64::NEG_INFINITY,
-                            own: None,
-                            first: None,
-                        });
-                        deco_boxes.len() - 1
-                    }
-                };
+                let idx =
+                    match deco_boxes.iter().skip(decoration_start).position(|d| {
+                        d.node_id == entry.node_id && d.sticky_offset == sticky_offset
+                    }) {
+                        Some(idx) => decoration_start + idx,
+                        None => {
+                            deco_boxes.push(LineDecoration {
+                                node_id: entry.node_id,
+                                sticky_offset,
+                                deco: entry.decoration.clone().unwrap(),
+                                min_x: f64::INFINITY,
+                                max_x: f64::NEG_INFINITY,
+                                own: None,
+                                first: None,
+                            });
+                            deco_boxes.len() - 1
+                        }
+                    };
                 let acc = &mut deco_boxes[idx];
                 acc.min_x = acc.min_x.min(run_x0);
                 acc.max_x = acc.max_x.max(run_x1);

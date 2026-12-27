@@ -230,7 +230,8 @@ impl LayoutPassState<'_> {
             run_mode,
             ..
         } = inputs;
-        let style = self.nodes[node_id].layout_style();
+        let mut style = self.nodes[node_id].layout_style();
+        self.apply_quirks_floor(node_id, &mut style);
 
         // Pull these out earlier to avoid borrowing issues
         let is_scroll_container =
@@ -386,7 +387,8 @@ impl LayoutPassState<'_> {
             .unwrap();
         let scale = inline_layout.layout.scale();
 
-        let style = self.nodes[node_id].layout_style();
+        let mut style = self.nodes[node_id].layout_style();
+        self.apply_quirks_floor(node_id, &mut style);
 
         // Note: both horizontal and vertical percentage padding/borders are resolved against the container's inline size (i.e. width).
         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)

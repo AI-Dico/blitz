@@ -69,7 +69,17 @@ impl<'a> TDocument for BlitzNode<'a> {
     fn quirks_mode(&self) -> QuirksMode {
         match &self.0.data {
             NodeData::Document(data) => data.quirks_mode,
-            _ => QuirksMode::NoQuirks,
+            // Detached subtrees have no document ancestor. The document is
+            // the first slot allocated and stays live for the tree’s lifetime.
+            _ => self
+                .tree()
+                .iter()
+                .next()
+                .and_then(|(_, node)| match &node.data {
+                    NodeData::Document(data) => Some(data.quirks_mode),
+                    _ => None,
+                })
+                .unwrap_or(QuirksMode::NoQuirks),
         }
     }
 
@@ -294,7 +304,32 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::Hover => self.element_state().contains(ElementState::HOVER),
             NonTSPseudoClass::Indeterminate => false,
             NonTSPseudoClass::Lang(_) => false,
-            NonTSPseudoClass::CustomState(_) => false,
+            // Private predicates of the quirks UA sheet. They must not depend on
+            // `needs_selector_flags`: Stylo matches a style sharing candidate without it.
+            // The sheet puts `:first-child`/`:last-child` before them, which sets the edge
+            // flag that invalidation relies on.
+            NonTSPseudoClass::CustomState(ref state) => {
+                if _context.quirks_mode() != QuirksMode::Quirks {
+                    return false;
+                }
+                let substantial =
+                    |id: &crate::NodeId| crate::quirks::substantial(&self.tree()[*id]);
+                match super::user_agent::quirks_state(&state.0.0) {
+                    Some("blank") => {
+                        if _context.needs_selector_flags() {
+                            self.apply_selector_flags(ElementSelectorFlags::HAS_EMPTY_SELECTOR);
+                        }
+                        !self.children.iter().any(substantial)
+                    }
+                    Some("first") => self.parent_node().is_some_and(|p| {
+                        p.children.iter().copied().find(substantial) == Some(self.id)
+                    }),
+                    Some("last") => self.parent_node().is_some_and(|p| {
+                        p.children.iter().rev().copied().find(substantial) == Some(self.id)
+                    }),
+                    _ => false,
+                }
+            }
             NonTSPseudoClass::Link => self.element_state().contains(ElementState::UNVISITED),
             NonTSPseudoClass::PlaceholderShown => self
                 .element_state()
@@ -361,7 +396,8 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn is_link(&self) -> bool {
-        self.data.is_element_with_tag_name(&local_name!("a"))
+        self.element_state()
+            .intersects(ElementState::VISITED_OR_UNVISITED)
     }
 
     fn is_html_slot_element(&self) -> bool {
@@ -684,17 +720,15 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn is_html_document_body_element(&self) -> bool {
-        // Check node is a <body> element
-        let is_body_element = self.data.is_element_with_tag_name(&local_name!("body"));
-
-        // If it isn't then return early
-        if !is_body_element {
-            return false;
-        }
-
-        // If it is then check if it is a child of the root (<html>) element
-        let root_element = self.0.owner_doc().first_element_child().unwrap();
-        root_element.children.contains(&self.id)
+        matches!(
+            self.element_data().map(|el| &el.name.local),
+            Some(&local_name!("body") | &local_name!("frameset"))
+        ) && self
+            .0
+            .owner_doc()
+            .first_element_child()
+            .and_then(crate::quirks::body_of)
+            .is_some_and(|body| body.id == self.id)
     }
 
     fn synthesize_presentational_hints_for_legacy_attributes<'h, V>(&self, hints: &mut V)

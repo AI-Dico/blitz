@@ -177,7 +177,7 @@ impl BaseDocument {
             style_attr,
             &self.url.url_extra_data(),
             None,
-            QuirksMode::NoQuirks,
+            self.quirks_mode(),
             CssRuleType::Style,
         )
     }
@@ -234,7 +234,7 @@ impl BaseDocument {
                 &self.url.url_extra_data(),
                 None,
                 ParsingMode::DEFAULT,
-                QuirksMode::NoQuirks,
+                self.quirks_mode(),
                 CssRuleType::Style,
             )
             .ok()?;
@@ -286,7 +286,11 @@ impl BaseDocument {
             return false;
         };
 
-        let mut context = self.stylo_parser_context(CssRuleType::Style);
+        let mut context = author_parser_context(
+            self.url.url_data(),
+            CssRuleType::Style,
+            QuirksMode::NoQuirks,
+        );
         condition.eval(&mut context)
     }
 
