@@ -6,8 +6,8 @@ mod form_controls;
 mod mask;
 
 use blitz_dom::CopyStyleGetters;
-use std::cell::{OnceCell, RefCell};
-use std::collections::HashMap;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
@@ -29,7 +29,6 @@ use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::Point as BlitzPoint;
 use parley::PositionedLayoutItem;
-use smallvec::SmallVec;
 
 use style::values::computed::{BorderCornerRadius, ColorOrAuto};
 use style::{
@@ -142,6 +141,11 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
     pub(crate) selection_ranges: HashMap<NodeId, (usize, usize)>,
 
+    // A hoisted child may paint before the inline root whose cut hides it.
+    hidden_inline_boxes: RefCell<HashMap<NodeId, HashSet<NodeId>>>,
+    // Screen-space scrollport shared by the foreground and background text mask.
+    text_clip: Cell<Rect>,
+
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
 }
@@ -203,6 +207,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             layer_manager,
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
+            hidden_inline_boxes: RefCell::default(),
+            text_clip: Cell::new(Rect::new(0., 0., width as f64, height as f64)),
             custom_widget_scenes,
         }
     }
@@ -443,6 +449,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
             None,
         );
+        let parent_clip = self.text_clip.get();
+        if clipped_axes.x || clipped_axes.y {
+            let bounds = transform.transform_rect_bbox(clip.bounding_box())
+                - Vec2::new(self.initial_x, self.initial_y);
+            self.text_clip.set(parent_clip.intersect(bounds));
+        }
         let transform = self.scrolled_transform(node, transform);
         if node.flags.is_inline_root() {
             if let Some(layout) = &cx.element.inline_layout_data {
@@ -453,6 +465,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 let text_transform =
                     transform * Affine::translate((x * self.scale, y * self.scale));
                 let options = TextPaintOptions {
+                    marker_clip: None,
                     scale: self.scale,
                     brush_override: Some(Color::BLACK),
                     hint: self.visual_zoom == 1.0,
@@ -479,6 +492,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         if let Some(children) = &*node.layout_children.borrow() {
             for &child_id in children {
+                if cx.hides_paint_child(child_id) {
+                    continue;
+                }
                 let child = &self.dom.as_ref().tree()[child_id];
                 self.draw_text_mask(
                     scene,
@@ -488,6 +504,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 );
             }
         }
+        self.text_clip.set(parent_clip);
         self.layer_manager.maybe_pop_layer(scene, pushed);
     }
 
@@ -650,6 +667,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
             return;
         }
+        let parent_clip = self.text_clip.replace(child_clip_rect);
         let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
             scene,
             css_clip_rect.is_some(),
@@ -815,6 +833,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .maybe_pop_layer(scene, blend_layer_pushed);
         self.layer_manager
             .maybe_pop_layer(scene, css_clip_layer_pushed);
+        self.text_clip.set(parent_clip);
     }
 
     fn render_node(
@@ -1105,18 +1124,6 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    /// The block container that `text-overflow` applies to: the box that clips the lines of this
-    /// inline root, which is the parent of an anonymous inline root.
-    fn text_overflow_block(&self) -> Option<&Node> {
-        if self.node.is_anonymous() {
-            self.node
-                .parent
-                .and_then(|id| self.context.dom.get_node(id))
-        } else {
-            Some(self.node)
-        }
-    }
-
     /// Paints the `text-overflow` marker of each truncated line at its cut, on the line's
     /// baseline. The marker is the block container's text, so it is painted like its text.
     fn draw_text_overflow_markers(
@@ -1131,27 +1138,45 @@ impl ElementCx<'_, '_> {
         if cuts.is_empty() {
             return;
         }
-        let (Some(overflow), Some(block)) = (
-            text_layout.text_overflow.as_deref(),
-            self.text_overflow_block(),
-        ) else {
+        let block = self.node.text_overflow_block();
+        let Some(overflow) = text_layout.text_overflow.as_deref() else {
             return;
         };
         let Some(marker_line) = overflow.marker.get(0) else {
             return;
         };
-        let marker_baseline = marker_line.metrics().baseline;
+        let metrics = marker_line.metrics();
+        let advance = overflow.marker.full_width();
+        let clip = transform
+            .inverse()
+            .transform_rect_bbox(self.text_clip.get() + Vec2::new(self.initial_x, self.initial_y));
+        let scroll_x = (block.scroll_offset().x * self.scale) as f32;
+        let left = scroll_x.max(clip.x0 as f32);
+        let right = (scroll_x + overflow.max_width).min(clip.x1 as f32);
+        if left >= right || clip.is_zero_area() {
+            return;
+        }
         for &(line_index, cut) in cuts {
             let Some(line) = text_layout.layout.get(line_index) else {
                 continue;
             };
-            let offset = Vec2::new(
-                cut.marker_x as f64,
-                (line.metrics().baseline - marker_baseline) as f64,
-            );
+            let y = line.metrics().baseline - metrics.baseline;
+            if y + metrics.content_block_max_coord <= clip.y0 as f32
+                || y + metrics.content_block_min_coord >= clip.y1 as f32
+                || cut.marker_x >= right
+                || cut.marker_x + advance <= left
+            {
+                continue;
+            }
+            let offset = Vec2::new(cut.marker_x as f64, y as f64);
+            let options = TextPaintOptions {
+                marker_clip: (cut.marker_x < left || cut.marker_x + advance > right)
+                    .then_some((left - cut.marker_x, right - cut.marker_x)),
+                ..options
+            };
             crate::text::stroke_text(
                 scene,
-                overflow.marker.lines(),
+                std::iter::once(marker_line),
                 self.context.dom,
                 transform * Affine::translate(offset),
                 options,
@@ -1177,19 +1202,17 @@ impl ElementCx<'_, '_> {
             return Vec::new();
         };
 
-        let block = self.text_overflow_block();
+        let block = self.node.text_overflow_block();
         // The text of a focused editing host is being edited, so it is clipped rather than
         // ellipsed: the marker must not hide the text around the caret.
-        let editing = block.is_some_and(|block| {
-            self.context.dom.get_focussed_node_id() == Some(block.id)
-                && block
-                    .attr(local_name!("contenteditable"))
-                    .is_some_and(|value| !value.eq_ignore_ascii_case("false"))
-        });
+        let editing = self.context.dom.get_focussed_node_id() == Some(block.id)
+            && block
+                .attr(local_name!("contenteditable"))
+                .is_some_and(|value| !value.eq_ignore_ascii_case("false"));
         if editing {
             return Vec::new();
         }
-        let scroll_x = block.map_or(0.0, |block| (block.scroll_offset().x * self.scale) as f32);
+        let scroll_x = (block.scroll_offset().x * self.scale) as f32;
 
         overflow
             .lines
@@ -1201,9 +1224,42 @@ impl ElementCx<'_, '_> {
             .collect()
     }
 
+    /// Follow the layout edges skipped by lifting and z-index hoisting, including
+    /// the edge into the painter itself. Ordinary children take just one step.
+    fn hides_paint_child(&self, mut child: NodeId) -> bool {
+        let tree = self.node.tree();
+        while let Some(id) = tree[child].layout_parent.get() {
+            let parent = &tree[id];
+            if parent.flags.is_inline_root()
+                && parent
+                    .element_data()
+                    .and_then(|el| el.inline_layout_data.as_ref())
+                    .is_some_and(|layout| layout.text_overflow.is_some())
+            {
+                let mut cache = self.hidden_inline_boxes.borrow_mut();
+                let hidden = cache.entry(id).or_insert_with(|| {
+                    if id == self.node.id {
+                        self.text_overflow_hidden_boxes()
+                    } else {
+                        self.element_cx(parent, *parent.final_layout(), Affine::IDENTITY, None)
+                            .text_overflow_hidden_boxes()
+                    }
+                });
+                if hidden.contains(&child) {
+                    return true;
+                }
+            }
+            if id == self.node.id {
+                break;
+            }
+            child = id;
+        }
+        false
+    }
+
     /// The in-flow inline boxes of this inline root that `text-overflow` hides.
-    fn text_overflow_hidden_boxes(&self) -> SmallVec<[NodeId; 8]> {
-        let mut hidden = SmallVec::new();
+    fn text_overflow_hidden_boxes(&self) -> HashSet<NodeId> {
+        let mut hidden = HashSet::new();
         let Some(text_layout) = self.element.inline_layout_data.as_ref() else {
             return hidden;
         };
@@ -1218,7 +1274,7 @@ impl ElementCx<'_, '_> {
                 if let PositionedLayoutItem::InlineBox(ibox) = item
                     && cut.hides(ibox.x, ibox.x + ibox.width)
                 {
-                    hidden.push(NodeId::from_u64(ibox.id));
+                    hidden.insert(NodeId::from_u64(ibox.id));
                 }
             }
         }
@@ -1269,6 +1325,7 @@ impl ElementCx<'_, '_> {
 
             // Render text
             let options = TextPaintOptions {
+                marker_clip: None,
                 scale: self.scale,
                 brush_override: None,
                 hint: self.visual_zoom == 1.0,
@@ -1367,6 +1424,7 @@ impl ElementCx<'_, '_> {
                     self.context.dom,
                     transform,
                     TextPaintOptions {
+                        marker_clip: None,
                         scale: self.scale,
                         brush_override,
                         hint: self.visual_zoom == 1.0,
@@ -1457,6 +1515,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 TextPaintOptions {
+                    marker_clip: None,
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
@@ -1478,6 +1537,9 @@ impl ElementCx<'_, '_> {
 
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
+                if self.hides_paint_child(hoisted_child.node_id) {
+                    continue;
+                }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,
@@ -1494,13 +1556,8 @@ impl ElementCx<'_, '_> {
 
         // Regular children
         if let Some(children) = &*self.node.paint_children.borrow() {
-            let hidden_boxes = if self.node.flags.is_inline_root() {
-                self.text_overflow_hidden_boxes()
-            } else {
-                SmallVec::new()
-            };
             for child_id in children {
-                if hidden_boxes.contains(child_id) {
+                if self.hides_paint_child(*child_id) {
                     continue;
                 }
                 // Fixed-position children of the root element are positioned against
@@ -1529,6 +1586,9 @@ impl ElementCx<'_, '_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
+                if self.hides_paint_child(hoisted_child.node_id) {
+                    continue;
+                }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
                 let pos = kurbo::Vec2 {
                     x: position.x as f64 * self.scale,

@@ -230,6 +230,11 @@ impl BaseDocument {
             )
         };
 
+        // Inline roots also read non-inherited overflow properties from their owner.
+        let owner_relayout = self.nodes[node_id]
+            .damage()
+            .is_some_and(|damage| damage.intersects(ONLY_RELAYOUT));
+
         // Take the ownership list so we can mutate nodes without copying it.
         let anonymous_blocks = std::mem::take(&mut self.nodes[node_id].anonymous_blocks);
         let mut damage_for_parent = RestyleDamage::empty();
@@ -270,7 +275,9 @@ impl BaseDocument {
 
             // Invalidate cached layout and consume only the relayout bit.
             let node = &mut self.nodes[anonymous_id];
-            if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX) {
+            if (owner_relayout && node.flags.is_inline_root())
+                || damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX)
+            {
                 node.invalidate_layout_cache();
                 damage.remove(ONLY_RELAYOUT);
             }

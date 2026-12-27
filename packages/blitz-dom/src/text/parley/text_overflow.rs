@@ -8,7 +8,21 @@ use style::values::specified::text::TextOverflowSide;
 use stylo_taffy::CopyStyleGetters as _;
 
 use super::{TextBrush, stylo_to_parley};
-use crate::BaseDocument;
+use crate::{BaseDocument, Node};
+
+impl Node {
+    /// Only an anonymous wrapper borrows its parent's overflow, not a generated box.
+    pub fn text_overflow_block(&self) -> &Node {
+        if self.is_anonymous()
+            && let Some(parent) = self.parent_node()
+            && parent.before() != Some(self.id)
+            && parent.after() != Some(self.id)
+        {
+            return parent;
+        }
+        self
+    }
+}
 
 impl BaseDocument {
     /// The `text-overflow` record of an inline root whose lines were broken at `width` (in
@@ -23,17 +37,13 @@ impl BaseDocument {
         // The property applies to the block container. For the anonymous block that wraps inline
         // content next to block siblings that is the parent. The anonymous wrappers around the
         // text of flex and grid containers do not qualify.
-        let node = &self.nodes[node_id];
-        let owner_id = if node.is_anonymous() {
-            node.parent?
-        } else {
-            node_id
-        };
-        let styles = self.nodes[owner_id].primary_styles()?;
+        let owner = self.nodes[node_id].text_overflow_block();
+        let owner_id = owner.id;
+        let styles = owner.primary_styles()?;
         if owner_id != node_id
             && !matches!(
                 styles.clone_display().inside(),
-                DisplayInside::Flow | DisplayInside::FlowRoot
+                DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::TableCell
             )
         {
             return None;
@@ -67,14 +77,45 @@ impl BaseDocument {
         let parley_style = stylo_to_parley::style(owner_id, &styles);
         let marker = {
             let mut font_ctx = self.font_ctx.lock().unwrap();
-            shape_marker(
-                &mut font_ctx,
-                &mut self.layout_ctx,
-                &parley_style,
-                scale,
-                true,
-                marker_text,
-            )
+            // Grow from the visible end with some shaping context. Bound even zero-width
+            // markers, which could otherwise retain an arbitrary layout per box.
+            let mut limit = 32;
+            let mut suffix = false;
+            loop {
+                let sample = if suffix {
+                    marker_text
+                        .char_indices()
+                        .rev()
+                        .nth(limit - 1)
+                        .map(|(i, _)| &marker_text[i..])
+                } else {
+                    marker_text
+                        .char_indices()
+                        .nth(limit)
+                        .map(|(i, _)| &marker_text[..i])
+                }
+                .unwrap_or(marker_text);
+                let marker = shape_marker(
+                    &mut font_ctx,
+                    &mut self.layout_ctx,
+                    &parley_style,
+                    scale,
+                    true,
+                    sample,
+                );
+                if sample.len() == marker_text.len() {
+                    break marker;
+                }
+                // A marker whose direction differs from the paragraph shows its suffix.
+                if limit == 32 && !suffix && marker.is_rtl() != layout.is_rtl() {
+                    suffix = true;
+                    continue;
+                }
+                if limit == 4096 || marker.full_width() > width + parley_style.font_size * scale {
+                    break marker;
+                }
+                limit *= 2;
+            }
         };
 
         Some(Box::new(TextOverflowLayout {

@@ -84,6 +84,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
 /// Per glyph run values recorded while walking a line, so the line can be painted in
 /// passes (shadows beneath, then glyphs) without re-resolving styles.
 pub(crate) struct RunRecord {
+    pub(crate) glyphs: std::ops::Range<usize>,
     pub(crate) sticky_offset: kurbo::Vec2,
     pub(crate) fill_color: Color,
     pub(crate) shadows: Option<Arc<[ResolvedTextShadow]>>,
@@ -102,9 +103,58 @@ pub(crate) struct DrawTextContext {
 
 #[derive(Clone, Copy)]
 pub(crate) struct TextPaintOptions {
+    /// Visible horizontal interval in the marker's own coordinates.
+    pub marker_clip: Option<(f32, f32)>,
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,
+}
+
+/// Visible glyph indices in paint order across all the styled runs of this line.
+fn visible_glyphs(
+    line: &Line<'_, TextBrush>,
+    cut: Option<TextOverflowCut>,
+    marker_clip: Option<(f32, f32)>,
+) -> std::ops::Range<usize> {
+    if let Some((left, right)) = marker_clip {
+        // Keep partially visible atoms for the overflow clip to slice. In a
+        // ligature the first cluster owns all glyphs and their full advance.
+        let mut x = 0.;
+        let mut range = 0..0;
+        for cluster in line.runs().flat_map(|run| run.visual_clusters()) {
+            if x >= right {
+                break;
+            }
+            for glyph in cluster.glyphs() {
+                x += glyph.advance;
+                range.end += 1;
+            }
+            if x <= left {
+                range.start = range.end;
+            }
+        }
+        range
+    } else if let Some(cut) = cut {
+        // Count whole clusters: a zero-advance mark can precede its base in paint order.
+        let mut x = line.metrics().inline_min_coord + line.metrics().offset;
+        let boundary = line
+            .runs()
+            .flat_map(|run| run.visual_clusters())
+            .take_while(|cluster| {
+                let start = x;
+                x += cluster.advance();
+                cut.hides(start, x) == cut.is_rtl
+            })
+            .map(|cluster| cluster.glyphs().count())
+            .sum::<usize>();
+        if cut.is_rtl {
+            boundary..usize::MAX
+        } else {
+            0..boundary
+        }
+    } else {
+        0..usize::MAX
+    }
 }
 
 /// Paints the text of `lines`. `text_overflow_cuts` is where `text-overflow` cuts the lines it
@@ -121,6 +171,7 @@ pub(crate) fn stroke_text<'a>(
     text_overflow_cuts: &[(usize, TextOverflowCut)],
 ) {
     let TextPaintOptions {
+        marker_clip,
         scale,
         brush_override,
         hint,
@@ -150,6 +201,7 @@ pub(crate) fn stroke_text<'a>(
         let cut = remaining_cuts
             .next_if(|(index, _)| *index == line_index)
             .map(|(_, cut)| *cut);
+        let mut visible = visible_glyphs(&line, cut, marker_clip);
         // Decorations accumulated for this line, keyed by decorating box, so each box is
         // painted once (spanning all its runs) using its own font — matching Firefox, which
         // draws one decoration per box rather than one stepped segment per differently-sized
@@ -215,7 +267,16 @@ pub(crate) fn stroke_text<'a>(
             let shadows = shadows.filter(|_| brush_override.is_none());
             line_has_shadows |= shadows.is_some();
             let sticky_offset = inline_offset(doc, run_node_id, inline_root_id, scale);
+            let glyphs = visible.clone();
+            if visible.start > 0 || (visible.end != usize::MAX && visible.end > 0) {
+                let count = glyph_run.glyphs().take(visible.end).count();
+                visible.start = visible.start.saturating_sub(count);
+                if visible.end != usize::MAX {
+                    visible.end -= count;
+                }
+            }
             run_records.push(RunRecord {
+                glyphs,
                 sticky_offset,
                 fill_color,
                 shadows,
@@ -309,7 +370,6 @@ pub(crate) fn stroke_text<'a>(
                 transform,
                 options,
                 inline_root_id,
-                cut,
             );
         }
 
@@ -321,7 +381,7 @@ pub(crate) fn stroke_text<'a>(
                 record.fill_color,
                 transform * Affine::translate(record.sticky_offset),
                 hint,
-                cut,
+                record.glyphs.clone(),
             );
         }
 
@@ -361,20 +421,20 @@ pub(crate) fn glyph_runs<'a, 'b>(
     })
 }
 
-/// Draw a glyph run's glyphs in a single colour, leaving out those that `cut` hides.
+/// Draw the visible glyphs of a run in a single colour.
 pub(crate) fn draw_glyph_run(
     scene: &mut impl PaintScene,
     glyph_run: &GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
     hint: bool,
-    cut: Option<TextOverflowCut>,
+    visible: std::ops::Range<usize>,
 ) {
     let run = glyph_run.run();
     let font_size = run.font_size();
     // Zero-size text is invisible, but hinting can give its glyphs ink. Fully
     // transparent text is skipped too: backends draw color (emoji) glyphs opaque.
-    if font_size <= 0.0 || color.components[3] <= 0.0 {
+    if visible.is_empty() || font_size <= 0.0 || color.components[3] <= 0.0 {
         return;
     }
     let glyph_xform = run
@@ -396,21 +456,15 @@ pub(crate) fn draw_glyph_run(
         GlyphPixelSnap::Hinted
     };
 
-    // This compares the pen position rather than `glyph.x`, so that a glyph's own offset (e.g.
-    // that of a combining mark) cannot move it across the cut on its own.
-    let mut pen = glyph_run.offset();
-    let glyphs = glyph_run.positioned_glyphs().filter_map(move |glyph| {
-        let start = pen;
-        pen += glyph.advance;
-        if cut.is_some_and(|cut| cut.hides(start, pen)) {
-            return None;
-        }
-        Some(anyrender::Glyph {
+    let glyphs = glyph_run
+        .positioned_glyphs()
+        .take(visible.end)
+        .skip(visible.start)
+        .map(|glyph| anyrender::Glyph {
             id: glyph.id as _,
             x: glyph.x,
             y: glyph.y,
-        })
-    });
+        });
 
     let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
     scene.draw_glyphs(
