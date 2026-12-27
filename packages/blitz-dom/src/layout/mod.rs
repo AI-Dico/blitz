@@ -829,12 +829,10 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
-        // Taffy asks for the root by the inputs it made, before `quirks_layout` changes them.
-        let changed = self.quirks_floors.root_inputs(dom_node_id(node_id), inputs);
         self.node_from_id(node_id)
             .try_layout_data()?
             .cache
-            .get(changed.as_ref().unwrap_or(inputs))
+            .get(inputs)
     }
 
     #[inline]

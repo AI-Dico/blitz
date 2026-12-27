@@ -1051,3 +1051,46 @@ fn an_inside_bullet_keeps_the_line_height() {
         }
     }
 }
+
+#[test]
+fn the_root_obeys_its_max_width_and_centers_in_either_mode() {
+    for mode in [Quirks, NoQuirks] {
+        let mut doc = load(
+            "<style>html{max-width:400px;margin:0 auto}body{margin:0}</style><body><div>x</div>",
+            mode,
+        );
+        let place = |doc: &BaseDocument, selector: &str| {
+            let node = doc.get_node(id(doc, selector)).unwrap();
+            (
+                node.absolute_position(0., 0.).x,
+                node.final_layout().size.width,
+            )
+        };
+        assert_eq!(place(&doc, "html"), (100., 400.));
+        assert_eq!(place(&doc, "div"), (100., 400.));
+        doc.set_viewport(Viewport::new(300, 220, 1., ColorScheme::Light));
+        doc.resolve_at_time_origin();
+        assert_eq!(place(&doc, "div"), (0., 300.));
+    }
+}
+
+#[test]
+fn a_percentage_child_follows_its_definite_parent() {
+    let page = |h: u32| {
+        format!(
+            "<main style='height:{h}px'><div style='width:fit-content;height:100%'>\
+             <canvas width=100 height=100 style='display:block;height:50%'></canvas></div></main>"
+        )
+    };
+    for mode in [Quirks, NoQuirks] {
+        let mut doc = load(&page(300), mode);
+        attr(&mut doc, "main", "style", "height:400px");
+        let width = doc
+            .get_node(id(&doc, "div"))
+            .unwrap()
+            .final_layout()
+            .size
+            .width;
+        assert_eq!(width, 200., "{mode:?}");
+    }
+}

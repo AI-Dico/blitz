@@ -19,8 +19,6 @@ use crate::{BaseDocument, dom_node_id};
 pub(crate) struct Floors {
     pub(super) root: Option<(NodeId, f32)>,
     pub(super) body: Option<(NodeId, f32)>,
-    // Taffy's root auto-width stretch otherwise bypasses min/max constraints.
-    root_inline: Option<(NodeId, f32)>,
 }
 
 /// Both rules compare border boxes, but Taffy's minimum is in box-sizing units.
@@ -103,12 +101,6 @@ impl Floors {
         let specified = size.maybe_resolve(viewport.map(Some), resolve_calc_value);
         let stretch = viewport - edges.margin - edges.adjustment;
         let used = specified.unwrap_or(stretch).maybe_clamp(edges.min, max) + edges.adjustment;
-        if size.width.is_auto()
-            && !style.position().is_out_of_flow()
-            && used.width != viewport.width - edges.margin.width
-        {
-            floors.root_inline = Some((root.id, used.width.max(edges.padding_border.width)));
-        }
         let mut content = (used - edges.padding_border).map(|v| v.max(0.));
         if size.height.is_auto() {
             let floor = edges.floor(viewport.height);
@@ -151,16 +143,9 @@ impl Floors {
         if old != floors {
             // Neither floor is part of Taffy's input key. The former body may
             // still be in the tree after a different body became the first.
-            for (id, _) in [
-                old.root,
-                old.body,
-                floors.root,
-                floors.body,
-                old.root_inline,
-                floors.root_inline,
-            ]
-            .into_iter()
-            .flatten()
+            for (id, _) in [old.root, old.body, floors.root, floors.body]
+                .into_iter()
+                .flatten()
             {
                 let mut next = Some(id);
                 while let Some(node) = next.and_then(|id| doc.nodes.get_mut(id)) {
@@ -169,14 +154,6 @@ impl Floors {
                 }
             }
         }
-    }
-
-    /// The inputs of the root with its used width, if Taffy would get that wrong.
-    pub(super) fn root_inputs(&self, id: NodeId, inputs: &LayoutInput) -> Option<LayoutInput> {
-        let (_, inline) = self.root_inline.filter(|(root, _)| *root == id)?;
-        let mut inputs = *inputs;
-        inputs.known_dimensions.width = Some(inline);
-        Some(inputs)
     }
 
     pub(super) fn minimum(&self, id: NodeId) -> Option<f32> {
@@ -246,9 +223,6 @@ impl LayoutPassState<'_> {
     /// §3.5: only a percentage block size can use the more distant containing
     /// block. Auto flow boxes pass the fallback down without becoming definite.
     fn percentage_basis(&self, id: NodeId, inputs: &mut LayoutInput) -> (Option<f32>, bool) {
-        if let Some(changed) = self.quirks_floors.root_inputs(id, inputs) {
-            *inputs = changed;
-        }
         let node = &self.nodes[id];
         let Some(computed) = node.primary_styles() else {
             return (None, false);
