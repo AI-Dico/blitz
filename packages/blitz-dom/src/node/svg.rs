@@ -33,6 +33,10 @@ pub enum SvgSource {
 
 /// Replaces the document's built-in SVG parser.
 pub trait SvgParser: Send + Sync {
+    /// A layout pass starts. Inline sources are parsed during a pass, so a host
+    /// can limit the work of each pass instead of that of the whole session.
+    fn begin_pass(&self) {}
+
     /// `None` refuses the source: nothing is drawn.
     fn parse(
         &self,

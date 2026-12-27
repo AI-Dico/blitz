@@ -61,10 +61,17 @@ fn red_paths(doc: &mut HtmlDocument) -> usize {
 #[derive(Default)]
 struct Parser {
     calls: Mutex<Vec<SvgSource>>,
+    /// How many sources had been parsed when each pass started.
+    passes: Mutex<Vec<usize>>,
     cost: Option<u64>,
 }
 
 impl SvgParser for Parser {
+    fn begin_pass(&self) {
+        let calls = self.calls.lock().unwrap().len();
+        self.passes.lock().unwrap().push(calls);
+    }
+
     fn parse(
         &self,
         source: &[u8],
@@ -106,6 +113,18 @@ fn with_cost(cost: u64) -> DocumentConfig {
         }),
         &Arc::default(),
     )
+}
+
+#[test]
+fn every_pass_is_announced_before_it_parses() {
+    let parser = Arc::new(Parser::default());
+    let mut doc = load(SVG, config(&parser, &Arc::default()));
+    assert_eq!(*parser.passes.lock().unwrap(), [0, 1]);
+    let rect = doc.get_element_by_id("r").unwrap();
+    doc.mutate().set_attribute(rect, qual_name!("fill"), "blue");
+    doc.resolve_at_time_origin();
+    assert_eq!(*parser.passes.lock().unwrap(), [0, 1, 1]);
+    assert_eq!(parser.calls.lock().unwrap().len(), 2);
 }
 
 #[test]

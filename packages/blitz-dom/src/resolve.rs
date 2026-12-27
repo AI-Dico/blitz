@@ -87,6 +87,11 @@ impl BaseDocument {
             return;
         }
 
+        #[cfg(feature = "svg")]
+        if let Some(parser) = &self.svg_parser {
+            parser.begin_pass();
+        }
+
         self.resolve_scroll_animation();
         self.wheel_gesture.resolve_end(self.frame_time);
 
