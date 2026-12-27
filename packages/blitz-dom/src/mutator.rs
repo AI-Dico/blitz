@@ -293,7 +293,7 @@ impl DocumentMutator<'_> {
                         .data
                         .is_element_with_tag_name(&local_name!("textarea"))
                     {
-                        self.textarea_children_changed(parent_id);
+                        self.doc.sync_placeholder(parent_id);
                     }
                 }
                 Ok(())
@@ -322,9 +322,6 @@ impl DocumentMutator<'_> {
     }
 
     pub fn set_attribute(&mut self, node_id: NodeId, name: QualName, value: &str) {
-        if name.local == local_name!("value") {
-            self.doc.reset_ime_composition(node_id);
-        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -437,7 +434,6 @@ impl DocumentMutator<'_> {
                 self.process_button_input(node_id);
             } else if let Some(input_data) = element.text_input_data_mut() {
                 // Update text input value
-                input_data.dirty_value = true;
                 if input_data.editor.raw_text() != value {
                     let previous = input_data.selection_endpoints();
                     input_data.set_text(
@@ -505,11 +501,6 @@ impl DocumentMutator<'_> {
     }
 
     pub fn clear_attribute(&mut self, node_id: NodeId, name: QualName) {
-        if name.local == local_name!("value")
-            && self.doc.nodes[node_id].attr(local_name!("value")).is_some()
-        {
-            self.doc.reset_ime_composition(node_id);
-        }
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -593,7 +584,6 @@ impl DocumentMutator<'_> {
                 self.remove_input_children(node_id);
                 return;
             } else if let Some(input_data) = element.text_input_data_mut() {
-                input_data.dirty_value = true;
                 if input_data.editor.raw_text() != "" {
                     let previous = input_data.selection_endpoints();
                     input_data.set_text(
@@ -1497,23 +1487,6 @@ impl<'doc> DocumentMutator<'doc> {
         self.flush_eager_ops();
     }
 
-    fn textarea_children_changed(&mut self, id: NodeId) {
-        let node = &self.doc.nodes[id];
-        if let Some(input) = node.element_data().and_then(ElementData::text_input_data) {
-            if input.dirty_value || input.editor.is_composing() {
-                return;
-            }
-            let value = node.text_content();
-            let input = self.doc.nodes[id]
-                .element_data_mut()
-                .unwrap()
-                .text_input_data_mut()
-                .unwrap();
-            input.editor.set_text(&value);
-        }
-        self.doc.sync_placeholder(id);
-    }
-
     fn maybe_record_node(&mut self, node_id: impl Into<Option<NodeId>>) {
         let Some(node_id) = node_id.into() else {
             return;
@@ -1528,7 +1501,9 @@ impl<'doc> DocumentMutator<'doc> {
         };
 
         match tag_name.as_ref() {
-            "textarea" => self.textarea_children_changed(node_id),
+            // Until the first layout the value comes from the children. After that the
+            // editor holds it, and the caller decides when it follows them.
+            "textarea" => self.doc.sync_placeholder(node_id),
             "title" => self.title_node = Some(node_id),
             "style" => {
                 self.style_nodes.insert(node_id);

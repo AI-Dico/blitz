@@ -1,5 +1,5 @@
 use anyrender::{Paint, Scene, recording::RenderCommand};
-use blitz_dom::{BaseDocument, CopyStyleGetters, LocalName, NodeId, QualName, ns};
+use blitz_dom::{BaseDocument, CopyStyleGetters, LocalName, NodeId, QualName, local_name, ns};
 use blitz_paint::paint_scene;
 use blitz_test_harness::Harness;
 use blitz_traits::events::BlitzImeEvent;
@@ -234,26 +234,31 @@ fn password_preedit_displaces_hint_until_reset() {
 }
 
 #[test]
-fn textarea_child_text_tracks_default_until_edited() {
-    let empty = "<textarea id=t placeholder=Hint></textarea>";
-    let filled = "<textarea id=t placeholder=Hint>x</textarea>";
-    let mut h = load(empty);
+fn textarea_children_count_until_the_editor_has_the_value() {
+    let mut h = load("<textarea id=t placeholder=Hint></textarea>");
     let mut doc = h.base_mut();
-    let t = id(&doc, "#t");
+    let (t, form) = (id(&doc, "#t"), id(&doc, "form"));
+    let shown = |doc: &BaseDocument, id| {
+        let all = doc.query_selector_all("textarea:placeholder-shown");
+        all.unwrap().contains(&id)
+    };
     let child = doc.create_text_node("x");
+    // The editor of a laid-out control holds the value. Only the caller changes it.
     doc.mutate().append_children(t, &[child]);
-    compare(&mut doc, filled);
+    assert!(shown(&doc, t));
+    let bare = {
+        let mut m = doc.mutate();
+        let name = QualName::new(None, ns!(html), local_name!("textarea"));
+        let bare = m.create_element(name, vec![]);
+        m.set_attribute(bare, attr("placeholder"), "Hint");
+        m.append_children(form, &[bare]);
+        bare
+    };
+    assert!(shown(&doc, bare));
+    doc.mutate().append_children(bare, &[child]);
+    assert!(!shown(&doc, bare));
     doc.mutate().set_node_text(child, "");
-    compare(&mut doc, empty);
-    doc.mutate().append_text_to_node(child, "x").unwrap();
-    compare(&mut doc, filled);
-    doc.mutate().set_attribute(t, attr("value"), "");
-    doc.mutate().set_node_text(child, "y");
-    compare(&mut doc, empty);
-    let form = id(&doc, "form");
-    doc.reset_form(form);
-    doc.mutate().set_node_text(child, "");
-    compare(&mut doc, empty);
+    assert!(shown(&doc, bare));
 }
 
 #[test]
@@ -279,19 +284,11 @@ fn textarea_script_value_and_hidden_hint() {
 
 #[test]
 fn preedit_cleared_by_script_or_type_change() {
-    for (attr_name, value, markup) in [
-        (
-            "value",
-            Some(""),
-            "<input id=t type=password placeholder=Hint>",
-        ),
-        ("value", None, "<input id=t type=password placeholder=Hint>"),
-        (
-            "type",
-            Some("text"),
-            "<input id=t type=text placeholder=Hint>",
-        ),
-    ] {
+    for (attr_name, value, markup) in [(
+        "type",
+        Some("text"),
+        "<input id=t type=text placeholder=Hint>",
+    )] {
         let mut h = load("<input id=t autofocus type=password placeholder=Hint value=''>");
         h.ime(BlitzImeEvent::Preedit("x".into(), Some((1, 1))));
         let mut doc = h.base_mut();

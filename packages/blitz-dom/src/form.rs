@@ -128,7 +128,6 @@ impl BaseDocument {
                     .unwrap()
                     .text_input_data_mut()
                     .unwrap();
-                input.dirty_value = false;
                 if reset_composition || reset_value {
                     let previous = input.selection_endpoints();
                     input.set_text(

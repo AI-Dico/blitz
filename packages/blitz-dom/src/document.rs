@@ -3643,20 +3643,12 @@ impl BaseDocument {
             .and_then(|el| el.text_input_data_mut())
         {
             let previous = text_input.selection_endpoints();
-            let was_composing = text_input.editor.is_composing();
-            let old_len = text_input.editor.raw_text().len();
             {
                 let mut font_ctx = self.font_ctx.lock().unwrap();
                 let driver = text_input
                     .editor
                     .driver(&mut font_ctx, &mut self.layout_ctx);
                 cb(driver);
-            }
-            if !was_composing
-                && !text_input.editor.is_composing()
-                && text_input.editor.raw_text().len() != old_len
-            {
-                text_input.dirty_value = true;
             }
             if text_input.selection_endpoints() != previous {
                 self.queue_selectionchange(node_id, self.frame_time());

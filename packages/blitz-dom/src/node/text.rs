@@ -43,8 +43,6 @@ pub struct TextInputData {
     /// The editor holding the input's value, selection and text layout
     pub editor: Box<TextEditor<TextBrush>>,
     pub placeholder: Option<TextInputPlaceholder>,
-    /// A textarea follows changes to its child text until its value has been edited.
-    pub(crate) dirty_value: bool,
     wrap_width: Option<f32>,
     /// Whether the input is a singleline or multiline input
     pub is_multiline: bool,
@@ -65,7 +63,6 @@ impl Clone for TextInputData {
         // Cloning copies the live value, not the composition or the old layout.
         let mut copy = TextInputData::new(self.is_multiline);
         copy.editor.set_text(&self.editor.text());
-        copy.dirty_value = self.dirty_value;
         copy
     }
 }
@@ -76,7 +73,6 @@ impl TextInputData {
         Self {
             editor,
             placeholder: None,
-            dirty_value: false,
             wrap_width: None,
             is_multiline,
             scroll_offset: 0.0,
@@ -406,7 +402,6 @@ impl TextInputData {
                 driver.delete_selection();
             }
         }
-        self.dirty_value = true;
         Some(GeneratedTextInputEvent::Input)
     }
 
