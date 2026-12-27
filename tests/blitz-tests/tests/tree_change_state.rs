@@ -261,3 +261,10 @@ fn moved_under_hidden_parent_has_no_client_rects() {
         check_no_box(&doc, id(&doc, selector));
     }
 }
+
+#[test]
+fn style_inside_a_template_does_not_style_the_page() {
+    let page = "<div id=t></div>";
+    let html = format!("<template><style>#t{{width:20px;height:9px}}</style></template>{page}");
+    check_sheet(&mut load(&html), page);
+}
