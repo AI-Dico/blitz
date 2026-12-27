@@ -10,17 +10,16 @@
 
 use blitz_traits::node_id::NodeId;
 use markup5ever::{QualName, local_name, ns};
-use selectors::{Element, OpaqueElement, attr::CaseSensitivity, matching::ElementSelectorFlags};
+use selectors::{Element, matching::ElementSelectorFlags};
 use smallvec::SmallVec;
 use style::Atom;
-use style::context::QuirksMode;
 use style::dom::TElement;
-use style::invalidation::element::element_wrapper::{ElementSnapshot, ElementWrapper, Snapshots};
-use style::invalidation::element::invalidation_map::InvalidationMap;
+use style::invalidation::element::invalidation_map::TSStateForInvalidation as TreeState;
 use style::invalidation::element::invalidator::{InvalidationResult, SiblingTraversalMap};
 use style::invalidation::element::relative_selector::{
-    DomMutationOperation, RelativeSelectorDependencyCollector, RelativeSelectorInvalidator,
+    DomMutationOperation, RelativeSelectorInvalidator,
 };
+use style_dom::ElementState;
 
 use super::dom::BlitzNode;
 use crate::node::parse_classes;
@@ -34,43 +33,144 @@ impl crate::document::BaseDocument {
             .any(|(data, _)| data.relative_invalidation_map_attributes().used)
     }
 
-    /// Invalidate `:has()` anchors affected by the state changes recorded in
-    /// the document's snapshots. Must run before the style
-    /// traversal consumes the snapshots.
-    pub(super) fn invalidate_relative_selectors_for_snapshots(&self) {
-        if self.snapshots.is_empty() || !self.has_relative_selector_dependencies() {
+    fn relative_invalidator(
+        &self,
+        id: NodeId,
+    ) -> RelativeSelectorInvalidator<'_, '_, BlitzNode<'_>> {
+        RelativeSelectorInvalidator {
+            element: BlitzNode(&self.nodes[id]),
+            quirks_mode: self.stylist.quirks_mode(),
+            snapshots: None,
+            invalidated: relative_selector_invalidated,
+            sibling_traversal_map: SiblingTraversalMap::default(),
+        }
+    }
+
+    /// An unstyled element has no snapshot, and a removal can discard one.
+    /// Find the anchors while the element is still at the site of the change.
+    pub(crate) fn invalidate_relative_selectors_for_state(&self, id: NodeId, state: ElementState) {
+        if !self.has_relative_selector_dependencies()
+            || !self.nodes[id].flags.is_in_document()
+            || !self.nodes[id].is_element()
+        {
             return;
         }
-        let snapshots = Snapshots::new(&self.snapshots);
-        let quirks_mode = self.stylist.quirks_mode();
-        for opaque in self.snapshots.keys() {
-            let id = NodeId::from_u64(opaque.id() as u64);
-            let Some(element) = self.nodes.get(id).map(BlitzNode) else {
-                continue;
-            };
-            if !element.is_element() || !element.flags.is_in_document() {
-                continue;
-            }
-            let invalidator = RelativeSelectorInvalidator {
-                element,
-                quirks_mode,
-                snapshots: Some(&snapshots),
-                invalidated: relative_selector_invalidated,
-                sibling_traversal_map: SiblingTraversalMap::default(),
-            };
-            invalidator.invalidate_relative_selectors_for_this(
+        self.relative_invalidator(id)
+            .invalidate_relative_selectors_for_this(
                 &self.stylist,
                 |element, scope, data, quirks_mode, collector| {
-                    collect_state_dependencies(
-                        *element,
-                        scope,
-                        data.relative_selector_invalidation_map(),
-                        quirks_mode,
-                        &snapshots,
-                        collector,
-                    );
+                    data.relative_selector_invalidation_map()
+                        .state_affecting_selectors
+                        .lookup_with_additional(
+                            *element,
+                            quirks_mode,
+                            None,
+                            &[],
+                            state,
+                            |dependency| {
+                                if dependency.state.intersects(state) {
+                                    collector.add_dependency(&dependency.dep, *element, scope);
+                                }
+                                true
+                            },
+                        );
                 },
             );
+    }
+
+    fn invalidate_tree_state(&self, id: NodeId, state: TreeState) {
+        self.relative_invalidator(id)
+            .invalidate_relative_selectors_for_this(
+                &self.stylist,
+                |element, scope, data, quirks_mode, collector| {
+                    data.relative_invalidation_map_attributes()
+                        .ts_state_to_selector
+                        .lookup(*element, quirks_mode, None, |dependency| {
+                            if dependency.state.intersects(state) {
+                                collector.add_dependency(&dependency.dep, *element, scope);
+                            }
+                            true
+                        });
+                },
+            );
+    }
+
+    pub(crate) fn invalidate_relative_selectors_for_empty(&self, parent: NodeId) {
+        if self.nodes[parent]
+            .selector_flags()
+            .get()
+            .contains(ElementSelectorFlags::HAS_EMPTY_SELECTOR)
+            && self.has_relative_selector_dependencies()
+        {
+            self.invalidate_tree_state(parent, TreeState::EMPTY);
+        }
+    }
+
+    /// Existing children outside a changed range can gain or lose an edge or index.
+    pub(crate) fn invalidate_relative_selectors_for_children(
+        &self,
+        parent: NodeId,
+        changed: std::range::Range<usize>,
+    ) {
+        use ElementSelectorFlags as Flags;
+        let parent = &self.nodes[parent];
+        let flags = parent.selector_flags().get();
+        if !flags.intersects(
+            Flags::HAS_EMPTY_SELECTOR
+                | Flags::HAS_EDGE_CHILD_SELECTOR
+                | Flags::HAS_SLOW_SELECTOR_NTH,
+        ) || !self.stylist.iter_origins().any(|(data, _)| {
+            !data
+                .relative_invalidation_map_attributes()
+                .ts_state_to_selector
+                .is_empty()
+        }) {
+            return;
+        }
+        let before = &parent.children[..changed.start];
+        let after = &parent.children[changed.end..];
+        if flags.contains(Flags::HAS_EMPTY_SELECTOR)
+            && !before.iter().chain(after).any(|id| {
+                let node = &self.nodes[*id];
+                node.is_element()
+                    || node
+                        .text_data()
+                        .is_some_and(|text| !text.content.is_empty())
+            })
+        {
+            self.invalidate_tree_state(parent.id, TreeState::EMPTY);
+        }
+        let element = |id: &&NodeId| self.nodes[**id].is_element();
+        if changed.start != changed.end
+            && !parent.children[changed.start..changed.end]
+                .iter()
+                .any(|id| self.nodes[*id].is_element())
+        {
+            return;
+        }
+        if flags.contains(Flags::HAS_EDGE_CHILD_SELECTOR) {
+            let prev = before.iter().rev().find(element);
+            let next = after.iter().find(element);
+            match (prev, next) {
+                (None, Some(id)) => self.invalidate_tree_state(*id, TreeState::NTH_EDGE_FIRST),
+                (Some(id), None) => self.invalidate_tree_state(*id, TreeState::NTH_EDGE_LAST),
+                _ => {}
+            }
+        }
+        if flags.contains(Flags::HAS_SLOW_SELECTOR_NTH) {
+            let earlier = if flags.contains(Flags::HAS_SLOW_SELECTOR) {
+                before
+            } else {
+                &[]
+            };
+            let later = if flags.contains(Flags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) {
+                after
+            } else {
+                &[]
+            };
+            for id in earlier.iter().chain(later).filter(element) {
+                self.invalidate_tree_state(*id, TreeState::NTH);
+            }
         }
     }
 
@@ -116,39 +216,48 @@ impl crate::document::BaseDocument {
                 changed_ids.extend(old_id.cloned().into_iter().chain(new_id));
             }
         }
-        RelativeSelectorInvalidator {
-            element,
-            quirks_mode: self.stylist.quirks_mode(),
-            snapshots: None,
-            invalidated: relative_selector_invalidated,
-            sibling_traversal_map: SiblingTraversalMap::default(),
+        // These attributes flush state directly rather than via snapshot_node_and.
+        let state = match name.local {
+            local_name!("disabled") => ElementState::DISABLED | ElementState::ENABLED,
+            local_name!("href") => ElementState::VISITED_OR_UNVISITED,
+            local_name!("open") => ElementState::OPEN,
+            local_name!("required") => ElementState::REQUIRED | ElementState::OPTIONAL_,
+            local_name!("type") => {
+                ElementState::REQUIRED | ElementState::OPTIONAL_ | ElementState::CHECKED
+            }
+            _ => ElementState::empty(),
+        };
+        if !state.is_empty() {
+            self.invalidate_relative_selectors_for_state(node_id, state);
         }
-        .invalidate_relative_selectors_for_this(
-            &self.stylist,
-            |element, scope, data, quirks_mode, collector| {
-                let map = data.relative_selector_invalidation_map();
-                let mut add = |dependency| collector.add_dependency(dependency, *element, scope);
-                for class in &changed_classes {
-                    map.class_to_selector
-                        .get(class, quirks_mode)
+        self.relative_invalidator(node_id)
+            .invalidate_relative_selectors_for_this(
+                &self.stylist,
+                |element, scope, data, quirks_mode, collector| {
+                    let map = data.relative_selector_invalidation_map();
+                    let mut add =
+                        |dependency| collector.add_dependency(dependency, *element, scope);
+                    for class in &changed_classes {
+                        map.class_to_selector
+                            .get(class, quirks_mode)
+                            .into_iter()
+                            .flatten()
+                            .for_each(&mut add);
+                    }
+                    for id in &changed_ids {
+                        map.id_to_selector
+                            .get(id, quirks_mode)
+                            .into_iter()
+                            .flatten()
+                            .for_each(&mut add);
+                    }
+                    map.other_attribute_affecting_selectors
+                        .get(&name.local)
                         .into_iter()
                         .flatten()
                         .for_each(&mut add);
-                }
-                for id in &changed_ids {
-                    map.id_to_selector
-                        .get(id, quirks_mode)
-                        .into_iter()
-                        .flatten()
-                        .for_each(&mut add);
-                }
-                map.other_attribute_affecting_selectors
-                    .get(&name.local)
-                    .into_iter()
-                    .flatten()
-                    .for_each(&mut add);
-            },
-        );
+                },
+            );
     }
 
     /// Inspect the children in an inserted range, or all children before a clear.
@@ -181,7 +290,6 @@ impl crate::document::BaseDocument {
         if inherited.is_empty() {
             return;
         }
-        let quirks_mode = self.stylist.quirks_mode();
         // The elements may have been inserted between two siblings that were
         // connected through a sibling combinator (`.a:has(+ .b)`, `:has(.a + .b)`).
         if let (Some(prev), Some(next)) = (prev, next) {
@@ -219,23 +327,11 @@ impl crate::document::BaseDocument {
             DomMutationOperation::Insert
         };
         let mut previous = prev;
-        while let Some(element) = elements.next() {
-            let map =
-                SiblingTraversalMap::new(element, previous, elements.peek().copied().or(next));
+        for element in elements {
+            // A later new sibling cannot stand in for the first new match.
+            let map = SiblingTraversalMap::new(element, previous, next);
             previous = Some(element);
-            RelativeSelectorInvalidator {
-                element,
-                quirks_mode,
-                snapshots: None,
-                invalidated: relative_selector_invalidated,
-                sibling_traversal_map: map,
-            }
-            .invalidate_relative_selectors_for_dom_mutation(
-                true,
-                &self.stylist,
-                inherited,
-                operation,
-            );
+            self.invalidate_relative_subtree(element, inherited, map, operation);
         }
     }
 
@@ -281,19 +377,61 @@ impl crate::document::BaseDocument {
                 DomMutationOperation::SideEffectNextSibling,
             );
         }
-        RelativeSelectorInvalidator {
+        self.invalidate_relative_subtree(
             element,
-            quirks_mode: self.stylist.quirks_mode(),
-            snapshots: None,
-            invalidated: relative_selector_invalidated,
-            sibling_traversal_map: SiblingTraversalMap::default(),
-        }
-        .invalidate_relative_selectors_for_dom_mutation(
-            true,
-            &self.stylist,
             inherited,
+            SiblingTraversalMap::default(),
             DomMutationOperation::Remove,
         );
+    }
+
+    fn invalidate_relative_subtree<'a>(
+        &'a self,
+        element: BlitzNode<'a>,
+        mut inherited: ElementSelectorFlags,
+        map: SiblingTraversalMap<BlitzNode<'a>>,
+        operation: DomMutationOperation,
+    ) {
+        // In :has(~ .a .b), Stylo may collapse .b on the subtree root and
+        // .b inside it into one dependency, losing the root's earlier siblings.
+        // Collect the children separately when a sibling search can enter them.
+        let split = inherited
+            .contains(ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING)
+            && element.first_element_child().is_some()
+            && self.stylist.iter_origins().any(|(data, _)| {
+                data.relative_invalidation_map_attributes()
+                    .needs_ancestors_traversal
+            });
+        if split {
+            inherited |= ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR;
+        }
+        let mut invalidator = self.relative_invalidator(element.id);
+        invalidator.sibling_traversal_map = map;
+        invalidator.invalidate_relative_selectors_for_dom_mutation(
+            !split,
+            &self.stylist,
+            inherited,
+            operation,
+        );
+        if split {
+            for child in element
+                .children
+                .iter()
+                .map(|id| &self.nodes[*id])
+                .filter(|node| node.is_element())
+            {
+                let mut invalidator = self.relative_invalidator(child.id);
+                // None of the children can stand in for a changed sibling.
+                invalidator.sibling_traversal_map =
+                    SiblingTraversalMap::new(BlitzNode(child), None, None);
+                invalidator.invalidate_relative_selectors_for_dom_mutation(
+                    true,
+                    &self.stylist,
+                    ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR,
+                    operation,
+                );
+            }
+        }
     }
 
     fn invalidate_relative_selector_side_effect<'a>(
@@ -302,71 +440,15 @@ impl crate::document::BaseDocument {
         sibling_traversal_map: SiblingTraversalMap<BlitzNode<'a>>,
         operation: DomMutationOperation,
     ) {
-        RelativeSelectorInvalidator {
-            element,
-            quirks_mode: self.stylist.quirks_mode(),
-            snapshots: None,
-            invalidated: relative_selector_invalidated,
-            sibling_traversal_map,
-        }
-        .invalidate_relative_selectors_for_dom_mutation(
+        let mut invalidator = self.relative_invalidator(element.id);
+        invalidator.sibling_traversal_map = sibling_traversal_map;
+        invalidator.invalidate_relative_selectors_for_dom_mutation(
             false,
             &self.stylist,
             ElementSelectorFlags::empty(),
             operation,
         );
     }
-}
-
-/// Collect the relative selector dependencies of `element` affected by the
-/// state changes between its snapshot and its current state. (Attribute
-/// changes are invalidated when they happen.)
-fn collect_state_dependencies<'a, 'b>(
-    element: BlitzNode<'a>,
-    scope: Option<OpaqueElement>,
-    map: &'a InvalidationMap,
-    quirks_mode: QuirksMode,
-    snapshots: &Snapshots<'_>,
-    collector: &mut RelativeSelectorDependencyCollector<'a, 'b, BlitzNode<'a>>,
-) {
-    let wrapper = ElementWrapper::new(element, snapshots);
-    let state_changes = wrapper.state_changes();
-    if state_changes.is_empty() {
-        return;
-    }
-    let Some(snapshot) = wrapper.snapshot() else {
-        return;
-    };
-
-    // State dependencies are keyed by id and class, so also look them up by
-    // the ones the element had when the snapshot was taken.
-    let removed_id = snapshot
-        .id_changed()
-        .then(|| snapshot.id_attr())
-        .flatten()
-        .filter(|old_id| element.id() != Some(*old_id));
-    let mut classes_removed = SmallVec::<[Atom; 8]>::new();
-    if snapshot.class_changed() {
-        snapshot.each_class(|c| {
-            if !element.has_class(c, CaseSensitivity::CaseSensitive) {
-                classes_removed.push(c.0.clone());
-            }
-        });
-    }
-
-    map.state_affecting_selectors.lookup_with_additional(
-        element,
-        quirks_mode,
-        removed_id,
-        &classes_removed,
-        state_changes,
-        |dependency| {
-            if dependency.state.intersects(state_changes) {
-                collector.add_dependency(&dependency.dep, element, scope);
-            }
-            true
-        },
-    );
 }
 
 /// The search directions a newly attached element (or the next sibling of a

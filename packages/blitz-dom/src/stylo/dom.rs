@@ -206,30 +206,25 @@ impl selectors::Element for BlitzNode<'_> {
         matches!(self.data, NodeData::AnonymousBlock(_))
     }
 
-    // These methods are implemented naively since we only threaded real nodes and not fake nodes
-    // we should try and use `find` instead of this foward/backward stuff since its ugly and slow
     fn prev_sibling_element(&self) -> Option<Self> {
-        let mut n = 1;
-        while let Some(node) = self.0.backward(n) {
-            if node.is_element() {
-                return Some(BlitzNode(node));
-            }
-            n += 1;
-        }
-
-        None
+        let index = self.child_index()?;
+        self.0.parent_node()?.children[..index]
+            .iter()
+            .rev()
+            .map(|id| self.0.with(*id))
+            .find(|node| node.is_element())
+            .map(BlitzNode)
     }
 
     fn next_sibling_element(&self) -> Option<Self> {
-        let mut n = 1;
-        while let Some(node) = self.0.forward(n) {
-            if node.is_element() {
-                return Some(BlitzNode(node));
-            }
-            n += 1;
-        }
-
-        None
+        #[cfg(test)]
+        tests::VISITS.set(tests::VISITS.get() + 1);
+        let index = self.child_index()?;
+        self.0.parent_node()?.children[index + 1..]
+            .iter()
+            .map(|id| self.0.with(*id))
+            .find(|node| node.is_element())
+            .map(BlitzNode)
     }
 
     fn first_element_child(&self) -> Option<Self> {
@@ -426,6 +421,11 @@ impl selectors::Element for BlitzNode<'_> {
     }
 
     fn add_element_unique_hashes(&self, filter: &mut selectors::bloom::BloomFilter) -> bool {
+        // A fast rejection skips the walk that marks the invalidation path.
+        // Stylo shares this filter between descendant and sibling searches.
+        self.apply_selector_flags(
+            ElementSelectorFlags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR_SIBLING,
+        );
         each_relevant_element_hash(*self, |hash| filter.insert_hash(hash & BLOOM_HASH_MASK));
         true
     }
@@ -792,5 +792,120 @@ impl<'a> Iterator for Traverser<'a> {
 impl std::hash::Hash for BlitzNode<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         state.write_u64(self.id.as_u64())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        BaseDocument, DocumentConfig, UserAgentStylesheet, node::INDEX_COMPARISONS, qual_name,
+    };
+    use std::cell::Cell;
+
+    thread_local! {
+        pub(super) static VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    fn list(css: &str, count: usize) -> BaseDocument {
+        let mut doc = BaseDocument::new(DocumentConfig {
+            ua_stylesheets: vec![UserAgentStylesheet::parse(css)],
+            ..Default::default()
+        });
+        let root = doc.root_node().id;
+        let mut m = doc.mutate();
+        let html = m.create_element(qual_name!("html"), vec![]);
+        m.append_children(root, &[html]);
+        let children: Vec<_> = (0..count)
+            .map(|_| m.create_element(qual_name!("li"), vec![]))
+            .collect();
+        m.append_children(html, &children);
+        drop(m);
+        doc
+    }
+
+    #[test]
+    fn has_sibling_positions_follow_dom_not_layout() {
+        use super::BlitzNode;
+        use selectors::Element;
+
+        let mut doc = list("html, li {display:block}", 3);
+        let html = doc.root_element().id;
+        let [a, b, c] = doc.root_element().children[..] else {
+            unreachable!()
+        };
+        let mut m = doc.mutate();
+        let text = m.create_text_node("gap");
+        m.insert_nodes_before(b, &[text]);
+        drop(m);
+        doc.resolve_at_frame_time();
+        let anon = &doc.nodes[doc.nodes[html].anonymous_blocks[0]];
+        assert_eq!(anon.child_index(), None);
+        assert!(anon.forward(1).is_none());
+        assert_eq!(doc.nodes[b].child_index(), Some(2));
+        assert_eq!(doc.nodes[b].backward(1).unwrap().id, text);
+        assert_eq!(
+            BlitzNode(&doc.nodes[b]).prev_sibling_element().unwrap().id,
+            a
+        );
+        assert_eq!(
+            BlitzNode(&doc.nodes[a]).next_sibling_element().unwrap().id,
+            b
+        );
+        doc.mutate().remove_node(text);
+        assert_eq!(doc.nodes[b].child_index(), Some(1));
+        doc.mutate().prepend_nodes(html, &[c]);
+        assert_eq!(doc.nodes[a].backward(1).unwrap().id, c);
+        doc.mutate().append_children(b, &[a]);
+        assert_eq!(doc.nodes[c].forward(1).unwrap().id, b);
+        assert_eq!(doc.nodes[a].child_index(), Some(0));
+    }
+
+    #[test]
+    fn has_walk_cost() {
+        // Each unsuccessful search and each filter build steps past every child.
+        const N: usize = 10_000;
+        for rules in [1, 12] {
+            let mut css = String::from("html { display:none }");
+            for i in 0..rules {
+                css.push_str(&format!("html:has(.missing{i}) {{ color:red }}"));
+            }
+            let mut doc = list(&css, N);
+            for count in [N, N + 1] {
+                if count != N {
+                    let html = doc.root_element().id;
+                    let mut m = doc.mutate();
+                    let li = m.create_element(qual_name!("li"), vec![]);
+                    m.append_children(html, &[li]);
+                }
+                VISITS.set(0);
+                INDEX_COMPARISONS.set(0);
+                doc.resolve_stylist(0.0);
+                let (visits, comparisons) = (VISITS.get(), INDEX_COMPARISONS.get());
+                eprintln!(
+                    "{rules} rules, {count} children: {visits} visits, {comparisons} comparisons"
+                );
+                assert!((count..=2 * count).contains(&visits));
+                assert!(comparisons <= 2 * count);
+            }
+        }
+    }
+
+    #[test]
+    fn has_earlier_sibling_cost() {
+        const N: usize = 200;
+        let mut doc = list("li:has(~ li) { color:red }", 1);
+        doc.resolve_stylist(0.0);
+        let html = doc.root_element().id;
+        let mut m = doc.mutate();
+        INDEX_COMPARISONS.set(0);
+        for _ in 1..N {
+            let li = m.create_element(qual_name!("li"), vec![]);
+            m.append_children(html, &[li]);
+        }
+        let append = INDEX_COMPARISONS.replace(0);
+        m.remove_and_drop_all_children(html);
+        let clear = INDEX_COMPARISONS.get();
+        eprintln!("{N} siblings: append {append}, clear {clear} comparisons");
+        assert!(append <= N * N && clear <= N * N);
     }
 }

@@ -241,6 +241,7 @@ impl DocumentMutator<'_> {
 
         let changed = text.content != value;
         if changed {
+            let emptiness_changed = text.content.is_empty() != value.is_empty();
             self.mutations_occurred |= node_is_in_document;
             text.content.clear();
             text.content.push_str(value);
@@ -259,6 +260,9 @@ impl DocumentMutator<'_> {
             // Also insert damage on the parent element, since text content changes
             // affect the parent's layout (text may wrap differently, change size, etc.)
             if let Some(parent_id) = parent_id {
+                if node_is_in_document && emptiness_changed {
+                    self.doc.invalidate_relative_selectors_for_empty(parent_id);
+                }
                 let parent = &mut self.doc.nodes[parent_id];
                 parent.insert_damage(ALL_DAMAGE);
             }
@@ -279,6 +283,7 @@ impl DocumentMutator<'_> {
         let parent_id = node.parent;
         match node.text_data_mut() {
             Some(data) => {
+                let emptiness_changed = data.content.is_empty() && !text.is_empty();
                 data.content += text;
                 self.mutations_occurred |= node_is_in_document;
                 if node_is_in_document {
@@ -288,6 +293,9 @@ impl DocumentMutator<'_> {
                     );
                 }
                 if let Some(parent_id) = parent_id {
+                    if node_is_in_document && emptiness_changed {
+                        self.doc.invalidate_relative_selectors_for_empty(parent_id);
+                    }
                     self.doc.nodes[parent_id].insert_damage(ALL_DAMAGE);
                     if self.doc.nodes[parent_id]
                         .data
@@ -771,7 +779,8 @@ impl DocumentMutator<'_> {
         let children = mem::take(&mut parent.children);
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
 
-        if parent_is_in_doc {
+        if parent_is_in_doc && !children.is_empty() {
+            parent.insert_damage(ALL_DAMAGE);
             self.restyle_for_child_list_change(node_id, Range::from(0..0));
         }
 
@@ -852,6 +861,8 @@ impl DocumentMutator<'_> {
     /// children are styled by the traversal regardless; the element and its other children
     /// only need restyling where its selector flags record a selector that depends on them.
     fn restyle_for_child_list_change(&mut self, parent_id: NodeId, changed: Range<usize>) {
+        self.doc
+            .invalidate_relative_selectors_for_children(parent_id, changed);
         let parent = &self.doc.nodes[parent_id];
         let flags = parent.selector_flags().get();
         let mut hint = RestyleHint::empty();
@@ -1041,11 +1052,12 @@ impl DocumentMutator<'_> {
         // Whether any sheet may be out of place in the cascade. A connected child may own one
         // anywhere in its subtree. So may a detached one, from before it is inserted.
         let mut sheets_may_have_moved = false;
-        for child_id in child_ids.iter().copied() {
+        for (offset, child_id) in child_ids.iter().copied().enumerate() {
             let child = &mut self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
             sheets_may_have_moved |= new_parent_is_in_document && child_was_in_doc;
             child.parent = Some(parent_id);
+            *child.child_index_hint.get_mut() = index + offset;
             // Stylo may drop the styles of a subtree moved out of sight before the damage
             // pass runs. Mark every node so that the pass still finds their boxes.
             if child_was_in_doc && new_parent_is_hidden {

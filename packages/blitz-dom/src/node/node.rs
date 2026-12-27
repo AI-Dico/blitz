@@ -98,6 +98,11 @@ impl NodeFlags {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INDEX_COMPARISONS: Cell<usize> = const { Cell::new(0) };
+}
+
 pub struct Node {
     // The actual tree we belong to. This is unsafe!!
     tree: *mut crate::NodeTree,
@@ -106,6 +111,8 @@ pub struct Node {
     pub id: NodeId,
     /// Our parent's ID
     pub parent: Option<NodeId>,
+    /// Position in the DOM parent's children, never the layout child list.
+    pub(crate) child_index_hint: AtomicUsize,
     // What are our children?
     pub children: ThinVec<NodeId>,
     /// Our parent in the layout hierachy: a separate list that includes anonymous collections of inline elements
@@ -553,6 +560,7 @@ impl Node {
 
             id,
             parent: None,
+            child_index_hint: AtomicUsize::new(0),
             children: ThinVec::new(),
             layout_parent: Cell::new(None),
             oof_containing_block: Cell::new(None),
@@ -1186,15 +1194,30 @@ impl Node {
 
     // Get the index of the current node in the parents child list
     pub fn child_index(&self) -> Option<usize> {
-        self.tree()[self.parent?]
-            .children
-            .iter()
-            .position(|id| *id == self.id)
+        let children = &self.parent_node()?.children;
+        let hint = self.child_index_hint.load(Ordering::Relaxed);
+        #[cfg(test)]
+        INDEX_COMPARISONS.set(INDEX_COMPARISONS.get() + 1);
+        if children.get(hint) == Some(&self.id) {
+            return Some(hint);
+        }
+        // A splice can shift every sibling. Repair them together so the next
+        // sibling walk doesn't do a linear search at each step.
+        let mut index = None;
+        for (i, id) in children.iter().copied().enumerate() {
+            #[cfg(test)]
+            INDEX_COMPARISONS.set(INDEX_COMPARISONS.get() + 1);
+            if id == self.id {
+                index = Some(i);
+            }
+            self.with(id).child_index_hint.store(i, Ordering::Relaxed);
+        }
+        index
     }
 
     // Get the nth node in the parents child list
     pub fn forward(&self, n: usize) -> Option<&Node> {
-        let child_idx = self.child_index().unwrap_or(0);
+        let child_idx = self.child_index()?;
         self.tree()[self.parent?]
             .children
             .get(child_idx + n)
@@ -1202,7 +1225,7 @@ impl Node {
     }
 
     pub fn backward(&self, n: usize) -> Option<&Node> {
-        let child_idx = self.child_index().unwrap_or(0);
+        let child_idx = self.child_index()?;
         if child_idx < n {
             return None;
         }

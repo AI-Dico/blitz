@@ -285,3 +285,283 @@ fn has_rematches_adjacent_siblings_within_a_changed_range() {
     harness.pump();
     assert_eq!(background_of(&harness, "#anchor"), RED);
 }
+
+fn compare_change(css: &str, before: &str, after: &str, change: impl FnOnce(&mut Harness)) {
+    let parse = |body: &str| {
+        Harness::from_html(&format!(
+            "<!doctype html><style>#anchor{{background:red}}{css}{{background:green}}</style>{body}"
+        ))
+    };
+    let mut incremental = parse(before);
+    let fresh = parse(after);
+    let expected = background_of(&fresh, "#anchor");
+    assert_ne!(background_of(&incremental, "#anchor"), expected, "{css}");
+    change(&mut incremental);
+    incremental.pump();
+    assert_eq!(background_of(&incremental, "#anchor"), expected, "{css}");
+}
+
+fn two_rules(insert: bool) {
+    let body = |children: &str| {
+        format!("<div id=anchor><p class=a></p><section id=list>{children}</section></div>")
+    };
+    compare_change(
+        "#anchor:has(.a){color:blue} #anchor:has(.b)",
+        &body("<i id=i></i>"),
+        &body(if insert {
+            "<i id=i></i><span class=b></span>"
+        } else {
+            "<i id=i class=b></i>"
+        }),
+        |h| {
+            let (list, i) = (h.node("#list"), h.node("#i"));
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            if insert {
+                let b = m.create_element(qual_name("span"), vec![]);
+                m.set_attribute(b, attr_name("class"), "b");
+                m.append_children(list, &[b]);
+            } else {
+                m.set_attribute(i, attr_name("class"), "b");
+            }
+        },
+    );
+}
+
+#[test]
+fn filtered_insert() {
+    two_rules(true);
+}
+
+#[test]
+fn filtered_class() {
+    two_rules(false);
+}
+
+#[test]
+fn hidden_checked() {
+    let body = |state: &str| {
+        format!(
+            "<div style='display:none'><input type=checkbox id=t {state}></div><label for=t>x</label><p id=anchor></p>"
+        )
+    };
+    compare_change(
+        "body:has(#t:checked) #anchor",
+        &body(""),
+        &body("checked"),
+        |h| {
+            let t = h.node("#t");
+            h.base_mut().mutate().set_input_checked(t, true);
+        },
+    );
+}
+
+#[test]
+fn inserted_checked() {
+    compare_change(
+        "#anchor:has(:checked)",
+        "<div id=anchor><span id=s></span></div>",
+        "<div id=anchor><span id=s><input type=checkbox checked></span></div>",
+        |h| {
+            let s = h.node("#s");
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            let input = m.create_element(qual_name("input"), vec![]);
+            m.set_attribute(input, attr_name("type"), "checkbox");
+            m.append_children(s, &[input]);
+            m.set_input_checked(input, true);
+        },
+    );
+}
+
+#[test]
+fn unchecked_then_removed() {
+    compare_change(
+        "#anchor:has(:checked)",
+        "<div id=anchor><span><input id=t type=checkbox checked></span></div>",
+        "<div id=anchor><span></span></div>",
+        |h| {
+            let t = h.node("#t");
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            m.set_input_checked(t, false);
+            m.remove_node(t);
+        },
+    );
+}
+
+fn list(children: &str) -> String {
+    format!("<div id=anchor><section><ul id=list>{children}</ul></section></div>")
+}
+
+#[test]
+fn empty_append_element() {
+    compare_change(
+        "#anchor:has(#list:empty)",
+        &list(""),
+        &list("<li></li>"),
+        |h| {
+            let list = h.node("#list");
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            let li = m.create_element(qual_name("li"), vec![]);
+            m.append_children(list, &[li]);
+        },
+    );
+}
+
+#[test]
+fn empty_append_text() {
+    compare_change("#anchor:has(#list:empty)", &list(""), &list("x"), |h| {
+        let list = h.node("#list");
+        let mut doc = h.base_mut();
+        let mut m = doc.mutate();
+        let text = m.create_text_node("x");
+        m.append_children(list, &[text]);
+    });
+}
+
+#[test]
+fn empty_clear() {
+    compare_change(
+        "#anchor:has(#list:empty)",
+        &list("<li></li>"),
+        &list(""),
+        |h| {
+            let list = h.node("#list");
+            h.base_mut().mutate().remove_and_drop_all_children(list);
+        },
+    );
+}
+
+#[test]
+fn empty_edit_text() {
+    compare_change("#anchor:has(#list:empty)", &list("x"), &list(""), |h| {
+        let list = h.node("#list");
+        let text = h.base().get_node(list).unwrap().children[0];
+        h.base_mut().mutate().set_node_text(text, "");
+    });
+}
+
+#[test]
+fn last_child_append() {
+    compare_change(
+        "#anchor:has(.sel:last-child)",
+        &list("<li class=sel></li>"),
+        &list("<li class=sel></li><li></li>"),
+        |h| {
+            let list = h.node("#list");
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            let li = m.create_element(qual_name("li"), vec![]);
+            m.append_children(list, &[li]);
+        },
+    );
+}
+
+#[test]
+fn nth_child_prepend() {
+    compare_change(
+        "#anchor:has(.sel:nth-child(2n))",
+        &list("<li class=sel></li>"),
+        &list("<li></li><li class=sel></li>"),
+        |h| {
+            let list = h.node("#list");
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            let li = m.create_element(qual_name("li"), vec![]);
+            m.prepend_nodes(list, &[li]);
+        },
+    );
+}
+
+#[test]
+fn matching_pair_prepend() {
+    compare_change(
+        "#anchor:has(.x)",
+        &list("<i></i>"),
+        &list("<span class=x></span><span class=x></span><i></i>"),
+        |h| {
+            let list = h.node("#list");
+            let pair = [create_x(h, "span"), create_x(h, "span")];
+            h.base_mut().mutate().prepend_nodes(list, &pair);
+        },
+    );
+}
+
+#[test]
+fn hidden_disabled() {
+    compare_change(
+        "#anchor:has(:disabled)",
+        "<div id=anchor><div hidden><input id=t></div></div>",
+        "<div id=anchor><div hidden><input id=t disabled></div></div>",
+        |h| {
+            let t = h.node("#t");
+            h.base_mut()
+                .mutate()
+                .set_attribute(t, attr_name("disabled"), "");
+        },
+    );
+}
+
+#[test]
+fn hidden_placeholder() {
+    compare_change(
+        "#anchor:has(:placeholder-shown)",
+        "<div id=anchor><div hidden><input id=t placeholder=x></div></div>",
+        "<div id=anchor><div hidden><input id=t placeholder=x value=x></div></div>",
+        |h| {
+            let t = h.node("#t");
+            h.base_mut()
+                .mutate()
+                .set_attribute(t, attr_name("value"), "x");
+        },
+    );
+}
+
+#[test]
+fn empty_append_to_text() {
+    compare_change("#anchor:has(#list:empty)", &list(""), &list("x"), |h| {
+        let list = h.node("#list");
+        let text = h.base_mut().mutate().create_text_node("");
+        h.base_mut().mutate().append_children(list, &[text]);
+        h.pump();
+        h.base_mut()
+            .mutate()
+            .append_text_to_node(text, "x")
+            .unwrap();
+    });
+}
+
+#[test]
+fn sibling_subtree_removed() {
+    compare_change(
+        "#anchor:has(~ .a .b)",
+        "<div id=anchor></div><input class=b><div class='a b' id=s><div class=b></div></div>",
+        "<div id=anchor></div><input class=b>",
+        |h| {
+            let s = h.node("#s");
+            h.base_mut().mutate().remove_node(s);
+        },
+    );
+}
+
+#[test]
+fn sibling_subtree_inserted() {
+    compare_change(
+        "#anchor:has(~ .a .b)",
+        "<div id=anchor></div><input class=b>",
+        "<div id=anchor></div><input class=b><div class='a b' id=s><div class=b></div></div>",
+        |h| {
+            let body = h.node("body");
+            let mut doc = h.base_mut();
+            let mut m = doc.mutate();
+            let s = m.create_element(qual_name("div"), vec![]);
+            let b = m.create_element(qual_name("div"), vec![]);
+            m.set_attribute(s, attr_name("class"), "a b");
+            m.set_attribute(b, attr_name("class"), "b");
+            m.append_children(s, &[b]);
+            m.append_children(body, &[s]);
+        },
+    );
+}

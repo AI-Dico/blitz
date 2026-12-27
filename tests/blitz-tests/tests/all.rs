@@ -50,6 +50,7 @@ mod form_control_attributes;
 mod fragment_navigation;
 mod harness_smoke;
 mod has_selector;
+mod has_selector_generated;
 mod has_selector_invalidation;
 mod hidden_checkbox_input;
 mod hit_inline_embedded_box;

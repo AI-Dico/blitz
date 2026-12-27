@@ -2315,6 +2315,7 @@ impl BaseDocument {
         state: ElementState,
         cb: impl FnOnce(&mut Node),
     ) {
+        self.invalidate_relative_selectors_for_state(node_id, state);
         if self.style_depends_on_state(state) {
             self.snapshot_node_state_only(node_id);
         }
@@ -3720,6 +3721,7 @@ impl BaseDocument {
             return;
         }
         let styled = node.flags.is_in_document() && node.primary_styles().is_some();
+        self.invalidate_relative_selectors_for_state(id, state);
         if styled && self.style_depends_on_state(state) {
             self.snapshot_node_state_only(id);
         }
