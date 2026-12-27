@@ -891,6 +891,22 @@ mod tests {
     }
 
     #[test]
+    fn has_index_change_cost() {
+        use crate::stylo::relative_selector::TREE_STATE_CHECKS;
+        const N: usize = 1_000;
+        let mut doc = list("html:has(li:nth-child(6)) { color:red }", N);
+        doc.resolve_stylist(0.0);
+        let html = doc.root_element().id;
+        TREE_STATE_CHECKS.set(0);
+        for _ in 0..N {
+            let first = doc.nodes[html].children[0];
+            doc.mutate().remove_node(first);
+        }
+        let checks = TREE_STATE_CHECKS.get();
+        assert!(checks <= 2 * N, "{checks} checks");
+    }
+
+    #[test]
     fn has_earlier_sibling_cost() {
         const N: usize = 200;
         let mut doc = list("li:has(~ li) { color:red }", 1);

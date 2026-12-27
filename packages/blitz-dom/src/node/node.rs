@@ -1210,7 +1210,9 @@ impl Node {
             if id == self.id {
                 index = Some(i);
             }
-            self.with(id).child_index_hint.store(i, Ordering::Relaxed);
+            if let Some(child) = self.tree().get(id) {
+                child.child_index_hint.store(i, Ordering::Relaxed);
+            }
         }
         index
     }

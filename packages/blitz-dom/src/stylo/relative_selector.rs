@@ -19,10 +19,19 @@ use style::invalidation::element::invalidator::{InvalidationResult, SiblingTrave
 use style::invalidation::element::relative_selector::{
     DomMutationOperation, RelativeSelectorInvalidator,
 };
+use style::invalidation::element::restyle_hints::RestyleHint;
 use style_dom::ElementState;
 
 use super::dom::BlitzNode;
-use crate::node::parse_classes;
+use crate::node::{Node, parse_classes};
+
+/// Above this many siblings a change of their indices restyles the anchors around them.
+const MAX_PRECISE_SIBLINGS: usize = 32;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TREE_STATE_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl crate::document::BaseDocument {
     /// Whether any stylesheet contains a relative selector. Documents without
@@ -79,6 +88,8 @@ impl crate::document::BaseDocument {
     }
 
     fn invalidate_tree_state(&self, id: NodeId, state: TreeState) {
+        #[cfg(test)]
+        TREE_STATE_CHECKS.set(TREE_STATE_CHECKS.get() + 1);
         self.relative_invalidator(id)
             .invalidate_relative_selectors_for_this(
                 &self.stylist,
@@ -168,9 +179,59 @@ impl crate::document::BaseDocument {
             } else {
                 &[]
             };
-            for id in earlier.iter().chain(later).filter(element) {
-                self.invalidate_tree_state(*id, TreeState::NTH);
+            // Each precise invalidation walks up to the same anchors, so clearing a long
+            // list from the front would repeat that walk for every remaining sibling.
+            if earlier.len() + later.len() <= MAX_PRECISE_SIBLINGS {
+                for id in earlier.iter().chain(later).filter(element) {
+                    self.invalidate_tree_state(*id, TreeState::NTH);
+                }
+            } else {
+                let directions = earlier
+                    .iter()
+                    .chain(later)
+                    .filter(element)
+                    .map(|id| BlitzNode(&self.nodes[*id]).relative_selector_search_direction())
+                    .fold(Flags::empty(), |all, one| all | one);
+                self.restyle_relative_anchors_above(parent.id, directions);
             }
+        }
+    }
+
+    /// Restyle every anchor whose search can have reached a child of `parent`, whether or not
+    /// its match changed. `directions` is how searches reached the children.
+    fn restyle_relative_anchors_above(&self, parent: NodeId, mut directions: ElementSelectorFlags) {
+        use ElementSelectorFlags as Flags;
+        let restyle = |node: &Node, hint: RestyleHint| {
+            let element = BlitzNode(node);
+            if let Some(mut data) = element.mutate_data() {
+                data.hint.insert(hint);
+            }
+            node.set_dirty_descendants();
+            node.mark_ancestors_dirty();
+        };
+        let mut current = Some(parent);
+        while let Some(id) = current {
+            let node = &self.nodes[id];
+            if directions.contains(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_SIBLING) {
+                // The anchors are among the children of `node`.
+                restyle(node, RestyleHint::RESTYLE_DESCENDANTS);
+            }
+            if !directions.contains(Flags::RELATIVE_SELECTOR_SEARCH_DIRECTION_ANCESTOR) {
+                return;
+            }
+            let flags = node.selector_flags().get();
+            if flags.contains(Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT) {
+                // The subject can be in the anchor or in one of its later siblings.
+                let scope = node.parent_node().unwrap_or(node);
+                restyle(scope, RestyleHint::RESTYLE_DESCENDANTS);
+            }
+            if flags.intersects(
+                Flags::ANCHORS_RELATIVE_SELECTOR | Flags::ANCHORS_RELATIVE_SELECTOR_NON_SUBJECT,
+            ) {
+                restyle(node, RestyleHint::RESTYLE_SELF);
+            }
+            directions = flags;
+            current = node.parent;
         }
     }
 

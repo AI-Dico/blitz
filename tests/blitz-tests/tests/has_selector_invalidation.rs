@@ -565,3 +565,66 @@ fn sibling_subtree_inserted() {
         },
     );
 }
+
+/// Long lists take the path that restyles the anchors instead of asking for each sibling.
+#[test]
+fn index_change_in_a_long_list() {
+    // Only the marked item can match, so inserting or removing a plain one reaches the anchor
+    // through the changed index alone. White space between the items is no element.
+    let page = |items: usize, first_marked: bool| {
+        let plain = "<li></li>\n".repeat(items - 1);
+        let items = if first_marked {
+            format!("<li class=t></li>\n{plain}")
+        } else {
+            format!("{plain}<li class=t></li>")
+        };
+        format!(
+            "<div class=w><div id=before></div><div id=pre><ul id=list>{items}</ul></div>\
+             <div id=anchor><p id=inside></p></div></div>"
+        )
+    };
+    // The anchor holds the list, precedes it, or is not the subject itself.
+    for (css, subject) in [
+        (".w:has(.t:NTH)", ".w"),
+        ("#list:has(> .t:NTH)", "#list"),
+        ("#before:has(~ div .t:NTH)", "#before"),
+        ("li:has(~ .t:NTH), li:has(~ li ~ .t:NTH)", "li:nth-child(2)"),
+        ("#pre:has(.t:NTH) ~ #anchor", "#anchor"),
+        (".w:has(.t:NTH) p", "#inside"),
+        ("#pre:has(.t:NTH) + div p", "#inside"),
+        (".w:not(:has(.t:NTH))", ".w"),
+    ] {
+        for from_end in [false, true] {
+            if from_end && css.starts_with("li") {
+                continue; // Nothing precedes the marked item.
+            }
+            let nth = ["nth-child(40)", "nth-last-child(40)"][usize::from(from_end)];
+            let css = css.replace("NTH", nth);
+            let html = |items| {
+                let page = page(items, from_end);
+                format!("<style>{css}{{background:rgb(0,128,0)}}</style>{page}")
+            };
+            let fresh = |items| background_of(&Harness::from_html(&html(items)), subject);
+            let (with, without) = (fresh(40), fresh(39));
+            assert_ne!(with, without, "{css}");
+            let mut h = Harness::from_html(&html(40));
+            assert_eq!(background_of(&h, subject), with, "{css}");
+            let list = h.node("#list");
+            let plain = h.node(if from_end { "li:last-child" } else { "li" });
+            h.base_mut().mutate().remove_node(plain);
+            h.pump();
+            assert_eq!(background_of(&h, subject), without, "{css}: removed");
+            let li = h
+                .base_mut()
+                .mutate()
+                .create_element(qual_name("li"), vec![]);
+            if from_end {
+                h.base_mut().mutate().append_children(list, &[li]);
+            } else {
+                h.base_mut().mutate().prepend_nodes(list, &[li]);
+            }
+            h.pump();
+            assert_eq!(background_of(&h, subject), with, "{css}: inserted");
+        }
+    }
+}
