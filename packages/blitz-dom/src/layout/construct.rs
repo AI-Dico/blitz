@@ -426,6 +426,11 @@ impl BaseDocument {
     // A flattened element isn't visited by resolve_layout_children_recursive.
     // Retire its old box here, before its children acquire new layout parents.
     pub(crate) fn discard_layout_box(&mut self, id: NodeId) {
+        // Flattened rows and inline spans still participate. Hidden nodes can
+        // already have lost their styles, even when they never owned a box.
+        if self.nodes[id].display_style().is_none() || !self.nodes[id].has_boxes() {
+            self.forget_sticky(id);
+        }
         let node = &mut self.nodes[id];
         if let Some(input) = node
             .element_data_mut()
@@ -792,11 +797,19 @@ fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
             node.set_pe_by_index(idx, Some(new_node_id));
             node.insert_damage(ALL_DAMAGE);
 
+            doc.note_sticky(
+                new_node_id,
+                pe_style.clone_position() == PositionProperty::Sticky,
+            );
             doc.pending_style_image_nodes.push(new_node_id);
         }
 
         // Else: Update psuedo element
         if let (Some(pe_node_id), Some(pe_style)) = (pe_node_id, pe_style) {
+            doc.note_sticky(
+                pe_node_id,
+                pe_style.clone_position() == PositionProperty::Sticky,
+            );
             // Sync the pseudo-element's text node with its `content` style, which
             // may have changed (e.g. `details[open] summary::after { content: ... }`).
             //

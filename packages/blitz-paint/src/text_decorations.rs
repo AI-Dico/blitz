@@ -256,6 +256,7 @@ pub(crate) struct DecorationRunGeometry {
 /// extent it covers on the line (`min_x`/`max_x`) and the font geometry to draw with, then
 /// paint a single line spanning the box rather than one segment per run.
 pub(crate) struct LineDecoration {
+    pub(crate) sticky_offset: kurbo::Vec2,
     pub(crate) node_id: NodeId,
     pub(crate) deco: ResolvedDecoration,
     pub(crate) min_x: f64,
@@ -489,6 +490,7 @@ pub(crate) fn flush_line_decorations(
     // Draw innermost boxes first so ancestors' decorations paint on top, matching the
     // per-run drawing order this replaced (`stack.iter().rev()`).
     for acc in deco_boxes.iter().rev() {
+        let transform = transform * Affine::translate(acc.sticky_offset);
         let shadow_clip = shadow.map(|(_, clip)| clip);
         if let Some(clip) = shadow_clip
             && (acc.max_x <= clip.x0 || acc.min_x >= clip.x1)
@@ -693,14 +695,16 @@ pub(crate) fn draw_line_text_shadows(
         };
 
         // The batch: this run plus following runs with the same shadow list.
+        let sticky_offset = run_records[start].sticky_offset;
         let end = start
             + run_records[start..]
                 .iter()
                 .take_while(|record| {
-                    record
-                        .shadows
-                        .as_ref()
-                        .is_some_and(|list| Arc::ptr_eq(list, shadow_list))
+                    record.sticky_offset == sticky_offset
+                        && record
+                            .shadows
+                            .as_ref()
+                            .is_some_and(|list| Arc::ptr_eq(list, shadow_list))
                 })
                 .count();
         let batch = || glyph_runs(line).skip(start).take(end - start);
@@ -742,14 +746,14 @@ pub(crate) fn draw_line_text_shadows(
                     Fill::NonZero,
                     Mix::Normal,
                     1.0,
-                    transform,
+                    transform * Affine::translate(sticky_offset),
                     &clip,
                     Some(filter),
                     None,
                 );
             }
 
-            let shadow_transform = transform * Affine::translate(shadow.offset);
+            let shadow_transform = transform * Affine::translate(shadow.offset + sticky_offset);
             for run in batch() {
                 draw_glyph_run(scene, &run, shadow.color, shadow_transform, options.hint);
             }

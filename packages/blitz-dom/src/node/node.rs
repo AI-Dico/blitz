@@ -11,7 +11,7 @@ use blitz_traits::shell::ShellProvider;
 use keyboard_types::Modifiers;
 use kurbo::{Affine, Rect as KurboRect};
 use markup5ever::{LocalName, local_name};
-use parley::{BreakReason, Cluster, ClusterSide};
+use parley::{BreakReason, Cluster, ClusterSide, PositionedLayoutItem};
 use selectors::matching::ElementSelectorFlags;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
@@ -61,7 +61,14 @@ bitflags! {
         /// Whether the node is "in the document" (~= has a parent and isn't a template node)
         const IS_IN_DOCUMENT = 0b00000100;
         /// Whether the node is an inline box whose in-flow content is block-level only
-        const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00001000;
+        const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00100000;
+        /// Registered in the document's `position: sticky` list (`sticky.rs`).
+        const IS_STICKY = 0b00001000;
+        const HAS_STICKY_INLINES = 0b00010000;
+        /// A cached constraint may refer to this node even if it is not sticky.
+        const STICKY_DEPENDENCY = 0b01000000;
+        /// Cell painted in place of its flattened sticky row or row group.
+        const IN_STICKY_ROW = 0b10000000;
     }
 }
 
@@ -343,6 +350,43 @@ impl Node {
 
     pub fn scroll_offset_mut(&mut self) -> &mut crate::Point<f64> {
         &mut self.layout_data_mut().scroll_offset
+    }
+
+    /// Shift of a `position: sticky` box relative to its laid-out position.
+    #[inline]
+    pub fn sticky_offset(&self) -> crate::Point<f32> {
+        let data = self.layout_data();
+        let Some(source) = data.sticky_source.and_then(|id| self.tree().get(id)) else {
+            return data.sticky_offset;
+        };
+        let inherited = source.layout_data().flattened_sticky_offset;
+        crate::Point {
+            x: data.sticky_offset.x + inherited.x,
+            y: data.sticky_offset.y + inherited.y,
+        }
+    }
+
+    /// Where the box is drawn relative to its layout parent: the layout
+    /// location plus the paint-time `position: sticky` shift. Every geometry
+    /// consumer (paint, hit testing, CSSOM, caret and selection) reads this,
+    /// so none can drift out of step with what is on screen.
+    pub fn visual_location(&self) -> crate::Point<f32> {
+        let location = self.final_layout().location;
+        let sticky = self.sticky_offset();
+        crate::Point {
+            x: location.x + sticky.x,
+            y: location.y + sticky.y,
+        }
+    }
+
+    /// [`Self::visual_location`] from the unrounded layout (sub-pixel CSSOM).
+    pub fn unrounded_visual_location(&self) -> crate::Point<f32> {
+        let location = self.unrounded_layout().location;
+        let sticky = self.sticky_offset();
+        crate::Point {
+            x: location.x + sticky.x,
+            y: location.y + sticky.y,
+        }
     }
 
     #[inline]
@@ -1141,6 +1185,19 @@ impl Node {
                 .is_some_and(|parent| matches!(self.with(parent).data, NodeData::Document(_)))
     }
 
+    pub fn is_fixed_to_viewport(&self) -> bool {
+        self.position() == Position::Fixed
+            && self.containing_block().is_some_and(|id| {
+                let cb = self.with(id);
+                cb.is_root_element()
+                    && !cb.primary_styles().is_some_and(|style| {
+                        stylo_taffy::convert::establishes_fixed_containing_block_for_element(
+                            &style, true,
+                        )
+                    })
+            })
+    }
+
     /// Whether the viewport positions this box rather than the page: a fixed box whose
     /// containing block is the root element, or a box inside one. Such a box does not move
     /// when the page scrolls.
@@ -1148,8 +1205,7 @@ impl Node {
         let Some(containing_block) = self.containing_block().map(|id| self.with(id)) else {
             return false;
         };
-        (self.position() == Position::Fixed && containing_block.is_root_element())
-            || containing_block.is_viewport_anchored()
+        self.is_fixed_to_viewport() || containing_block.is_viewport_anchored()
     }
 
     pub fn is_anonymous(&self) -> bool {
@@ -1423,6 +1479,9 @@ impl Node {
             return false;
         };
 
+        if self.flags.contains(NodeFlags::IN_STICKY_ROW) {
+            return true;
+        }
         let position = style.clone_position();
         let has_z_index = !style.clone_z_index().is_auto();
 
@@ -1541,8 +1600,9 @@ impl Node {
             .primary_styles()
             .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
 
-        let mut x = x - self.final_layout().location.x + self.scroll_offset().x as f32;
-        let mut y = y - self.final_layout().location.y + self.scroll_offset().y as f32;
+        let visual = self.visual_location();
+        let mut x = x - visual.x;
+        let mut y = y - visual.y;
 
         if let Some(t) = self.transform().as_deref() {
             let p = t.inverse() * kurbo::Point::new(x as f64 * scale, y as f64 * scale);
@@ -1553,6 +1613,9 @@ impl Node {
             x = (p.x / scale) as f32;
             y = (p.y / scale) as f32;
         }
+        // The scroll translation is inside the box's transform.
+        x += self.scroll_offset().x as f32;
+        y += self.scroll_offset().y as f32;
 
         let size = self.final_layout().size;
         let matches_self = !(x < self.scroll_offset().x as f32
@@ -1673,7 +1736,7 @@ impl Node {
                 // against the viewport and do not scroll with it. (A fixed box
                 // whose containing block is a transformed ancestor scrolls with
                 // that ancestor like any other out-of-flow box.)
-                if child_position == Position::Fixed && self.is_root_element() {
+                if child.is_fixed_to_viewport() {
                     child_x -= self.scroll_offset().x as f32;
                     child_y -= self.scroll_offset().y as f32;
                     let viewport_scroll = self.tree().viewport_scroll();
@@ -1722,13 +1785,10 @@ impl Node {
             let y = y - content_box_offset.y;
             let element_data = &self.element_data().unwrap();
             if let Some(ild) = element_data.inline_layout_data.as_ref() {
-                let layout = &ild.layout;
-                let scale = layout.scale();
                 let y = y - ild.block_offset;
 
                 if !clips_point
-                    && let Some((cluster, _side)) =
-                        Cluster::from_point_exact(layout, x * scale, y * scale)
+                    && let Some((cluster, _side)) = self.text_cluster_at_point(x, y, true)
                 {
                     let node_id = cluster.style().brush.id;
                     if let Some(text_node) = self.tree().get(node_id)
@@ -1769,8 +1829,65 @@ impl Node {
                 return Some(node);
             }
             let id = node.layout_parent.get()?;
-            node = self.with(id);
+            node = self.tree().get(id)?;
         }
+    }
+
+    fn text_cluster_at_point(
+        &self,
+        x: f32,
+        y: f32,
+        exact: bool,
+    ) -> Option<(Cluster<'_, super::TextBrush>, ClusterSide)> {
+        let layout = &self.element_data()?.inline_layout_data.as_ref()?.layout;
+        let scale = layout.scale();
+        let (x, y) = (x * scale, y * scale);
+        if self.flags.contains(NodeFlags::HAS_STICKY_INLINES) {
+            let mut hit = None;
+            for line in layout.lines() {
+                for item in line.items() {
+                    let PositionedLayoutItem::GlyphRun(run) = item else {
+                        continue;
+                    };
+                    let id = run.style().brush.id;
+                    if id == self.id {
+                        continue;
+                    }
+                    let offset = self
+                        .tree()
+                        .get(id)
+                        .map_or(crate::Point { x: 0.0, y: 0.0 }, Node::sticky_offset);
+                    if offset.x == 0.0 && offset.y == 0.0 {
+                        continue;
+                    }
+                    let (px, py) = (x - offset.x * scale, y - offset.y * scale);
+                    if px >= run.offset()
+                        && px <= run.offset() + run.advance()
+                        && py >= line.metrics().block_min_coord
+                        && py <= line.metrics().block_max_coord
+                    {
+                        hit = Cluster::from_point_exact(layout, px, py);
+                    }
+                }
+            }
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        let hit = if exact {
+            Cluster::from_point_exact(layout, x, y)
+        } else {
+            Cluster::from_point(layout, x, y)
+        }?;
+        let id = hit.0.style().brush.id;
+        let offset = self
+            .tree()
+            .get(id)
+            .map_or(crate::Point { x: 0.0, y: 0.0 }, Node::sticky_offset);
+        if exact && id != self.id && (offset.x != 0.0 || offset.y != 0.0) {
+            return None;
+        }
+        Some(hit)
     }
 
     /// Get the text byte offset at a given point, using coordinates already transformed
@@ -1781,14 +1898,11 @@ impl Node {
             return None;
         }
 
-        let element_data = self.element_data()?;
-        let inline_layout = element_data.inline_layout_data.as_ref()?;
-        let layout = &inline_layout.layout;
-        let scale = layout.scale();
+        let inline_layout = self.element_data()?.inline_layout_data.as_ref()?;
         let y = y - inline_layout.block_offset;
 
         // Use Parley's cluster hit testing (from_point is more forgiving than from_point_exact)
-        let (cluster, side) = Cluster::from_point(layout, x * scale, y * scale)?;
+        let (cluster, side) = self.text_cluster_at_point(x, y, false)?;
 
         // Determine byte offset based on which side of the cluster was clicked
         // For LTR text: left side = start of cluster, right side = end of cluster
@@ -1842,8 +1956,18 @@ impl Node {
 
     /// Computes the Document-relative coordinates of the `Node`
     pub fn absolute_position(&self, x: f32, y: f32) -> crate::util::Point<f32> {
-        let x = x + self.final_layout().location.x - self.scroll_offset().x as f32;
-        let y = y + self.final_layout().location.y - self.scroll_offset().y as f32;
+        // Where the box is drawn: sticky shifts included (caret, selection, CSSOM).
+        let visual = self.visual_location();
+        let x = x + visual.x - self.scroll_offset().x as f32;
+        let y = y + visual.y - self.scroll_offset().y as f32;
+
+        if self.is_fixed_to_viewport() {
+            let scroll = self.tree().viewport_scroll();
+            return crate::Point {
+                x: x + scroll.x as f32,
+                y: y + scroll.y as f32,
+            };
+        }
 
         // Recurse up the positioning hierarchy
         self.containing_block()
@@ -1892,8 +2016,13 @@ impl Node {
     ///
     /// Returns `None` for nodes that have their own layout box.
     pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
-        use parley::PositionedLayoutItem;
+        self.inline_fragment_boxes_with_offsets(true)
+    }
 
+    pub(crate) fn inline_fragment_boxes_with_offsets(
+        &self,
+        apply_offsets: bool,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
         if !self.is_non_atomic_inline() {
             return None;
         }
@@ -1918,6 +2047,14 @@ impl Node {
                     Some(parent) => id = parent,
                     None => return false,
                 }
+            }
+        };
+
+        let offset = move |id: NodeId| -> crate::Point<f32> {
+            if apply_offsets && id != inline_root_id {
+                self.with(id).sticky_offset()
+            } else {
+                crate::Point { x: 0.0, y: 0.0 }
             }
         };
 
@@ -1954,23 +2091,25 @@ impl Node {
                         if !is_in_target(glyph_run.style().brush.id) {
                             continue;
                         }
-                        let x0 = glyph_run.offset();
+                        let shift = offset(glyph_run.style().brush.id);
+                        let x0 = glyph_run.offset() + shift.x * scale;
                         let x1 = x0 + glyph_run.advance();
                         // Use the line box's block extent rather than the
                         // run's font ascent/descent: fonts with small
                         // typographic metrics would otherwise produce rects
                         // that clip the rendered glyphs. This matches the
                         // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
+                        let y0 = line_metrics.block_min_coord + shift.y * scale;
+                        let y1 = line_metrics.block_max_coord + shift.y * scale;
                         union(&mut line_rect, x0, y0, x1, y1);
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {
                         if !is_in_target(NodeId::from_u64(inline_box.id)) {
                             continue;
                         }
-                        let x0 = inline_box.x;
-                        let y0 = inline_box.y;
+                        let shift = offset(NodeId::from_u64(inline_box.id));
+                        let x0 = inline_box.x + shift.x * scale;
+                        let y0 = inline_box.y + shift.y * scale;
                         union(
                             &mut line_rect,
                             x0,
@@ -2020,9 +2159,10 @@ impl Node {
         }
 
         loop {
-            let layout = current.final_layout();
-            x += layout.location.x;
-            y += layout.location.y;
+            // `offsetTop` of a sticky box reports where it is drawn.
+            let visual = current.visual_location();
+            x += visual.x;
+            y += visual.y;
 
             let Some(parent_id) = current.containing_block() else {
                 break;

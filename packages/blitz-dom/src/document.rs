@@ -396,6 +396,9 @@ pub struct BaseDocument {
     /// May contain multiple nodes for the same id: `get_element_by_id`
     /// returns the first in tree order.
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
+    /// Sticky boxes and the depth-ordered list affected by each scrollport.
+    pub(crate) sticky_nodes: HashMap<NodeId, crate::sticky::StickyEntry>,
+    pub(crate) sticky_by_scroller: HashMap<Option<NodeId>, Vec<NodeId>>,
     /// Map of `<style>` and `<link>` node IDs to their associated stylesheet
     pub(crate) nodes_to_stylesheet: BTreeMap<NodeId, DocumentStyleSheet>,
     /// Incremented whenever `nodes_to_stylesheet` changes (a stylesheet is
@@ -567,6 +570,8 @@ impl BaseDocument {
             animations: DocumentAnimationSet::default(),
             snapshots,
             nodes_to_id,
+            sticky_nodes: HashMap::new(),
+            sticky_by_scroller: HashMap::new(),
             viewport_initialized: viewport.window_size != (0, 0),
             viewport,
             media_type,
@@ -1449,6 +1454,8 @@ impl BaseDocument {
             return;
         }
 
+        // Both detach and final deallocation pass here, including generated boxes.
+        self.forget_sticky(node_id);
         self.reset_ime_composition(node_id);
         if self.hover_node_id == Some(node_id) {
             self.hover_node_id = self.nearest_surviving_element_ancestor(node_id);
@@ -3346,6 +3353,7 @@ impl BaseDocument {
 
     pub fn set_viewport_scroll(&mut self, scroll: crate::Point<f64>) {
         self.nodes.set_viewport_scroll(scroll);
+        self.refresh_sticky_offsets(None);
     }
 
     /// Find the node targeted by a URL fragment (the `#...` part of a URL).
@@ -3406,8 +3414,9 @@ impl BaseDocument {
             let mut current = Some(node.id);
             while let Some(id) = current {
                 let node = &self.nodes[id];
-                pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
-                pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
+                let visual = node.unrounded_visual_location();
+                pos.x += visual.x - node.scroll_offset().x as f32;
+                pos.y += visual.y - node.scroll_offset().y as f32;
                 current = node.containing_block();
             }
             Some((pos, *node.unrounded_layout()))
@@ -3417,11 +3426,46 @@ impl BaseDocument {
     /// The page scroll to take off a node's position to get client coordinates. Zero for a
     /// box anchored to the viewport (see [`Node::is_viewport_anchored`]), which does not move
     /// with the page.
-    fn client_scroll_offset(&self, node: &Node) -> crate::Point<f64> {
+    pub(crate) fn client_scroll_offset(&self, node: &Node) -> crate::Point<f64> {
         match node.is_viewport_anchored() {
             true => crate::Point::ZERO,
             false => self.viewport_scroll(),
         }
+    }
+
+    pub(crate) fn in_sticky_subtree(&self, node: &Node) -> bool {
+        !self.sticky_nodes.is_empty()
+            && (node.flags.contains(NodeFlags::IS_STICKY)
+                || AncestorTraverser::new(self, node.id)
+                    .any(|id| self.nodes[id].flags.contains(NodeFlags::IS_STICKY)))
+    }
+
+    /// Paint applies each transform about its shifted border box. Compose in
+    /// client space so transforms never feed back into the sticky constraints.
+    pub(crate) fn client_transform(&self, node: &Node) -> kurbo::Affine {
+        use kurbo::Affine;
+        let mut result = Affine::IDENTITY;
+        let scale = self.viewport().scale_f64();
+        let mut current = Some(node.id);
+        while let Some(id) = current {
+            let n = &self.nodes[id];
+            if let Some(t) = n.transform().as_deref() {
+                let (pos, _) = self.physical_unrounded_geometry(id);
+                let scroll = self.client_scroll_offset(n);
+                let origin = kurbo::Vec2::new(
+                    pos.x as f64 + n.scroll_offset().x - scroll.x,
+                    pos.y as f64 + n.scroll_offset().y - scroll.y,
+                );
+                result = Affine::translate(origin)
+                    * Affine::scale(1.0 / scale)
+                    * *t
+                    * Affine::scale(scale)
+                    * Affine::translate(-origin)
+                    * result;
+            }
+            current = n.containing_block();
+        }
+        result
     }
 
     /// Computes the size and position of the `Node` relative to the viewport
@@ -3437,16 +3481,29 @@ impl BaseDocument {
     }
 
     fn client_box_rect(&self, node: &Node) -> Option<BoundingRect> {
+        if let Some(cells) = self.sticky_table_cells(node.id) {
+            return cells
+                .iter()
+                .filter_map(|&cell| self.client_box_rect(&self.nodes[cell]))
+                .reduce(BoundingRect::union);
+        }
         let (pos, layout) = self.physical_box_geometry(node)?;
         let size = layout.size;
         let scroll = self.client_scroll_offset(node);
 
-        Some(BoundingRect {
-            x: snap_to_layout_unit(pos.x as f64 - scroll.x),
-            y: snap_to_layout_unit(pos.y as f64 - scroll.y),
-            width: snap_to_layout_unit(size.width as f64),
-            height: snap_to_layout_unit(size.height as f64),
-        })
+        let (own, transform) = if self.in_sticky_subtree(node) {
+            (*node.scroll_offset(), self.client_transform(node))
+        } else {
+            (crate::Point::ZERO, kurbo::Affine::IDENTITY)
+        };
+        let rect = kurbo::Rect::from_origin_size(
+            (
+                pos.x as f64 - scroll.x + own.x,
+                pos.y as f64 - scroll.y + own.y,
+            ),
+            (size.width as f64, size.height as f64),
+        );
+        Some(BoundingRect::transformed(rect, transform))
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`/`offsetWidth`/`offsetHeight` as a single rect:
@@ -3459,6 +3516,34 @@ impl BaseDocument {
     /// their `offsetParent` is resolved from the containing inline root.
     pub fn offset_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
         let node = self.get_node(node_id)?;
+
+        if let Some(cells) = self.sticky_table_cells(node_id) {
+            return cells
+                .iter()
+                .filter_map(|&cell| self.offset_rect(cell))
+                .reduce(BoundingRect::union);
+        }
+
+        // Client rects include transforms and intervening scroll offsets.
+        // Sticky inline offsets need only the shift, in layout coordinates.
+        if node.is_non_atomic_inline()
+            && self.in_sticky_subtree(node)
+            && self.has_client_boxes(node)
+        {
+            let pos = node.offset_top_left();
+            let bounds = node
+                .inline_fragment_boxes()?
+                .map(|r| {
+                    kurbo::Rect::new(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
+                })
+                .reduce(|a, b| a.union(b))?;
+            return Some(BoundingRect {
+                x: pos.x as f64,
+                y: pos.y as f64,
+                width: snap_to_layout_unit(bounds.width()),
+                height: snap_to_layout_unit(bounds.height()),
+            });
+        }
 
         // Nodes with their own layout box: use it directly
         let Some(rects) = self.inline_fragment_rects(node_id) else {
@@ -3548,11 +3633,21 @@ impl BaseDocument {
         let origin_x = root_pos.x as f64 - scroll.x;
         let origin_y = root_pos.y as f64 - scroll.y;
 
-        Some(fragments.map(move |rect| BoundingRect {
-            x: snap_to_layout_unit(origin_x + rect.left as f64),
-            y: snap_to_layout_unit(origin_y + rect.top as f64),
-            width: snap_to_layout_unit((rect.right - rect.left) as f64),
-            height: snap_to_layout_unit((rect.bottom - rect.top) as f64),
+        let transform = if self.in_sticky_subtree(node) {
+            self.client_transform(node)
+        } else {
+            kurbo::Affine::IDENTITY
+        };
+        Some(fragments.map(move |rect| {
+            BoundingRect::transformed(
+                kurbo::Rect::new(
+                    origin_x + rect.left as f64,
+                    origin_y + rect.top as f64,
+                    origin_x + rect.right as f64,
+                    origin_y + rect.bottom as f64,
+                ),
+                transform,
+            )
         }))
     }
 
@@ -3980,6 +4075,16 @@ pub struct BoundingRect {
 }
 
 impl BoundingRect {
+    fn transformed(rect: kurbo::Rect, transform: kurbo::Affine) -> Self {
+        let rect = transform.transform_rect_bbox(rect);
+        Self {
+            x: snap_to_layout_unit(rect.x0),
+            y: snap_to_layout_unit(rect.y0),
+            width: snap_to_layout_unit(rect.width()),
+            height: snap_to_layout_unit(rect.height()),
+        }
+    }
+
     /// The smallest rect containing both `self` and `other`.
     pub fn union(self, other: BoundingRect) -> BoundingRect {
         let x = self.x.min(other.x);

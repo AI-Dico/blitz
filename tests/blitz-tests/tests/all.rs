@@ -118,6 +118,8 @@ mod selectionchange_event;
 mod stale_dirty_descendants;
 mod stale_interaction_state;
 mod stale_node_mapping;
+mod sticky_changes;
+mod sticky_positioning;
 mod style_property_invalidation;
 mod stylesheet_insertion_order;
 mod stylesheet_move_order;

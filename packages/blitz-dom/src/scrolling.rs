@@ -413,7 +413,7 @@ impl BaseDocument {
 
     /// Resolve a scroll target to the scroller which actually moves: the root element scrolls
     /// the viewport, per the CSS overflow propagation rules.
-    fn canonical_scroll_target(&self, target: ScrollTarget) -> ScrollTarget {
+    pub(crate) fn canonical_scroll_target(&self, target: ScrollTarget) -> ScrollTarget {
         match target {
             ScrollTarget::Node(node_id)
                 if self.try_root_element().is_some_and(|el| el.id == node_id) =>
@@ -457,6 +457,7 @@ impl BaseDocument {
                 }
 
                 self.nodes.bump_geometry_generation();
+                self.refresh_sticky_offsets(Some(node_id));
                 self.queue_scroll_event(ScrollTarget::Node(node_id), timestamp);
 
                 self.show_scrollbars(node_id);
@@ -788,6 +789,54 @@ impl BaseDocument {
         }
     }
 
+    /// For sticky targets, align the visual box inside each scrollport, from
+    /// the inside out. An inner scroll can change the rect the next one sees.
+    fn scroll_sticky_ancestors(
+        &mut self,
+        target: NodeId,
+        behavior: ScrollBehavior,
+        vertical: ScrollLogicalPosition,
+        horizontal: ScrollLogicalPosition,
+    ) {
+        let mut ancestor = self.nodes[target].parent;
+        while let Some(id) = ancestor {
+            let node = &self.nodes[id];
+            ancestor = node.parent;
+            if node.is_root_element() || !node.is_scroll_container() {
+                continue;
+            }
+            let Some(rect) = self.get_client_bounding_rect(target) else {
+                return;
+            };
+            let local = self.client_transform(node).inverse().transform_rect_bbox(
+                kurbo::Rect::from_origin_size((rect.x, rect.y), (rect.width, rect.height)),
+            );
+            if !local.is_finite() {
+                continue;
+            }
+            let (origin, layout) = self.physical_unrounded_geometry(id);
+            let page = self.client_scroll_offset(node);
+            let current = *node.scroll_offset();
+            let x = Self::aligned_scroll_offset(
+                current.x,
+                node.client_width() as f64,
+                local.x0 + page.x - (origin.x + layout.border.left) as f64,
+                local.width(),
+                horizontal,
+            );
+            let y = Self::aligned_scroll_offset(
+                current.y,
+                node.client_height() as f64,
+                local.y0 + page.y - (origin.y + layout.border.top) as f64,
+                local.height(),
+                vertical,
+            );
+            if x != current.x || y != current.y {
+                self.scroll_to(id, x, y, behavior);
+            }
+        }
+    }
+
     /// Scroll the viewport so that the given element has the requested alignment in each axis.
     pub fn scroll_into_view(
         &mut self,
@@ -799,9 +848,34 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else {
             return;
         };
-        let target =
-            node.absolute_position(node.scroll_offset().x as f32, node.scroll_offset().y as f32);
-        let target_size = node.final_layout().size;
+        let sticky = self.in_sticky_subtree(node);
+        if sticky {
+            self.scroll_sticky_ancestors(node_id, behavior, vertical, horizontal);
+        }
+        let node = &self.nodes[node_id];
+        let (target, target_size) = if node.is_non_atomic_inline() || sticky {
+            let Some(rect) = self.get_client_bounding_rect(node_id) else {
+                return;
+            };
+            (
+                Point {
+                    x: (rect.x + self.viewport_scroll().x) as f32,
+                    y: (rect.y + self.viewport_scroll().y) as f32,
+                },
+                taffy::Size {
+                    width: rect.width as f32,
+                    height: rect.height as f32,
+                },
+            )
+        } else {
+            (
+                node.absolute_position(
+                    node.scroll_offset().x as f32,
+                    node.scroll_offset().y as f32,
+                ),
+                node.final_layout().size,
+            )
+        };
         let Some(root_id) = self.try_root_element().map(|root| root.id) else {
             return;
         };
@@ -822,7 +896,9 @@ impl BaseDocument {
             target_size.height as f64,
             vertical,
         );
-        self.scroll_to(root_id, x, y, behavior);
+        if !sticky || x != self.viewport_scroll().x || y != self.viewport_scroll().y {
+            self.scroll_to(root_id, x, y, behavior);
+        }
     }
 
     /// Resolve a URL fragment (the `#...` part of a URL) to a scroll target.

@@ -83,6 +83,13 @@ impl BaseDocument {
             self.clear_hidden_descendants(node_id, false);
         }
 
+        if !own_damage.is_empty() {
+            let sticky = !hidden
+                && self.nodes[node_id].position() == Position::Sticky
+                && self.nodes[node_id].has_boxes();
+            self.note_sticky(node_id, sticky);
+        }
+
         let mut damage_from_children = RestyleDamage::empty();
         let children = std::mem::take(&mut self.nodes[node_id].children);
         for child in children.iter() {

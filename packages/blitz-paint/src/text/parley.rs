@@ -29,6 +29,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     doc: &BaseDocument,
     transform: Affine,
     inline_root_id: NodeId,
+    scale: f64,
 ) {
     for line in lines {
         for item in line.items() {
@@ -65,7 +66,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
 
             scene.fill(
                 Fill::NonZero,
-                transform,
+                transform * Affine::translate(inline_offset(doc, node_id, inline_root_id, scale)),
                 bg_color,
                 None,
                 &rect,
@@ -78,6 +79,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
 /// Per glyph run values recorded while walking a line, so the line can be painted in
 /// passes (shadows beneath, then glyphs) without re-resolving styles.
 pub(crate) struct RunRecord {
+    pub(crate) sticky_offset: kurbo::Vec2,
     pub(crate) fill_color: Color,
     pub(crate) shadows: Option<Arc<[ResolvedTextShadow]>>,
 }
@@ -195,7 +197,9 @@ pub(crate) fn stroke_text<'a>(
             let fill_color = brush_override.unwrap_or(fill_color);
             let shadows = shadows.filter(|_| brush_override.is_none());
             line_has_shadows |= shadows.is_some();
+            let sticky_offset = inline_offset(doc, style.brush.id, inline_root_id, scale);
             run_records.push(RunRecord {
+                sticky_offset,
                 fill_color,
                 shadows,
             });
@@ -223,11 +227,15 @@ pub(crate) fn stroke_text<'a>(
                 if entry.decoration.is_none() {
                     continue;
                 }
-                let idx = match deco_boxes.iter().position(|d| d.node_id == entry.node_id) {
+                let idx = match deco_boxes
+                    .iter()
+                    .position(|d| d.node_id == entry.node_id && d.sticky_offset == sticky_offset)
+                {
                     Some(idx) => idx,
                     None => {
                         deco_boxes.push(LineDecoration {
                             node_id: entry.node_id,
+                            sticky_offset,
                             deco: entry.decoration.clone().unwrap(),
                             min_x: f64::INFINITY,
                             max_x: f64::NEG_INFINITY,
@@ -254,6 +262,7 @@ pub(crate) fn stroke_text<'a>(
             if style.underline.is_some() {
                 let acc = composing.get_or_insert_with(|| LineDecoration {
                     node_id: run_node_id,
+                    sticky_offset,
                     deco: ResolvedDecoration::composition_underline(fill_color),
                     min_x: f64::INFINITY,
                     max_x: f64::NEG_INFINITY,
@@ -282,7 +291,13 @@ pub(crate) fn stroke_text<'a>(
 
         // Pass 3: the glyphs themselves.
         for (glyph_run, record) in glyph_runs(&line).zip(run_records.iter()) {
-            draw_glyph_run(scene, &glyph_run, record.fill_color, transform, hint);
+            draw_glyph_run(
+                scene,
+                &glyph_run,
+                record.fill_color,
+                transform * Affine::translate(record.sticky_offset),
+                hint,
+            );
         }
 
         // Pass 4: decorations, on top of the glyphs.
@@ -396,22 +411,62 @@ pub(crate) fn draw_text_selection(
     transform: Affine,
     selection_start: usize,
     selection_end: usize,
+    doc: &BaseDocument,
+    inline_root_id: NodeId,
 ) {
     let anchor = Cursor::from_byte_index(layout, selection_start, Affinity::Downstream);
     let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
     let selection = Selection::new(anchor, focus);
 
-    selection.geometry_with(layout, |rect, _line_idx| {
-        let rect = kurbo::Rect::new(rect.x0, rect.y0, rect.x1, rect.y1);
-        scene.fill(
-            Fill::NonZero,
-            transform,
-            SELECTION_COLOR,
-            None,
-            &rect,
-            AntiAliasing::Enabled,
-        );
+    let sticky = doc.get_node(inline_root_id).is_some_and(|root| {
+        root.flags
+            .contains(blitz_dom::node::NodeFlags::HAS_STICKY_INLINES)
     });
+    selection.geometry_with(layout, |rect, line_idx| {
+        let rect = Rect::new(rect.x0, rect.y0, rect.x1, rect.y1);
+        let mut fill = |transform, rect: Rect| {
+            scene.fill(
+                Fill::NonZero,
+                transform,
+                SELECTION_COLOR,
+                None,
+                &rect,
+                AntiAliasing::Enabled,
+            )
+        };
+        if !sticky {
+            fill(transform, rect);
+            return;
+        }
+        let Some(line) = layout.get(line_idx) else {
+            return;
+        };
+        for item in line.items() {
+            let (id, x0, x1) = match item {
+                PositionedLayoutItem::GlyphRun(run) => (
+                    run.style().brush.id,
+                    run.offset(),
+                    run.offset() + run.advance(),
+                ),
+                PositionedLayoutItem::InlineBox(b) => (NodeId::from_u64(b.id), b.x, b.x + b.width),
+            };
+            let fragment = rect.intersect(Rect::new(x0 as f64, rect.y0, x1 as f64, rect.y1));
+            if fragment.width() > 0.0 {
+                let offset = inline_offset(doc, id, inline_root_id, layout.scale() as f64);
+                fill(transform * Affine::translate(offset), fragment);
+            }
+        }
+    });
+}
+
+fn inline_offset(doc: &BaseDocument, id: NodeId, root: NodeId, scale: f64) -> kurbo::Vec2 {
+    if id != root
+        && let Some(node) = doc.get_node(id)
+    {
+        let offset = node.sticky_offset();
+        return kurbo::Vec2::new(offset.x as f64, offset.y as f64) * scale;
+    }
+    kurbo::Vec2::ZERO
 }
 
 /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount

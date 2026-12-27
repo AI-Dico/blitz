@@ -46,7 +46,6 @@ use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::computed_values::direction::T as Direction;
 use style::computed_values::isolation::T as Isolation;
-use style::computed_values::position::T as Position;
 use style::values::generics::color::GenericColor;
 use taffy::Layout;
 
@@ -307,9 +306,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     fn node_transform(&self, node: &Node, parent: Affine) -> Affine {
-        let location = node.final_layout().location;
+        let visual = node.visual_location();
         parent
-            * Affine::translate(Vec2::new(location.x as f64, location.y as f64) * self.scale)
+            * Affine::translate(Vec2::new(visual.x as f64, visual.y as f64) * self.scale)
             * node.transform().as_deref().copied().unwrap_or_default()
     }
 
@@ -704,6 +703,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     backdrop_filter,
                     |scene| {
                         if paints_own_box {
+                            if node
+                                .flags
+                                .contains(blitz_dom::node::NodeFlags::IN_STICKY_ROW)
+                            {
+                                cx.draw_sticky_row_background(scene, border_box);
+                            }
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
                         }
@@ -1028,6 +1033,35 @@ impl ElementCx<'_, '_> {
         }
     }
 
+    // Flattened sticky rows paint through their cells, above the body.
+    fn draw_sticky_row_background(&self, scene: &mut impl PaintScene, border_box: Rect) {
+        let row = self.node.parent_node();
+        for part in [row.and_then(Node::parent_node), row].into_iter().flatten() {
+            if !part.flags.contains(blitz_dom::node::NodeFlags::IS_STICKY) {
+                continue;
+            }
+            let shift = part.sticky_offset();
+            if shift.x == 0. && shift.y == 0. {
+                continue;
+            }
+            if let Some(style) = part.primary_styles() {
+                let color = style
+                    .get_background()
+                    .background_color
+                    .resolve_to_absolute(&style.clone_color())
+                    .as_srgb_color();
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    color,
+                    None,
+                    &border_box,
+                    AntiAliasing::Enabled,
+                );
+            }
+        }
+    }
+
     fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
         if self.node.flags.is_inline_root() {
             let text_layout = self.element
@@ -1054,6 +1088,7 @@ impl ElementCx<'_, '_> {
                 self.context.dom,
                 transform,
                 self.node.id,
+                self.scale,
             );
 
             // Render text selection highlight (if any) using cached selection ranges
@@ -1064,6 +1099,8 @@ impl ElementCx<'_, '_> {
                     transform,
                     sel_start,
                     sel_end,
+                    self.context.dom,
+                    self.node.id,
                 );
             }
 
@@ -1289,9 +1326,7 @@ impl ElementCx<'_, '_> {
                 // scroll (applied in `paint_scene`). A fixed box contained by a
                 // transformed ancestor scrolls with it like any out-of-flow box.
                 let child = &self.context.dom.as_ref().tree()[*child_id];
-                let child_transform = if child.position() == Position::Fixed
-                    && Some(self.node.id) == self.context.root_element_id
-                {
+                let child_transform = if child.is_fixed_to_viewport() {
                     let scroll = self.context.dom.as_ref().viewport_scroll();
                     parent_style_transform.pre_translate(kurbo::Vec2 {
                         x: scroll.x * self.scale,

@@ -100,6 +100,7 @@ impl BaseDocument {
 
         // Apply any device changes (viewport resize, zoom, color-scheme, etc)
         // accumulated since the last resolve as a single device rebuild.
+        let resolve_device_changes = !self.pending_device_changes.is_empty();
         self.flush_pending_device_changes();
 
         // we need to resolve stylist first since it will need to drive our layout bits
@@ -115,7 +116,7 @@ impl BaseDocument {
         }
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
-        self.propagate_damage_flags(root_node_id);
+        let damage = self.propagate_damage_flags(root_node_id);
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
@@ -139,6 +140,12 @@ impl BaseDocument {
         self.check_resize_observers();
         timer.record_time("layout");
         self.nodes.bump_geometry_generation();
+
+        // Resolve sticky geometry before caching hoisted positions or testing hover.
+        if !damage.is_empty() || resolve_device_changes {
+            self.update_sticky_offsets();
+        }
+        timer.record_time("sticky");
 
         // Resolve transforms
         let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
