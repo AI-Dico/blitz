@@ -192,6 +192,9 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
                 .map_or(at, |c| c.text.end + (at - c.source.end))
         };
         let mut styled = offset(range.start)..offset(range.end);
+        // Inside a change that covers several characters the offsets are a guess.
+        styled.start = text.floor_char_boundary(styled.start);
+        styled.end = text.ceil_char_boundary(styled.end.max(styled.start));
         let (mut replaced, mut adjusted);
         let (text, changes) = if transform == span.transform {
             (text, changes)

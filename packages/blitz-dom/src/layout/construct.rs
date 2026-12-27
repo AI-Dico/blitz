@@ -5,6 +5,7 @@ use stylo_taffy::CopyStyleGetters;
 
 use markup5ever::{QualName, local_name, ns};
 use parley::StyleProperty;
+use parley_web::FirstLetter;
 use style::{
     computed_values::position::T as PositionProperty,
     context::CascadeInputs,
@@ -428,12 +429,17 @@ pub(crate) fn inherit_first_letter(child: &mut Node, pending: &mut Option<NodeId
         && !d.is_none()
         && in_flow(child)
     {
+        let generated = child
+            .parent_node()
+            .is_some_and(|p| p.before() == Some(child.id) || p.after() == Some(child.id));
         parent = pending.take().filter(|_| {
-            child.is_anonymous() || (d.outside() == DisplayOutside::Block && is_block_container(d))
+            (child.is_anonymous() && !generated)
+                || (d.outside() == DisplayOutside::Block && is_block_container(d))
         });
     }
-    if parent.is_some() || letter_layout(child).is_some_and(|l| l.parent.is_some()) {
-        let el = child.element_data_mut().unwrap();
+    if (parent.is_some() || letter_layout(child).is_some_and(|l| l.parent.is_some()))
+        && let Some(el) = child.element_data_mut()
+    {
         el.first_letter_layout
             .get_or_insert_with(Default::default)
             .parent = parent;
@@ -1010,14 +1016,25 @@ fn style_first_letter(
 ) {
     let mut rules = Vec::new();
     let mut current = Some(root);
-    while let Some(node) = current.map(|id| &doc.nodes[id]) {
+    let mut outermost = root;
+    while let Some(node) = current.and_then(|id| doc.nodes.get(id)) {
         rules.extend(node.first_letter());
+        outermost = node.id;
         current = letter_layout(node).and_then(|l| l.parent);
     }
-    let parent = doc.nodes[text].parent.unwrap();
-    let mut style = doc.nodes[parent].primary_styles().unwrap().clone();
+    let base = doc.nodes[text]
+        .parent
+        .and_then(|id| Some(doc.nodes[id].primary_styles()?.clone()));
+    let (Some(&innermost), Some(mut style)) = (rules.first(), base) else {
+        return;
+    };
     for &id in rules.iter().rev() {
-        let inputs = CascadeInputs::new_from_style(&doc.nodes[id].primary_styles().unwrap());
+        let Some(inputs) = doc.nodes[id]
+            .primary_styles()
+            .map(|style| CascadeInputs::new_from_style(&style))
+        else {
+            return;
+        };
         style = doc
             .stylist
             .compute_pseudo_element_style_with_inputs::<BlitzNode>(
@@ -1033,13 +1050,18 @@ fn style_first_letter(
             .styles
             .primary = Some(style.clone());
     }
-    doc.nodes[root]
+    if let Some(layout) = doc.nodes[root]
         .element_data_mut()
-        .unwrap()
-        .first_letter_layout
-        .as_mut()
-        .unwrap()
-        .target = Some((text, range, rules[0]));
+        .and_then(|el| el.first_letter_layout.as_mut())
+    {
+        layout.target = Some((text, range, innermost));
+    }
+    let mut current = doc.nodes[text].parent;
+    while let Some(id) = current {
+        let node = &mut doc.nodes[id];
+        node.flags.insert(NodeFlags::ON_FIRST_LETTER_PATH);
+        current = node.parent.filter(|_| id != outermost);
+    }
 }
 
 /// Whether the `display: contents` node `node_id` holds in-flow inline content and nothing
@@ -1362,6 +1384,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     }
                 };
                 node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                node.flags.remove(NodeFlags::ON_FIRST_LETTER_PATH);
                 doc.discard_layout_box(node_id);
                 if let Some(child_parent) = child_parent {
                     iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
@@ -1381,19 +1404,28 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     && let NodeData::Text(data) = &doc.nodes[node_id].data
                 {
                     let text = &data.content;
-                    let prefix = &text[..text
-                        .find(|c: char| !c.is_whitespace())
-                        .unwrap_or(text.len())];
-                    if prefix.contains(['\r', '\n'])
-                        && doc.nodes[parent_id].primary_styles().is_some_and(|s| {
-                            stylo_to_parley::white_space_collapse(s.clone_white_space_collapse())
-                                != parley::WhiteSpaceCollapse::Collapse
-                        })
-                    {
+                    let preserves_breaks = doc.nodes[parent_id].primary_styles().is_some_and(|s| {
+                        stylo_to_parley::white_space_collapse(s.clone_white_space_collapse())
+                            != parley::WhiteSpaceCollapse::Collapse
+                    });
+                    let found = parley_web::first_letter(text);
+                    // A preserved break before the letter puts it on a later line.
+                    let end = match &found {
+                        FirstLetter::Unit(range) => range.end,
+                        FirstLetter::NotYet => text.len(),
+                        FirstLetter::OtherContent => 0,
+                    };
+                    if preserves_breaks && text[..end].contains(['\r', '\n']) {
                         *first_letter = None;
-                    } else if let Some(range) = parley_web::first_letter(text) {
-                        *first_letter = None;
-                        style_first_letter(doc, root, node_id, range);
+                    } else {
+                        match found {
+                            FirstLetter::Unit(range) => {
+                                *first_letter = None;
+                                style_first_letter(doc, root, node_id, range);
+                            }
+                            FirstLetter::OtherContent => *first_letter = None,
+                            FirstLetter::NotYet => {}
+                        }
                     }
                 }
             }

@@ -4,10 +4,10 @@ use blitz_traits::node_id::NodeId;
 use std::sync::Mutex;
 
 use crate::StyleThreading;
-use crate::node::Node;
+use crate::node::{Node, NodeFlags};
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::properties::ComputedValues;
-use style::selector_parser::RestyleDamage;
+use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::{
     Atom,
     context::{
@@ -237,11 +237,19 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();
+            // This also runs for an element that only has a changed descendant.
+            let letter_styles = |data: &style::data::ElementData| {
+                let letter = data.styles.pseudos.get(&PseudoElement::FirstLetter);
+                [data.styles.get_primary(), letter].map(|s| s.map(|s| &**s as *const _))
+            };
+            let on_letter_path = (el.flags.contains(NodeFlags::ON_FIRST_LETTER_PATH)
+                || el.first_letter().is_some())
+            .then(|| letter_styles(&data));
             recalc_style_at(self, context, el, &mut data, note_child);
 
             // A rule can compute identically on the block yet override an
             // inherited value when we cascade it again on the letter's span.
-            if el.first_letter().is_some() {
+            if on_letter_path.is_some_and(|old| old != letter_styles(&data)) {
                 data.damage.insert(crate::layout::damage::ALL_DAMAGE);
             }
 

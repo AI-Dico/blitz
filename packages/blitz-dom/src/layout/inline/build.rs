@@ -104,7 +104,14 @@ pub(crate) fn build_inline_layout_into(
         .element_data()
         .and_then(|el| el.first_letter_layout.as_ref())
         .and_then(|l| l.target.as_ref());
-    build_inline_children(&mut builder, boxes, nodes, root_node, letter);
+    build_inline_children(
+        &mut builder,
+        boxes,
+        nodes,
+        root_node,
+        inline_context_root_node_id,
+        letter,
+    );
 
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
@@ -116,16 +123,18 @@ pub(crate) fn build_inline_layout_into(
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node: &crate::Node,
+        // The box that text directly in `node` belongs to.
+        span: NodeId,
         letter: Letter,
     ) {
         if let Some(before_id) = node.before() {
-            build_inline_layout_recursive(builder, boxes, nodes, before_id, letter);
+            build_inline_layout_recursive(builder, boxes, nodes, before_id, span, letter);
         }
         for &child_id in node.children.iter() {
-            build_inline_layout_recursive(builder, boxes, nodes, child_id, letter);
+            build_inline_layout_recursive(builder, boxes, nodes, child_id, span, letter);
         }
         if let Some(after_id) = node.after() {
-            build_inline_layout_recursive(builder, boxes, nodes, after_id, letter);
+            build_inline_layout_recursive(builder, boxes, nodes, after_id, span, letter);
         }
     }
 
@@ -134,6 +143,7 @@ pub(crate) fn build_inline_layout_into(
         boxes: &mut Vec<InlineLayoutBox>,
         nodes: &crate::NodeTree,
         node_id: NodeId,
+        span: NodeId,
         letter: Letter,
     ) {
         let node = &nodes[node_id];
@@ -176,7 +186,7 @@ pub(crate) fn build_inline_layout_into(
                         });
                         builder
                             .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, boxes, nodes, node, letter);
+                        build_inline_children(builder, boxes, nodes, node, span, letter);
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
@@ -196,7 +206,7 @@ pub(crate) fn build_inline_layout_into(
                                     ..Default::default()
                                 });
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, boxes, nodes, node, letter);
+                            build_inline_children(builder, boxes, nodes, node, node_id, letter);
                             builder.pop_span();
                         }
                     }
@@ -244,15 +254,15 @@ pub(crate) fn build_inline_layout_into(
             NodeData::Text(data) => {
                 if let Some((target, range, id)) = letter
                     && *target == node_id
+                    && let Some(style) = nodes[*id].primary_styles()
                 {
-                    let style = nodes[*id].primary_styles().unwrap();
-                    let mut span = stylo_to_parley::style(node.parent.unwrap(), &style);
-                    span.brush.first_letter = Some(*id);
+                    let mut letter_style = stylo_to_parley::style(span, &style);
+                    letter_style.brush.first_letter = Some(*id);
                     builder.push_text_with_first_letter(
                         node_id.as_u64(),
                         &data.content,
                         range.clone(),
-                        span,
+                        letter_style,
                         stylo_to_parley::case_transform(&style),
                     );
                 } else {

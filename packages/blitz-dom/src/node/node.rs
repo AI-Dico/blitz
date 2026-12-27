@@ -71,6 +71,9 @@ bitflags! {
         const IN_STICKY_ROW = 0b10000000;
         /// An HTML image with no usable source or a failed request (not pending).
         const IMAGE_UNAVAILABLE = 1 << 8;
+        /// Between a `::first-letter` rule's block and the text it styles, both ends included:
+        /// the letter's style is cascaded from this node's.
+        const ON_FIRST_LETTER_PATH = 1 << 9;
     }
 }
 
@@ -95,6 +98,7 @@ impl NodeFlags {
         self.remove(Self::IS_INLINE_ROOT);
         self.remove(Self::IS_TABLE_ROOT);
         self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+        self.remove(Self::ON_FIRST_LETTER_PATH);
     }
 }
 

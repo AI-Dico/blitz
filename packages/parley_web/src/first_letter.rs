@@ -3,10 +3,23 @@ use icu_properties::props::{GeneralCategory as Category, GeneralCategoryGroup as
 use icu_segmenter::GraphemeClusterSegmenter;
 use std::ops::Range;
 
-/// Source byte range of the first typographic unit and its punctuation (CSS Pseudo 4 §2.2):
+/// What a text node holds for `::first-letter`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FirstLetter {
+    /// Nothing but white space or punctuation: the letter can be in later text.
+    NotYet,
+    /// Content that is no letter comes first (e.g. a zero width space), so there is none.
+    OtherContent,
+    /// The source byte range of the unit.
+    Unit(Range<usize>),
+}
+
+/// Finds the first typographic unit and its punctuation (CSS Pseudo 4 §2.2):
 /// `(P (Zs|P)*)? (L|N|S) ((Zs|P)* P)?`, with the exclusions named below.
-pub fn first_letter(text: &str) -> Option<Range<usize>> {
-    let start = text.find(|c: char| !c.is_whitespace())?;
+pub fn first_letter(text: &str) -> FirstLetter {
+    let Some(start) = text.find(|c: char| !c.is_whitespace()) else {
+        return FirstLetter::NotYet;
+    };
     let categories = CodePointMapData::<Category>::new();
     let mut end = start;
     let mut pos = start;
@@ -15,14 +28,18 @@ pub fn first_letter(text: &str) -> Option<Range<usize>> {
         .segment_str(&text[start..])
         .skip(1)
     {
-        let c = text[pos..].chars().next()?;
+        let Some(c) = text[pos..].chars().next() else {
+            break;
+        };
         pos = start + boundary;
         let category = categories.get(c);
         // An ideographic space never belongs to the unit, and a word separator
         // only before the letter.
-        let space = category == Category::SpaceSeparator
+        // A line break or tab before the letter collapses to a space.
+        let space = (category == Category::SpaceSeparator
             && c != '\u{3000}'
-            && !(found && matches!(c, ' ' | '\u{a0}'));
+            && !(found && matches!(c, ' ' | '\u{a0}')))
+            || (!found && matches!(c, '\n' | '\r' | '\t'));
         if space {
             // Counts only when punctuation or the letter follows.
             continue;
@@ -44,11 +61,15 @@ pub fn first_letter(text: &str) -> Option<Range<usize>> {
         {
             found = true;
         } else {
-            return None;
+            return FirstLetter::OtherContent;
         }
         end = pos;
     }
-    found.then_some(start..end)
+    if found {
+        FirstLetter::Unit(start..end)
+    } else {
+        FirstLetter::NotYet
+    }
 }
 
 #[cfg(test)]
@@ -72,15 +93,21 @@ mod tests {
             ("👩‍🚀A", "👩‍🚀"),
             ("« B", "« B"),
             ("“  ‘A", "“  ‘A"),
+            ("“\n\tA", "“\n\tA"),
             ("A\u{2009}!B", "A\u{2009}!"),
             ("A !B", "A"),
             ("A\u{a0}!B", "A"),
             ("A\u{2009}B", "A"),
         ] {
-            assert_eq!(&text[first_letter(text).unwrap()], expected);
+            let FirstLetter::Unit(range) = first_letter(text) else {
+                panic!("no letter in {text:?}");
+            };
+            assert_eq!(&text[range], expected);
         }
-        assert_eq!(first_letter("   "), None);
-        assert_eq!(first_letter("\u{2014}"), None);
-        assert_eq!(first_letter("“\u{3000}A"), None);
+        assert_eq!(first_letter("   "), FirstLetter::NotYet);
+        assert_eq!(first_letter("\u{2014}"), FirstLetter::NotYet);
+        for text in ["“\u{3000}A", "\u{200b}A", "“\u{200b}A"] {
+            assert_eq!(first_letter(text), FirstLetter::OtherContent);
+        }
     }
 }

@@ -519,3 +519,117 @@ fn sticky_letter_paints_and_hits_like_a_span() {
         "a transparent letter covers the span background"
     );
 }
+
+fn pixels(html: &str) -> Vec<u8> {
+    let mut h = Harness::from_html(html);
+    let doc = &mut *h.base_mut();
+    if let Some(scroller) = doc.query_selector("#s").unwrap() {
+        doc.scroll_to(scroller, 0., 100., blitz_dom::ScrollBehavior::Instant);
+    }
+    anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
+        |scene| blitz_paint::paint_scene(scene, doc, 1., 320, 180, 0, 0),
+        320,
+        180,
+    )
+}
+
+/// The text of a block with block children is in an anonymous box. The letter belongs to that
+/// box like the rest, not to the block, whose background and sticky offset would apply twice.
+#[test]
+fn letter_in_an_anonymous_box_belongs_to_it() {
+    for (style, content) in [
+        ("background:rgba(0,0,255,.3)", "TEXT<p>x</p>"),
+        ("position:sticky;top:0", "TEXT<p>x</p>"),
+        (
+            "",
+            "<span style='display:contents;background:lime'>TEXT</span>",
+        ),
+    ] {
+        let page = |rule: &str, text: &str| {
+            format!(
+                "<style>*{{margin:0;font:16px serif}} #s{{height:120px;overflow:hidden}} \
+                 #s>section{{height:600px}} {rule}{{font-size:40px}}</style>\
+                 <div id=s><section><div class=c style='{style}'>{}</div></section></div>",
+                content.replace("TEXT", text)
+            )
+        };
+        let letter = page(".c::first-letter", "Text");
+        let span = page("i", "<i>T</i>ext");
+        assert!(pixels(&letter) == pixels(&span), "{style} {content}");
+        // The letter is hit like the text after it.
+        let mut h = Harness::from_html(&letter);
+        let doc = &mut *h.base_mut();
+        doc.scroll_to(id(doc, "#s"), 0., 100., blitz_dom::ScrollBehavior::Instant);
+        let hit = |x: f32| doc.hit(x, 28.).map(|hit| (hit.node_id, hit.is_text));
+        assert!(hit(8.).is_some(), "{style} {content}");
+        assert_eq!(hit(8.), hit(32.), "{style} {content}");
+    }
+}
+
+/// Only a change on the way to the letter rebuilds the block of the rule.
+#[test]
+fn unrelated_restyle_keeps_the_boxes() {
+    let mut doc = load(
+        "<style>article::first-letter{font-size:40px}</style>\
+         <article><div id=first><span id=span>Word</span></div>text<p id=other>x</p></article>",
+    );
+    let article = id(&doc, "article");
+    let boxes = |doc: &BaseDocument| doc.get_node(article).unwrap().anonymous_blocks.clone();
+    let color = |doc: &BaseDocument| {
+        let letter = doc.get_node(article).unwrap().first_letter().unwrap();
+        let styles = doc.get_node(letter).unwrap().primary_styles().unwrap();
+        styles.clone_color()
+    };
+    let before = boxes(&doc);
+    assert!(!before.is_empty());
+    let mut set = |selector: &str, value: &str| {
+        let node = id(&doc, selector);
+        doc.mutate().set_style_property(node, "color", value);
+        doc.resolve_at_time_origin();
+        (boxes(&doc) == before, color(&doc))
+    };
+    let start = set("#other", "red");
+    assert!(start.0, "the boxes were rebuilt");
+    let mut last = start.1;
+    for (selector, value) in [("#span", "blue"), ("#span", "inherit"), ("#first", "lime")] {
+        let (_, now) = set(selector, value);
+        assert_ne!(now, last, "{selector} {value}");
+        last = now;
+    }
+}
+
+#[test]
+fn what_ends_the_search() {
+    for (content, letter) in [
+        // Content that is no letter, and a preserved break, come before it.
+        ("&#8203;Hello <b>world</b>", ""),
+        ("<span style='white-space:pre'>“\nA</span>", ""),
+        ("“\n  A", "“ A"),
+        (" <b> </b><i>word</i>", "w"),
+    ] {
+        let runs = runs(&format!(
+            "<style>p::first-letter{{font-size:48px}}</style><p id=test>{content}</p>"
+        ));
+        let styled: String = runs.iter().filter(|r| r.2).map(|r| r.0.as_str()).collect();
+        assert_eq!(styled, letter, "{content:?}: {runs:?}");
+    }
+    // A generated flex box is not a block container, a generated block is.
+    for (display, styled) in [("flex", false), ("block", true)] {
+        let doc = load(&format!(
+            "<style>div::first-letter{{font-size:48px}} div::before{{content:'Gen';display:{display}}}</style>\
+             <div id=test><p>text</p></div>"
+        ));
+        let before = doc.get_node(id(&doc, "#test")).unwrap().before().unwrap();
+        let root = doc.get_node(before).unwrap();
+        let root = if root.flags.is_inline_root() {
+            before
+        } else {
+            root.layout_children.borrow().as_ref().unwrap()[0]
+        };
+        assert_eq!(
+            snapshot(&doc, root).iter().any(|r| r.2),
+            styled,
+            "{display}"
+        );
+    }
+}

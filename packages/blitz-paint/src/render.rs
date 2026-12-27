@@ -1153,7 +1153,8 @@ impl ElementCx<'_, '_> {
         let scroll_x = (block.scroll_offset().x * self.scale) as f32;
         let left = scroll_x.max(clip.x0 as f32);
         let right = (scroll_x + overflow.max_width).min(clip.x1 as f32);
-        if left >= right || clip.is_zero_area() {
+        // The inverse of a transform that flattens the box is not finite.
+        if left >= right || !clip.is_finite() || clip.is_zero_area() {
             return;
         }
         for &(line_index, cut) in cuts {
