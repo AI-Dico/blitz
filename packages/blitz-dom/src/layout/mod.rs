@@ -13,7 +13,7 @@ use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 use style::Atom;
 use style::values::computed::length_percentage::CalcLengthPercentage;
-use style::values::computed::{CSSPixelLength, ColumnSpan};
+use style::values::computed::{CSSPixelLength, ColumnSpan, MaxSize, Size};
 use style::values::generics::column::ColumnCount;
 use style::values::generics::length::{
     LengthPercentageOrAuto as StyloLengthPercentageOrAuto, LengthPercentageOrNormal,
@@ -822,6 +822,44 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 }
 
+/// The inputs to look a measured size up by. The parent's height only matters to a box that
+/// resolves a percentage against it. For any other box it would just split the cache, which
+/// nested flex containers pay for many times over.
+fn measure_key(node: &crate::Node, inputs: &taffy::LayoutInput) -> taffy::LayoutInput {
+    let mut inputs = *inputs;
+    if inputs.run_mode == taffy::RunMode::ComputeSize
+        && inputs.parent_size.height.is_some()
+        && !uses_parent_height(node)
+    {
+        inputs.parent_size.height = None;
+    }
+    inputs
+}
+
+fn uses_parent_height(node: &crate::Node) -> bool {
+    let Some(style) = node.primary_styles() else {
+        return true;
+    };
+    // In a vertical writing mode the block axis is the other one.
+    #[cfg(feature = "writing-mode")]
+    if style.writing_mode.is_vertical() {
+        return true;
+    }
+    let position = style.get_position();
+    let fixed = |size: &Size| match size {
+        Size::Auto => true,
+        Size::LengthPercentage(size) => !size.0.has_percentage(),
+        _ => false,
+    };
+    !(fixed(&position.height)
+        && fixed(&position.min_height)
+        && match &position.max_height {
+            MaxSize::None => true,
+            MaxSize::LengthPercentage(size) => !size.0.has_percentage(),
+            _ => false,
+        })
+}
+
 impl taffy::CacheTree for LayoutPassState<'_> {
     #[inline]
     fn cache_get(
@@ -829,10 +867,9 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         node_id: NodeId,
         inputs: &taffy::LayoutInput,
     ) -> Option<taffy::LayoutOutput> {
-        self.node_from_id(node_id)
-            .try_layout_data()?
-            .cache
-            .get(inputs)
+        let node = self.node_from_id(node_id);
+        let cache = &node.try_layout_data()?.cache;
+        cache.get(&measure_key(node, inputs))
     }
 
     #[inline]
@@ -842,9 +879,9 @@ impl taffy::CacheTree for LayoutPassState<'_> {
         inputs: &taffy::LayoutInput,
         layout_output: taffy::LayoutOutput,
     ) {
-        self.node_from_id_mut(node_id)
-            .cache_mut()
-            .store(inputs, layout_output);
+        let node = self.node_from_id_mut(node_id);
+        let inputs = measure_key(node, inputs);
+        node.cache_mut().store(&inputs, layout_output);
     }
 
     #[inline]
