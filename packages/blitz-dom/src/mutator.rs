@@ -354,6 +354,7 @@ impl DocumentMutator<'_> {
         let input_type_changed = element.name.local == local_name!("input")
             && name.local == local_name!("type")
             && element.attr(local_name!("type")) != Some(value);
+        let had_checked = element.has_attr(local_name!("checked"));
         element.attrs.set(name.clone(), value);
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
@@ -397,7 +398,8 @@ impl DocumentMutator<'_> {
         }
 
         if (tag, attr) == tag_and_attr!("input", "checked") {
-            if element.dirty_checkedness.is_none() {
+            // Adding the attribute checks the input. A new value does not.
+            if !had_checked && element.dirty_checkedness.is_none() {
                 self.update_checkedness(node_id, true);
             }
             return;

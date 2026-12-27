@@ -354,3 +354,36 @@ fn cloned_input_owns_its_cloned_children() {
         compare(&mut doc, clone, "type=submit value=new");
     }
 }
+
+#[test]
+fn rewriting_checked_does_not_move_the_radio() {
+    let html = "<input type=radio name=g checked id=a><input type=radio name=g checked id=b>";
+    let mut doc = HtmlDocument::from_html(html, DocumentConfig::default()).into_inner();
+    let a = doc.query_selector("#a").unwrap().unwrap();
+    assert!(checked(&doc, "#b") && !checked(&doc, "#a"));
+    doc.mutate().set_attribute(a, attr("checked"), "checked");
+    assert!(checked(&doc, "#b") && !checked(&doc, "#a"));
+    doc.mutate().clear_attribute(a, attr("checked"));
+    doc.mutate().set_attribute(a, attr("checked"), "");
+    assert!(checked(&doc, "#a") && !checked(&doc, "#b"));
+}
+
+#[test]
+fn an_option_can_carry_the_checked_state() {
+    let html = "<select><option id=o>x</select>";
+    let mut doc = HtmlDocument::from_html(html, DocumentConfig::default()).into_inner();
+    let option = doc.query_selector("#o").unwrap().unwrap();
+    for on in [true, false] {
+        let element = doc.get_node_mut(option).unwrap().element_data_mut();
+        element.unwrap().set_checkbox_input_checked(on);
+        assert_eq!(checked(&doc, "#o"), on);
+        assert_eq!(
+            doc.get_node(option)
+                .unwrap()
+                .element_data()
+                .unwrap()
+                .checkbox_input_checked(),
+            None
+        );
+    }
+}

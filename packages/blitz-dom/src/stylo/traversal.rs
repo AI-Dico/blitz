@@ -74,6 +74,7 @@ impl crate::document::BaseDocument {
         let token = RecalcStyle::pre_traverse(root, &context);
 
         let mut nodes_needing_style_image_flush = Vec::new();
+        let mut newly_hidden_nodes = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
             let mut traverser = RecalcStyle::new(context);
@@ -92,7 +93,8 @@ impl crate::document::BaseDocument {
             // A subtree that becomes `display: none` skips the out-of-flow pass.
             // Clear its hoisted lists so rounding won't visit boxes from the
             // last visible layout that have lost their styles or been removed.
-            for node_id in traverser.newly_hidden_nodes.into_inner().unwrap() {
+            newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
+            for &node_id in &newly_hidden_nodes {
                 self.clear_subtree_hoisted_children(node_id);
             }
         }
@@ -108,6 +110,10 @@ impl crate::document::BaseDocument {
         self.snapshots.clear();
         drop(ua_or_user);
         drop(author);
+        for node_id in newly_hidden_nodes {
+            self.discard_layout_box(node_id);
+            self.clear_hidden_descendants(node_id, true);
+        }
 
         for event in animation_driver.finish(self) {
             self.queue_event(event);

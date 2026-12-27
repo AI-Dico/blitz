@@ -422,7 +422,7 @@ fn reset_construction(node: &mut Node) {
 impl BaseDocument {
     // A flattened element isn't visited by resolve_layout_children_recursive.
     // Retire its old box here, before its children acquire new layout parents.
-    pub(super) fn discard_layout_box(&mut self, id: NodeId) {
+    pub(crate) fn discard_layout_box(&mut self, id: NodeId) {
         let node = &mut self.nodes[id];
         node.layout_parent.set(None);
         if node.layout_children.get_mut().take().is_none() {
@@ -1021,8 +1021,7 @@ fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
     let element = &mut node.data.downcast_element_mut().unwrap();
     if !matches!(element.special_data, SpecialElementData::CheckboxInput(_)) {
         let checked = element.has_attr(local_name!("checked"));
-        element.special_data = SpecialElementData::CheckboxInput(checked);
-        element.set_checkbox_input_checked(checked);
+        element.sync_checkedness(checked);
     }
 }
 

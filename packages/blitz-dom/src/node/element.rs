@@ -717,6 +717,8 @@ impl ElementData {
     /// Activation dirties the target, not the other radios unchecked by the group.
     pub fn set_checkbox_input_checked(&mut self, checked: bool) {
         if self.checkbox_input_checked().is_none() {
+            // An option has no checkbox, but `:checked` matches its selectedness.
+            self.element_state.set(ElementState::CHECKED, checked);
             return;
         }
         if checked || self.attr(local_name!("type")) != Some("radio") {

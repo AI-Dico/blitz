@@ -144,3 +144,42 @@ fn move_under_none() {
         geometry(&load(&format!("{visible}{moved}</div></div>")))
     );
 }
+
+#[test]
+fn move_below_an_unstyled_hidden_parent() {
+    let moved = "<span><b>x</b></span>";
+    let parent = "<div style='color:red;font-size:30px'><div style='display:none'><p id=inner>";
+    let mut doc = load(&format!("{moved}{parent}</p></div></div>"));
+    let expected = load(&format!("{parent}{moved}</p></div></div>"));
+    let id = doc.query_selector("span").unwrap().unwrap();
+    let inner = doc.query_selector("#inner").unwrap().unwrap();
+    doc.resolve_at_time_origin();
+    doc.mutate().append_children(inner, &[id]);
+    doc.resolve_at_time_origin();
+    for selector in ["span", "b"] {
+        let style = |d: &BaseDocument| {
+            let id = d.query_selector(selector).unwrap().unwrap();
+            ["color", "font-size"].map(|p| d.resolved_style_value(id, p))
+        };
+        assert_eq!(style(&doc), style(&expected), "{selector}");
+    }
+}
+
+#[test]
+fn hidden_inline_drops_the_boxes_inside_it() {
+    let html = |display: &str| {
+        format!(
+            "a<span id=t style='{display}'><i><em style='display:inline-block'>x</em></i></span>b"
+        )
+    };
+    let mut doc = load(&html(""));
+    let id = doc.query_selector("#t").unwrap().unwrap();
+    let em = doc.query_selector("em").unwrap().unwrap();
+    doc.mutate().set_style_property(id, "display", "none");
+    doc.resolve_at_time_origin();
+    assert_eq!(geometry(&doc), geometry(&load(&html("display:none"))));
+    assert!(doc.get_node(em).unwrap().layout_children.borrow().is_none());
+    doc.mutate().remove_style_property(id, "display");
+    doc.resolve_at_time_origin();
+    assert_eq!(geometry(&doc), geometry(&load(&html(""))));
+}

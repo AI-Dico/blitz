@@ -80,14 +80,7 @@ impl BaseDocument {
         // still have styles from its previous parent, which would prevent
         // getComputedStyle from resolving them on demand.
         if hidden {
-            self.iter_subtree_mut(node_id, |id, doc| {
-                doc.discard_layout_box(id);
-                if id != node_id
-                    && let Some(data) = doc.nodes[id].try_stylo_element_data_mut()
-                {
-                    data.take();
-                }
-            });
+            self.clear_hidden_descendants(node_id, false);
         }
 
         let mut damage_from_children = RestyleDamage::empty();
@@ -296,6 +289,24 @@ impl BaseDocument {
         for (_, node) in self.nodes.iter_mut() {
             node.insert_damage(ALL_DAMAGE);
         }
+    }
+
+    /// Drop the boxes and styles below a `display: none` element. Unless it has
+    /// just been hidden (`all`), only paths to a change can still have any.
+    pub(crate) fn clear_hidden_descendants(&mut self, node_id: NodeId, all: bool) {
+        let children = std::mem::take(&mut self.nodes[node_id].children);
+        for &id in &children {
+            let node = &mut self.nodes[id];
+            let styled = node.damage().is_some();
+            if all || styled || node.has_damaged_descendants() {
+                if let Some(data) = node.try_stylo_element_data_mut() {
+                    data.take();
+                }
+                self.discard_layout_box(id);
+                self.clear_hidden_descendants(id, all || styled);
+            }
+        }
+        self.nodes[node_id].children = children;
     }
 
     /// Clear damage and the `damaged_descendants`/`dirty_descendants` flags
