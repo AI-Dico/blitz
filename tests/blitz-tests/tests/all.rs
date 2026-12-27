@@ -30,6 +30,7 @@ mod details_element;
 mod device_coalescing;
 mod dioxus_root_element;
 mod dir_attribute;
+mod display_change;
 mod display_contents;
 mod drag_and_drop;
 mod editor_metrics;

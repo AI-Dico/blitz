@@ -15,7 +15,7 @@ use style::values::computed::length_percentage::{
 };
 use style::values::computed::{Length, LengthPercentage};
 use style::values::generics::Optional;
-use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::box_::DisplayInside;
 use style::{
     Atom, computed_values::border_collapse::T as BorderCollapse,
     computed_values::table_layout::T as TableLayout, values::computed::BorderStyle,
@@ -542,8 +542,10 @@ fn collect_table_cells(
         return;
     };
 
-    if display.outside() == DisplayOutside::None {
+    // display:contents also has no outer box, but its children still participate.
+    if display.is_none() {
         node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+        doc.discard_layout_box(node_id);
         return;
     }
 
@@ -560,11 +562,11 @@ fn collect_table_cells(
         | DisplayInside::TableHeaderGroup
         | DisplayInside::TableFooterGroup
         | DisplayInside::Contents => {
+            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            doc.discard_layout_box(node_id);
             let first_row = rows.len();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
-                doc.nodes[child_id]
-                    .remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                 collect_table_cells(
                     doc,
                     child_id,
@@ -604,6 +606,7 @@ fn collect_table_cells(
                 is_constrained: height.is_some(),
             });
 
+            doc.discard_layout_box(node_id);
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
                 collect_table_cells(
@@ -749,25 +752,15 @@ fn collect_table_cells(
         | DisplayInside::RubyBaseContainer
         | DisplayInside::RubyText
         | DisplayInside::RubyTextContainer
-        | DisplayInside::WebkitBox => {
+        | DisplayInside::WebkitBox
+        | DisplayInside::TableColumnGroup
+        | DisplayInside::TableColumn
+        | DisplayInside::Table
+        | DisplayInside::Math
+        | DisplayInside::None => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            // Probably a table caption: ignore
-            // println!(
-            //     "Warning: ignoring non-table typed descendent of table ({:?})",
-            //     display.inside()
-            // );
-        }
-        DisplayInside::TableColumnGroup | DisplayInside::TableColumn | DisplayInside::Table => {
-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            //Ignore
-        }
-        DisplayInside::Math => {
-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            // Ignore unsupported MathML layout.
-        }
-        DisplayInside::None => {
-            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-            // Ignore
+            // A previously laid-out subtree may now be ignored by the table.
+            doc.iter_subtree_mut(node_id, |id, doc| doc.discard_layout_box(id));
         }
     }
 }

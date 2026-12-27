@@ -293,11 +293,14 @@ impl BaseDocument {
             }
 
             let mut damage = doc.nodes[node_id].damage().unwrap_or(ALL_DAMAGE);
-            let _flags = doc.nodes[node_id].flags;
+
+            // Flattened nodes (e.g. table rows) can become layout children
+            // without a style change. Their layout and paint trees are both new.
+            if doc.nodes[node_id].layout_children.get_mut().is_none() {
+                damage = ALL_DAMAGE;
+            }
 
             if damage.intersects(CONSTRUCT_FC | CONSTRUCT_BOX) {
-                //} || flags.contains(NodeFlags::IS_INLINE_ROOT) {
-
                 // Deallocate the anonymous blocks created for this node in the
                 // previous construction round. They live only in the slab, so
                 // reconstructing without freeing them would leak a slab entry per

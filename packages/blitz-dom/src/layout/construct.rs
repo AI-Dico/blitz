@@ -409,6 +409,42 @@ pub(crate) fn collect_layout_children(
     collect_layout_children_with_wrap(doc, container_node_id, out, None)
 }
 
+fn reset_construction(node: &mut Node) {
+    node.flags.reset_construction_flags();
+    if let Some(el) = node.element_data_mut() {
+        el.take_inline_layout();
+        if matches!(el.special_data, SpecialElementData::TableRoot(_)) {
+            el.special_data = SpecialElementData::None;
+        }
+    }
+}
+
+impl BaseDocument {
+    // A flattened element isn't visited by resolve_layout_children_recursive.
+    // Retire its old box here, before its children acquire new layout parents.
+    pub(super) fn discard_layout_box(&mut self, id: NodeId) {
+        let node = &mut self.nodes[id];
+        node.layout_parent.set(None);
+        if node.layout_children.get_mut().take().is_none() {
+            return;
+        }
+        self.reset_node_scroll_state(id);
+        self.clear_hoisted_children(&self.nodes[id]);
+        let node = &mut self.nodes[id];
+        reset_construction(node);
+        node.paint_children.get_mut().take();
+        node.stacking_context = None;
+        node.sc_contribution_cache.get_mut().clear();
+        if let Some(el) = node.element_data_mut() {
+            el.layout_data = None;
+            el.transform = None;
+        }
+        for anon in std::mem::take(&mut node.anonymous_blocks) {
+            self.deallocate_anonymous_block(anon);
+        }
+    }
+}
+
 fn collect_layout_children_with_wrap(
     doc: &mut BaseDocument,
     container_node_id: NodeId,
@@ -417,22 +453,13 @@ fn collect_layout_children_with_wrap(
 ) {
     // Record the `display` the box is being constructed with
     if let Some(display) = doc.nodes[container_node_id].display_style() {
-        if display.is_none() {
-            doc.iter_subtree_mut(container_node_id, |id, doc| doc.reset_node_scroll_state(id));
-        } else if matches!(display.inside(), DisplayInside::Contents) {
-            doc.reset_node_scroll_state(container_node_id);
+        if matches!(display.inside(), DisplayInside::Contents) {
+            doc.discard_layout_box(container_node_id);
         }
         *doc.nodes[container_node_id].display_constructed_as_mut() = display;
     }
 
-    // Reset construction flags
-    // TODO: make incremental and only remove this if the element is no longer an inline root
-    doc.nodes[container_node_id]
-        .flags
-        .reset_construction_flags();
-    if let Some(element_data) = doc.nodes[container_node_id].element_data_mut() {
-        element_data.take_inline_layout();
-    }
+    reset_construction(&mut doc.nodes[container_node_id]);
 
     flush_pseudo_elements(doc, container_node_id);
 
@@ -1011,7 +1038,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
 
     iter_children_and_pseudos!(doc.nodes[inline_context_root_node_id], |child_id| {
         find_inline_layout_embedded_boxes_recursive(
-            &mut doc.nodes,
+            doc,
             inline_context_root_node_id,
             child_id,
             layout_children,
@@ -1036,71 +1063,57 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     }
 
     fn find_inline_layout_embedded_boxes_recursive(
-        nodes: &mut crate::NodeTree,
+        doc: &mut BaseDocument,
         parent_id: NodeId,
         node_id: NodeId,
         layout_children: &mut ThinVec<NodeId>,
     ) {
-        let node = &mut nodes[node_id];
-
-        // Set layout_parent for node.
-        node.layout_parent.set(Some(parent_id));
+        let node = &mut doc.nodes[node_id];
 
         match &node.data {
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                 // if the input type is hidden, hide it
                 if *element_data.name.local == *"input" {
                     if let Some("hidden") = element_data.attr(local_name!("type")) {
+                        doc.discard_layout_box(node_id);
                         return;
                     }
                 }
 
                 let display = node.display_style().unwrap_or(Display::inline());
 
-                match (display.outside(), display.inside()) {
-                    (DisplayOutside::None, DisplayInside::None) => {
-                        node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                let tag = &element_data.name.local;
+                let child_parent = match (display.outside(), display.inside()) {
+                    (DisplayOutside::None, DisplayInside::None) => None,
+                    (DisplayOutside::None, DisplayInside::Contents) => Some(parent_id),
+                    (DisplayOutside::Inline, DisplayInside::Flow)
+                        if !is_inline_box_element(tag) =>
+                    {
+                        (*tag != local_name!("br")).then_some(node_id)
                     }
-                    (DisplayOutside::None, DisplayInside::Contents) => {
-                        node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                        iter_children_and_pseudos!(nodes[node_id], |child_id| {
-                            find_inline_layout_embedded_boxes_recursive(
-                                nodes,
-                                parent_id,
-                                child_id,
-                                layout_children,
-                            );
-                        });
-                    }
-                    (DisplayOutside::Inline, DisplayInside::Flow) => {
-                        let tag_name = &element_data.name.local;
-
-                        if is_inline_box_element(tag_name) {
-                            layout_children.push(node_id);
-                        } else if *tag_name == local_name!("br") {
-                            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                        } else {
-                            node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-                            iter_children_and_pseudos!(nodes[node_id], |child_id| {
-                                find_inline_layout_embedded_boxes_recursive(
-                                    nodes,
-                                    node_id,
-                                    child_id,
-                                    layout_children,
-                                );
-                            });
-                        }
-                    }
-                    // Inline box
-                    (_, _) => {
+                    _ => {
                         layout_children.push(node_id);
+                        return;
                     }
                 };
+                node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                doc.discard_layout_box(node_id);
+                if let Some(child_parent) = child_parent {
+                    iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
+                        find_inline_layout_embedded_boxes_recursive(
+                            doc,
+                            child_parent,
+                            child_id,
+                            layout_children,
+                        );
+                    });
+                }
             }
             NodeData::Comment { .. } | NodeData::Text(_) => {
                 node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
             NodeData::Document(_) => unreachable!(),
         }
+        doc.nodes[node_id].layout_parent.set(Some(parent_id));
     }
 }

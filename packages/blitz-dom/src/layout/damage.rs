@@ -57,25 +57,37 @@ impl BaseDocument {
     /// without revisiting their DOM children. Damage inside an anonymous box
     /// also invalidates its cache by walking `layout_parent` upward.
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
-        let own_damage = if let Some(data) = self.nodes[node_id]
-            .try_stylo_element_data_mut()
-            .and_then(|s| s.get_mut())
-        {
-            data.damage
-        } else {
-            return RestyleDamage::empty();
-        };
-        let mut damage = own_damage;
-
         // Skip subtrees which contain no damage. Anonymous nodes are never
         // skipped themselves because damage marking walks the DOM parent
         // chain, which bypasses anonymous boxes: a damaged node's flagged
         // ancestors may reach it only through an unflagged anonymous wrapper.
-        {
+        let (own_damage, hidden) = {
             let node = &self.nodes[node_id];
-            if damage.is_empty() && !node.has_damaged_descendants() && !node.is_anonymous() {
+            let Some(data) = node.try_stylo_element_data().and_then(|s| s.get()) else {
+                return RestyleDamage::empty();
+            };
+            if data.damage.is_empty() && !node.has_damaged_descendants() && !node.is_anonymous() {
                 return RestyleDamage::empty();
             }
+            (
+                data.damage,
+                data.styles.get_primary().is_some() && data.styles.is_display_none(),
+            )
+        };
+        let mut damage = own_damage;
+
+        // Stylo skips descendants of display:none. A subtree moved here can
+        // still have styles from its previous parent, which would prevent
+        // getComputedStyle from resolving them on demand.
+        if hidden {
+            self.iter_subtree_mut(node_id, |id, doc| {
+                doc.discard_layout_box(id);
+                if id != node_id
+                    && let Some(data) = doc.nodes[id].try_stylo_element_data_mut()
+                {
+                    data.take();
+                }
+            });
         }
 
         let mut damage_from_children = RestyleDamage::empty();
