@@ -686,16 +686,16 @@ impl TableCell {
 /// (<https://html.spec.whatwg.org/multipage/tables.html#attr-tdth-colspan>)
 const MAX_SPAN: u16 = 1000;
 
-/// Tracks the current column position while walking the table's cells, so that
-/// cells are assigned the same columns Taffy's dense auto-placement will give them
-/// (skipping columns still occupied by rowspan cells from earlier rows).
+/// Tracks the current column position while walking the table's cells, which skip the columns
+/// still occupied by rowspan cells from earlier rows:
+/// <https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows>
 #[derive(Debug, Default)]
 struct ColumnCursor {
     /// The column the next cell in the current row will be placed in
     col: u16,
     /// The total number of columns seen so far
     num_columns: u16,
-    /// For each column, the number of further rows it is occupied by a rowspan cell
+    /// For each column, the number of rows it is occupied by a cell, counted from the current row
     rowspans: Vec<u16>,
     /// The index of the first cell of the current row group
     group_start: usize,
@@ -736,7 +736,8 @@ impl ColumnCursor {
             self.rowspans.resize(end as usize, 0);
         }
         for remaining in &mut self.rowspans[self.col as usize..end as usize] {
-            *remaining = rowspan - 1;
+            // Cells can overlap: a colspan reaches into columns that are still occupied.
+            *remaining = rowspan.max(*remaining);
         }
         self.col = end;
         self.num_columns = self.num_columns.max(end);
@@ -767,6 +768,14 @@ impl ColumnCursor {
         self.open_row = None;
         self.open_cell = None;
         self.rowspans.fill(0);
+    }
+}
+
+/// The grid placement of a cell that starts in the column with the index `column`
+fn grid_column(column: u16, colspan: u16) -> taffy::Line<taffy::GridPlacement<Atom>> {
+    taffy::Line {
+        start: style_helpers::line(column.saturating_add(1).min(i16::MAX as u16) as i16),
+        end: style_helpers::span(colspan),
     }
 }
 
@@ -913,12 +922,6 @@ pub(crate) fn build_table_context(
 
     let mut style = table_taffy_style(&stylo_styles, wm);
     style.item_is_table = true;
-    // Use `dense` row-flow so that each cell scans the row from its
-    // leftmost column for the first free track. Without `dense`,
-    // `place_definite_secondary_axis_item` keeps a per-item secondary
-    // cursor across rows, which means cells in later rows do not
-    // backfill columns freed up by rowspan cells from earlier rows.
-    style.grid_auto_flow = taffy::GridAutoFlow::RowDense;
     style.grid_auto_columns = Vec::new();
     style.grid_auto_rows = Vec::new();
 
@@ -1279,7 +1282,7 @@ fn merge_columns_without_cells(
         let column = indices[cell.column as usize];
         cell.colspan = indices[end].saturating_sub(column).max(1);
         cell.column = column;
-        cell.style.grid_column.end = style_helpers::span(cell.colspan);
+        cell.style.grid_column = grid_column(column, cell.colspan);
     }
     let mut kept = is_kept.iter();
     column_sizes.retain(|_| *kept.next().unwrap_or(&true));
@@ -1664,15 +1667,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
             // The margin properties do not apply to table-internal elements
             style.margin = taffy::Rect::ZERO.map(style_helpers::length);
 
-            // Let Taffy auto-place the column. Combined with
-            // `grid_auto_flow: RowDense` set on the table root, each cell
-            // scans from the first track in its row for a free position,
-            // which makes cells automatically skip columns occupied by
-            // rowspan cells from earlier rows.
-            style.grid_column = taffy::Line {
-                start: style_helpers::auto(),
-                end: style_helpers::span(colspan),
-            };
+            style.grid_column = grid_column(col, colspan);
             style.grid_row = taffy::Line {
                 start: style_helpers::line(*row as i16),
                 end: style_helpers::span(1), // See `end_row_group`

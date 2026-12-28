@@ -84,6 +84,12 @@ fn huge_spans_are_capped() {
     );
     let [width] = widths(&html, ["#table"]);
     assert!((600.0..2000.0).contains(&width), "{width}");
+    // A cell past the last column that the grid can have is not placed before the others.
+    let cells = "<td colspan=1000>".repeat(40);
+    let harness = Harness::from_html(&format!(
+        "<table style='table-layout:fixed;width:600px'><tr>{cells}<td id=last></table>"
+    ));
+    assert!(harness.layout_rect("#last").x > 500.0);
 }
 
 #[test]
@@ -175,4 +181,118 @@ fn a_cell_that_spans_only_its_own_row_fixes_its_height() {
     let html = "<table height=100 style='border-spacing:0'><tr><td id=a rowspan=2 height=10>\
                 <td id=b><tr><td id=c></table>";
     assert_eq!(heights(html, ["#a", "#b", "#c"]), [100., 50., 50.]);
+}
+
+/// The horizontal position and the width of each cell of `rows`, which are lists of cells written
+/// as `width` or `width:attributes`.
+#[track_caller]
+fn assert_cells(groups: &[&[&[&str]]], expected: &[[f32; 2]]) {
+    let mut count = 0;
+    let mut html = String::new();
+    for rows in groups {
+        html += "<tbody>";
+        for row in *rows {
+            html += "<tr>";
+            for cell in *row {
+                let (width, attributes) = cell.split_once(':').unwrap_or((cell, ""));
+                html += &format!(
+                    "<td id=c{count} {attributes}><div style='width:{width}px;height:9px'></div>"
+                );
+                count += 1;
+            }
+        }
+    }
+    let harness = Harness::from_html(&format!(
+        "<!DOCTYPE html><style>body {{ margin: 0 }} td {{ padding: 0 }}</style>\
+         <table style='border-spacing:0'>{html}</table>"
+    ));
+    let cells: Vec<[f32; 2]> = (0..count)
+        .map(|index| harness.layout_rect(&format!("#c{index}")))
+        .map(|rect| [rect.x, rect.width])
+        .collect();
+    assert_eq!(cells, expected, "{html}");
+}
+
+#[test]
+fn cells_below_a_rowspan_are_in_the_next_free_column() {
+    // https://html.spec.whatwg.org/multipage/tables.html#forming-a-table, steps 9 to 15
+    for span in ["20:rowspan=2", "20:rowspan=0", "20:rowspan=9"] {
+        assert_cells(
+            &[&[&[span, "20"], &["100"]]],
+            &[[0., 20.], [20., 100.], [20., 100.]],
+        );
+    }
+    // Only the rows that the cell spans are taken.
+    assert_cells(
+        &[&[&["20:rowspan=2", "20"], &["100"], &["40", "30"]]],
+        &[[0., 40.], [40., 100.], [40., 100.], [0., 40.], [40., 100.]],
+    );
+    let rows: &[&[&str]] = &[&["20:rowspan=3", "20"], &["100"], &["90"], &["40"]];
+    let columns = [[0., 40.], [40., 100.], [40., 100.], [40., 100.], [0., 40.]];
+    assert_cells(&[rows], &columns);
+    // A row without cells is a row as well.
+    let rows: &[&[&str]] = &[&["20:rowspan=3", "20"], &[], &["90"], &["40"]];
+    assert_cells(&[rows], &[[0., 40.], [40., 90.], [40., 90.], [0., 40.]]);
+    // The span ends with the row group.
+    assert_cells(
+        &[&[&["20:rowspan=3", "20"], &["100"]], &[&["40"]]],
+        &[[0., 40.], [40., 100.], [40., 100.], [0., 40.]],
+    );
+    // Several spans in a row
+    assert_cells(
+        &[&[
+            &["10:rowspan=2", "10", "10:rowspan=3", "10"],
+            &["50", "70"],
+            &["30", "20", "80"],
+        ]],
+        &[
+            [0., 30.],
+            [30., 50.],
+            [80., 10.],
+            [90., 80.],
+            [30., 50.],
+            [90., 80.],
+            [0., 30.],
+            [30., 50.],
+            [90., 80.],
+        ],
+    );
+    // A cell that spans both ways takes all of its columns.
+    assert_cells(
+        &[&[
+            &["20:rowspan=2 colspan=2", "10"],
+            &["60"],
+            &["15", "25", "35"],
+        ]],
+        &[
+            [0., 40.],
+            [40., 60.],
+            [40., 60.],
+            [0., 15.],
+            [15., 25.],
+            [40., 60.],
+        ],
+    );
+}
+
+#[test]
+fn a_colspan_can_reach_into_a_rowspan() {
+    // Only the first column of a cell has to be free. The cells overlap (HTML, "forming a
+    // table", steps 11 to 14), and the longer span goes on below.
+    assert_cells(
+        &[&[
+            &["20", "30:rowspan=3", "10"],
+            &["40:colspan=2", "15"],
+            &["20", "25"],
+        ]],
+        &[
+            [0., 20.],
+            [20., 30.],
+            [50., 25.],
+            [0., 50.],
+            [50., 25.],
+            [0., 20.],
+            [50., 25.],
+        ],
+    );
 }
