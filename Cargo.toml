@@ -103,7 +103,7 @@ dioxus-vdom-macro = { version = "0.8.0-alpha.4" }
 # Taffy + Parley + Fontations
 # Our branch of Taffy: subgrid (https://github.com/DioxusLabs/taffy/pull/1537) and the fixes on
 # top of it. A `[patch]` would not reach the workspaces that depend on this one.
-taffy = { version = "0.17", git = "https://github.com/AI-Dico/taffy", rev = "493a66c9fef7dd58a3f063360f1a08fd64bf4ebe", default-features = false, features = [
+taffy = { version = "0.17", git = "https://github.com/AI-Dico/taffy", rev = "574d79042e8fc92e22eebc0491aa06e1f0a1a20d", default-features = false, features = [
     "std",
     "flexbox",
     "flexbox_balance",
