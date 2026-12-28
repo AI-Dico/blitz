@@ -776,6 +776,41 @@ fn paint_tree_z_index_and_stacking_contexts() {
     });
 }
 
+/// Clean blocks which hold a float, or which a float reaches, take part in the
+/// layout of the block formatting context around them.
+#[test]
+fn floats_and_clean_blocks() {
+    let mut oracle = Oracle::new(
+        r#"<body style="margin: 0; font-size: 0;">
+            <div id="first" style="height: 10px;"></div>
+            <div><div style="float: left; width: 50px; height: 30px;"></div></div>
+            <div id="after" style="overflow: hidden; height: 20px;"></div>
+            <div style="height: 40px;"></div>
+            <div id="float" style="float: left; width: 50px; height: 10px;"></div>
+            <div style="height: 20px;"></div>
+            <div><b id="inline" style="display: inline-block; width: 20px; height: 20px;"></b></div>
+        </body>"#,
+    );
+    let x =
+        |oracle: &Oracle, selector| layout_of(&oracle.inc, id(&oracle.inc, selector)).unwrap().0;
+
+    oracle.step("move the block with a float", |doc| {
+        set_style(doc, "#first", "height: 20px;")
+    });
+    assert_eq!(x(&oracle, "#after"), 50.0);
+    assert_eq!(x(&oracle, "#inline"), 0.0);
+
+    oracle.step("float grows beside the inline content", |doc| {
+        set_style(doc, "#float", "float: left; width: 50px; height: 30px;")
+    });
+    assert_eq!(x(&oracle, "#inline"), 50.0);
+
+    oracle.step("float shrinks again", |doc| {
+        set_style(doc, "#float", "float: left; width: 50px; height: 10px;")
+    });
+    assert_eq!(x(&oracle, "#inline"), 0.0);
+}
+
 /// Resolving in non-incremental mode must leave no damage behind (the clear
 /// pass runs in both modes), including when nothing changed between resolves.
 #[test]

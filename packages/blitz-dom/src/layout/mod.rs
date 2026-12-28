@@ -257,9 +257,40 @@ impl LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
+        #[cfg(feature = "floats")]
+        if let Some(block_ctx) = block_ctx {
+            return self.cached_layout_in_outer_bfc(node_id, inputs, block_ctx);
+        }
         compute_cached_layout(self, node_id, inputs, |tree, id, inputs| {
             tree.compute_child_layout_internal(id, inputs, block_ctx)
         })
+    }
+
+    /// Lay out a box that takes part in the block formatting context of an ancestor. It places its
+    /// floats in that context and flows around the ones that are already there, and neither is part
+    /// of the cache key or of the output. So only a box away from floats is cached.
+    #[cfg(feature = "floats")]
+    fn cached_layout_in_outer_bfc(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+        block_ctx: &mut BlockContext<'_>,
+    ) -> taffy::LayoutOutput {
+        use taffy::CacheTree as _;
+
+        let beside_floats = block_ctx.has_active_floats(0.0);
+        if !beside_floats && let Some(output) = self.cache_get(node_id, &inputs) {
+            return output;
+        }
+        let mark = block_ctx.float_mark();
+        let output = self.compute_child_layout_internal(node_id, inputs, Some(&mut *block_ctx));
+        if beside_floats || block_ctx.float_mark() != mark {
+            // The descendants no longer have the layout that an older entry stands for
+            self.cache_clear(node_id);
+        } else {
+            self.cache_store(node_id, &inputs, output.clone());
+        }
+        output
     }
 
     /// Run the node's layout algorithm, then lay out the out-of-flow (absolute/fixed)
