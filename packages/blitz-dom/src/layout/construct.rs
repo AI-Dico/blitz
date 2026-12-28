@@ -601,18 +601,21 @@ fn collect_layout_children_with_wrap(
             return;
         }
 
-        //Only ol tags have start and reversed attributes
-        let (mut index, reversed) = if tag_name == "ol" {
-            (
-                el.attr_parsed(local_name!("start"))
-                    .map(|start: usize| start - 1)
-                    .unwrap_or(0),
-                el.attr_parsed(local_name!("reversed")).unwrap_or(false),
-            )
-        } else {
-            (0, false)
-        };
-        collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        // The children of an anonymous block belong to its container, which has numbered them
+        if !doc.nodes[container_node_id].is_anonymous() {
+            //Only ol tags have start and reversed attributes
+            let (mut index, reversed) = if tag_name == "ol" {
+                (
+                    el.attr_parsed(local_name!("start"))
+                        .map(|start: usize| start - 1)
+                        .unwrap_or(0),
+                    el.attr_parsed(local_name!("reversed")).unwrap_or(false),
+                )
+            } else {
+                (0, false)
+            };
+            collect_list_item_children(doc, &mut index, reversed, container_node_id);
+        }
     }
 
     // Skip further construction if the node has no children or psuedo-children

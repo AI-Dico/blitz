@@ -1,6 +1,7 @@
 //! Floats, absolutely positioned boxes and `display: none` elements that follow inline content
 //! belong to its anonymous block (CSS2 §9.2.1.1): they do not end the line.
 
+use blitz_dom::node::Marker;
 use blitz_test_harness::Harness;
 
 /// `content` follows a 50px high block in a 200px wide container.
@@ -69,5 +70,22 @@ fn whitespace_before_a_float_takes_no_anonymous_block() {
         let parent = doc.get_node(float.layout_parent.get().unwrap()).unwrap();
         assert!(!parent.is_anonymous());
         assert_eq!(position(&harness, "#a"), (40.0, 50.0));
+    }
+}
+
+#[test]
+fn list_item_after_inline_content_keeps_its_number() {
+    for class in ["float", "abs"] {
+        let harness = harness(&format!(
+            r#"<ol start="5"><li></li>Text<li id="item" class="{class}"></li><li id="last"></li></ol>"#
+        ));
+        let doc = harness.base();
+        let marker = |selector| {
+            let item = doc.get_node(harness.node(selector)).unwrap();
+            let list_item = item.element_data().unwrap().list_item_data.as_ref();
+            list_item.unwrap().marker.clone()
+        };
+        assert_eq!(marker("#item"), Marker::String("6. ".into()), "{class}");
+        assert_eq!(marker("#last"), Marker::String("7. ".into()), "{class}");
     }
 }
