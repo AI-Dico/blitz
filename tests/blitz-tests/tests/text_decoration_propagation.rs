@@ -344,3 +344,79 @@ fn an_automatic_inset_separates_neighbors() {
         assert_eq!(width("auto") + 2 * inset, width("0px"));
     }
 }
+
+#[test]
+fn an_inset_is_taken_from_the_ends_of_a_box_not_from_those_of_each_line() {
+    // One word to a line.
+    let page = |body: &str| format!("<div style='width: 50px'>{body}</div>");
+    let u = |inset: &str, text: &str| {
+        format!("<span class=u style='text-decoration-inset: {inset}'>{text}</span>")
+    };
+    for (start, end) in [("5px", "5px"), ("-3px", "-6px")] {
+        let inset = format!("{start} {end}");
+        let first = u(&format!("{start} 0px"), "text");
+        let last = u(&format!("0px {end}"), "text");
+        let middle = u("0px", "text");
+        // WPT css/css-text-decor/text-decoration-inset-004.html and, for a block,
+        // text-decoration-inset-028.html.
+        let sliced = page(&format!("{first} {middle} {last}"));
+        same(&page(&u(&inset, "text text text")), &sliced);
+        same(
+            &page(&u(&inset, "<span>text</span> <span>text text</span>")),
+            &sliced,
+        );
+        let block = "<div class=u style='width: 50px; text-decoration-inset";
+        same(&format!("{block}: {inset}'>text text text</div>"), &sliced);
+        // Text around the box, and another box.
+        same(
+            &page(&format!(
+                "text {} {} text",
+                u(&inset, "text text"),
+                u(&inset, "text")
+            )),
+            &page(&format!("text {first} {last} {} text", u(&inset, "text"))),
+        );
+        // A line with nothing to decorate is not an end of it.
+        let one = u(&inset, "text");
+        same(
+            &page(&format!("text{}", u(&inset, " text"))),
+            &page(&format!("text {one}")),
+        );
+        let svg = "<svg width=20 height=5></svg><br>";
+        same(
+            &page(&u(&inset, &format!("{svg}text"))),
+            &page(&format!("{svg}{one}")),
+        );
+        // WPT css/css-text-decor/text-decoration-inset-014.html
+        let clone = format!("{inset}; box-decoration-break: clone");
+        same(
+            &page(&u(&clone, "text text")),
+            &page(&format!("{one} {one}")),
+        );
+        // The text of each block has a line of its own.
+        same(
+            &page(&u(&inset, "<div>text text</div><div>text</div>")),
+            &page(&format!("<div>{first} {last}</div><div>{one}</div>")),
+        );
+    }
+}
+
+#[test]
+fn an_inset_starts_on_the_right_in_a_right_to_left_box() {
+    // The page cuts off what goes over its left edge.
+    let page = |inset: &str, dir: &str| {
+        format!(
+            "<div style='width: fit-content'>\
+             <span class=u dir={dir} style='text-decoration-inset: {inset}'>text</span></div>"
+        )
+    };
+    let width = |body: &str| lines("<!doctype html>", body)[0].2;
+    let (cut, whole) = (
+        width(&page("-10px 0px", "ltr")),
+        width(&page("0px -10px", "ltr")),
+    );
+    assert_eq!(cut + 10, whole);
+    // WPT css/css-text-decor/text-decoration-inset-011.html
+    assert_eq!(width(&page("-10px 0px", "rtl")), whole);
+    assert_eq!(width(&page("0px -10px", "rtl")), cut);
+}

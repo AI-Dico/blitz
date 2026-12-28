@@ -8,11 +8,13 @@ use parley::Line;
 use peniko::{Fill, Mix};
 use std::collections::HashMap;
 use std::sync::Arc;
+use style::properties::generated::longhands::direction::computed_value::T as Direction;
 use style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
 use style::values::computed::{
     Length, LengthPercentage, TextDecorationLength, TextDecorationLine, TextUnderlinePosition,
 };
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
+use style::values::specified::border::BoxDecorationBreak;
 
 use crate::color::{Color, ToColorColor as _};
 use crate::text::{RunRecord, TextPaintOptions, draw_glyph_run, glyph_run_rect, glyph_runs};
@@ -88,9 +90,18 @@ pub(crate) struct ResolvedDecoration {
     underline_from_font: bool,
     /// `text-decoration-inset`. Resolved per run.
     inset: GenericTextDecorationInset<LengthPercentage>,
+    /// Whether each line of the box has the inset, by `box-decoration-break: clone`.
+    clone_inset: bool,
+    /// Whether the box is right-to-left, so that it starts on the right.
+    rtl: bool,
 }
 
 impl ResolvedDecoration {
+    /// Whether the length of a line depends on where the box starts and ends.
+    pub(crate) fn is_inset_at_ends_of_box(&self) -> bool {
+        !self.clone_inset && self.inset != GenericTextDecorationInset::get_initial_value()
+    }
+
     /// The underline under the text an input method is composing: solid, `auto` thick, and in
     /// the text's colour.
     pub(crate) fn composition_underline(color: Color) -> Self {
@@ -103,6 +114,8 @@ impl ResolvedDecoration {
             underline_under: false,
             underline_from_font: false,
             inset: GenericTextDecorationInset::get_initial_value(),
+            clone_inset: false,
+            rtl: false,
         }
     }
 }
@@ -221,6 +234,8 @@ pub(crate) fn resolve_decoration_entry(
                 .text_underline_position
                 .contains(TextUnderlinePosition::FROM_FONT),
             inset: text.text_decoration_inset.clone(),
+            clone_inset: styles.get_border().box_decoration_break == BoxDecorationBreak::Clone,
+            rtl: styles.clone_direction() == Direction::Rtl,
         }
     });
 
@@ -283,6 +298,10 @@ pub(crate) struct LineDecoration {
     pub(crate) node_id: NodeId,
     /// Whether the decorating box holds the whole line: the inline root or a box around it.
     pub(crate) around_line: bool,
+    /// Whether the text of the decorating box starts on this line, and whether it ends there.
+    /// Only known for a decoration with an inset.
+    pub(crate) starts: bool,
+    pub(crate) ends: bool,
     pub(crate) deco: ResolvedDecoration,
     /// Whether the box has only no-break spaces from an end of the line so far.
     pub(crate) blank: bool,
@@ -587,22 +606,30 @@ pub(crate) fn flush_line_decorations(
                 (inset, inset)
             }
         };
-        // Inset the line from the box's start/end edges (assumes LTR: start is the left edge).
+        // The lines between the ends of the box have no inset there: `text-decoration-inset`
+        // goes by `box-decoration-break`.
+        let inset_start = if acc.starts { inset_start } else { 0.0 };
+        let inset_end = if acc.ends { inset_end } else { 0.0 };
+        let (left, right) = if deco.rtl {
+            (inset_end, inset_start)
+        } else {
+            (inset_start, inset_end)
+        };
         // Negative insets extend the line past the text.
-        let (start, end) = (acc.min_x + inset_start, acc.max_x - inset_end);
+        let (x0, x1) = (acc.min_x + left, acc.max_x - right);
         // Only text is decorated, so the line leaves out the atomic inlines within the box.
         let mut draw_line = |offset, size, double_dir| {
-            let mut x0 = start;
+            let mut x0 = x0;
             let gaps = atomic_inlines
                 .iter()
                 .filter(|(x0, x1)| *x0 >= acc.min_x && *x1 <= acc.max_x);
-            for &(gap_x0, gap_x1) in gaps.chain([&(end, end)]) {
+            for &(gap_x0, gap_x1) in gaps.chain([&(x1, x1)]) {
                 draw_decoration_line(
                     scene,
                     transform,
                     scale,
                     x0,
-                    gap_x0.min(end),
+                    gap_x0.min(x1),
                     geom.baseline,
                     offset,
                     size,

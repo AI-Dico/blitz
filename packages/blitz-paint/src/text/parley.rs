@@ -1,6 +1,6 @@
 use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use blitz_dom::CopyStyleGetters;
-use blitz_dom::node::{TextBrush, TextOverflowCut};
+use blitz_dom::node::{INLINE_BOX_CHAR, TextBrush, TextOverflowCut};
 use blitz_dom::{BaseDocument, Node, NodeId};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
@@ -121,6 +121,7 @@ pub(crate) struct DrawTextContext {
     ancestors: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
     atomic_inlines: Vec<(f64, f64)>,
+    box_ends: Vec<(NodeId, Option<(usize, usize)>)>,
     run_records: Vec<RunRecord>,
     win_ascent_ratios: WinAscentCache,
 }
@@ -274,6 +275,33 @@ fn extent_without_end_spaces(line: &Line<'_, TextBrush>, text: &str) -> Option<(
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
+/// The first and the last line on which a decorating box has text to decorate, or `None`
+/// when there is none.
+fn lines_with_text_of_box<'a>(
+    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    text: &str,
+    doc: &BaseDocument,
+    box_id: NodeId,
+) -> Option<(usize, usize)> {
+    let in_box = |id| {
+        std::iter::successors(doc.get_node(id), |node| doc.get_node(node.parent?))
+            .any(|node| node.id == box_id)
+    };
+    let mut indices = lines
+        .enumerate()
+        .filter(|(_, line)| {
+            line.runs().flat_map(|run| run.clusters()).any(|cluster| {
+                let blank = |c: char| c.is_whitespace() || c == INLINE_BOX_CHAR;
+                text.get(cluster.text_range())
+                    .is_none_or(|text| !text.chars().all(blank))
+                    && in_box(cluster.style().brush.id)
+            })
+        })
+        .map(|(index, _)| index);
+    let first = indices.next()?;
+    Some((first, indices.last().unwrap_or(first)))
+}
+
 /// Paints the text of `lines`. `text` is what the lines were made from, or empty for a marker or
 /// an editor, whose decorations also cover the spaces at the ends of a line.
 /// `text_overflow_cuts` is where `text-overflow` cuts the lines it truncates, as
@@ -281,7 +309,7 @@ fn extent_without_end_spaces(line: &Line<'_, TextBrush>, text: &str) -> Option<(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_text<'a>(
     scene: &mut impl PaintScene,
-    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    lines: impl Iterator<Item = Line<'a, TextBrush>> + Clone,
     text: &str,
     doc: &BaseDocument,
     transform: Affine,
@@ -320,7 +348,7 @@ pub(crate) fn stroke_text<'a>(
 #[allow(clippy::too_many_arguments)]
 fn stroke_text_in<'a, const QUIRKS: bool>(
     scene: &mut impl PaintScene,
-    lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    lines: impl Iterator<Item = Line<'a, TextBrush>> + Clone,
     text: &str,
     doc: &BaseDocument,
     transform: Affine,
@@ -342,12 +370,14 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         ancestors,
         deco_boxes,
         atomic_inlines,
+        box_ends,
         run_records,
         win_ascent_ratios,
     } = context;
     stack.clear();
     path_scratch.clear();
     deco_boxes.clear();
+    box_ends.clear();
     run_records.clear();
     // An anonymous inline root is not on the DOM path of its runs, its container is.
     // Generated content is a box of its own.
@@ -370,6 +400,15 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         collect_decorating_ancestors::<QUIRKS>(doc, container, ancestors);
     }
 
+    let mut ends_of_box = |id| {
+        if let Some((_, ends)) = box_ends.iter().find(|(box_id, _)| *box_id == id) {
+            return *ends;
+        }
+        let ends = lines_with_text_of_box(lines.clone(), text, doc, id);
+        box_ends.push((id, ends));
+        ends
+    };
+
     // Persistent stack mirroring the ancestor path (decorating ancestors -> inline root ->
     // current run's node) as we walk the runs. The `text-decoration-*` properties are *not*
     // inherited; instead a decoration set on an ancestor is propagated to the
@@ -378,7 +417,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
     let mut remaining_cuts = text_overflow_cuts.iter().peekable();
-    for (line_index, line) in lines.enumerate() {
+    for (line_index, line) in lines.clone().enumerate() {
         // Where `text-overflow` cuts this line, if it truncates it.
         let cut = remaining_cuts
             .next_if(|(index, _)| *index == line_index)
@@ -550,11 +589,19 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                     }) {
                         Some(idx) => decoration_start + idx,
                         None => {
+                            let deco = entry.decoration.clone().unwrap();
+                            // Only boxes with an inset pay for looking at the other lines.
+                            let ends = deco
+                                .is_inset_at_ends_of_box()
+                                .then(|| ends_of_box(entry.node_id))
+                                .flatten();
                             deco_boxes.push(LineDecoration {
                                 node_id: entry.node_id,
                                 around_line: depth < around_line,
+                                starts: ends.is_none_or(|(first, _)| line_index <= first),
+                                ends: ends.is_none_or(|(_, last)| line_index >= last),
                                 sticky_offset,
-                                deco: entry.decoration.clone().unwrap(),
+                                deco,
                                 blank,
                                 min_x: f64::INFINITY,
                                 max_x: f64::NEG_INFINITY,
@@ -602,6 +649,8 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 let acc = composing.get_or_insert_with(|| LineDecoration {
                     node_id: run_node_id,
                     around_line: run_node_id == container,
+                    starts: true,
+                    ends: true,
                     sticky_offset,
                     deco: ResolvedDecoration::composition_underline(fill_color),
                     blank: false,
