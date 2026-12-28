@@ -355,13 +355,15 @@ fn draw_decoration_line<S: PaintScene>(
     let size = size as f64;
     let y = y_top + size / 2.0;
 
-    let [_, b, c, d, _, f] = transform.as_coeffs();
-    let axis_aligned = b == 0.0 && c == 0.0 && d != 0.0;
+    let [a, b, c, d, e, f] = transform.as_coeffs();
+    let axis_aligned = b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0;
     let draw_solid_line = |scene: &mut S, line_y_top: f64| {
         if axis_aligned {
             let snapped_device_y = (d * line_y_top + f).round();
             let snapped_y = (snapped_device_y - f) / d;
-            let rect = Rect::new(x, snapped_y, x + w, snapped_y + size);
+            // Lines that meet between two pixels must not show a seam there.
+            let snap_x = |x: f64| ((a * x + e).round() - e) / a;
+            let rect = Rect::new(snap_x(x), snapped_y, snap_x(x + w), snapped_y + size);
             scene.fill(
                 Fill::NonZero,
                 transform,

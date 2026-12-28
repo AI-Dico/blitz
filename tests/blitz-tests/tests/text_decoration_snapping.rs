@@ -1,6 +1,6 @@
 //! Axis-aligned `solid` and `double` text-decoration lines must snap their
-//! vertical edges to device pixel rows so 1px lines render crisply instead of
-//! straddling two rows with anti-aliased blur.
+//! edges to device pixels so 1px lines render crisply instead of straddling two
+//! rows with anti-aliased blur, and lines that meet show no seam.
 
 use anyrender::render_to_buffer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
@@ -73,6 +73,33 @@ fn solid_text_decorations_snap_to_device_pixels() {
         3,
         "expected 3 crisp 1px lines (underline, overline, line-through), got rows {black:?}"
     );
+}
+
+#[test]
+fn solid_text_decorations_end_at_a_device_pixel() {
+    // Six boxes that meet between two pixels: WPT css/css-text-decor/text-underline-offset-calc.html.
+    let page = |spans: &str, style: &str| {
+        format!(
+            "<body style='margin:0;background:#fff'><style>span {{ text-decoration: \
+             underline solid #000 4px }}</style><div style='display:flex;color:transparent;\
+             font:22px/40px sans-serif;{style}'>{spans}</div>"
+        )
+    };
+    let count = |rgba: &[u8], test: fn(u8) -> bool| {
+        rgba.chunks_exact(4).filter(|p| test(p[0])).count() as u32
+    };
+    let split = "<span>X</span>".repeat(6);
+    for style in ["", "margin-left:10.4px", "transform:translateX(10.4px)"] {
+        for scale in [1.0, 1.25] {
+            let (rgba, ..) = render_html(&page(&split, style), 200, 40, scale);
+            let gray = count(&rgba, |r| r > 0 && r < 255);
+            assert_eq!(gray, 0, "{style} at {scale}");
+            let (whole, ..) = render_html(&page("<span>XXXXXX</span>", style), 200, 40, scale);
+            let black = [&rgba, &whole].map(|rgba| count(rgba, |r| r == 0));
+            assert!(black[0] > 0, "{style} at {scale}");
+            assert_eq!(black[0], black[1], "{style} at {scale}");
+        }
+    }
 }
 
 #[test]
