@@ -247,3 +247,91 @@ fn a_caption_widens_a_table_as_wide_as_its_content() {
         assert_close(&widths(&table, &["t"]), &[90.0]);
     }
 }
+
+/// The widths of the cells of a fixed-layout table with cells of the widths `css`, which have
+/// more content than fits.
+fn fixed<const N: usize>(table: &str, css: [&str; N]) -> Vec<f32> {
+    let ids = &["a", "b", "c"][..N];
+    let cell =
+        |(id, css): (&&str, &&str)| format!("<td id={id} style='{css}'>{}</td>", boxes(1, 500));
+    let cells: String = ids.iter().zip(&css).map(cell).collect();
+    let table = format!("<table style='table-layout:fixed;{table}'><tr>{cells}</tr></table>");
+    widths(&table, ids)
+}
+
+#[test]
+fn fixed_columns_share_the_width_that_no_column_asks_for() {
+    // css-tables/fixed-layout-excess-width-distribution-001
+    let columns = ["width:20px", "width:10px", "width:10%"];
+    assert_close(&fixed("width:300px", columns), &[180., 90., 30.]);
+    let columns = ["width:20px", "width:10px", "width:30px"];
+    for table in [
+        "width:300px",
+        "width:100%;max-width:300px",
+        "width:60px;min-width:300px",
+        "width:320px;border-spacing:5px",
+    ] {
+        assert_close(&fixed(table, columns), &[100., 50., 150.]);
+    }
+    // Without other columns, those with percentages share it.
+    assert_close(
+        &fixed("width:300px", ["width:10%", "width:20%"]),
+        &[100., 200.],
+    );
+    // A column without a width takes all of it.
+    let columns = ["width:20px", "width:10%", ""];
+    assert_close(&fixed("width:300px", columns), &[20., 30., 250.]);
+    // `<col>` elements count as well.
+    let cols = "<table style='table-layout:fixed;width:300px'><col width=20><col width=40>\
+                <tr><td id=a></td><td id=b></td></tr></table>";
+    assert_close(&widths(cols, &["a", "b"]), &[100., 200.]);
+}
+
+#[test]
+fn a_fixed_table_is_as_wide_as_its_columns() {
+    // CSS 2.1 17.5.2.1: the greater of its width and the sum of its columns
+    let columns = ["width:100px", "width:50px"];
+    for table in ["width:90px", "width:300px;max-width:90px"] {
+        assert_close(&fixed(table, columns), &[100., 50.]);
+        let page = format!(
+            "<div id=around style='float:left'><table id=t style='table-layout:fixed;{table}'>\
+             <tr><td style='width:100px'></td><td style='width:50px'></td></tr></table></div>"
+        );
+        assert_close(&widths(&page, &["t"]), &[150.]);
+    }
+    // A table that is as wide as its content or a part of a box that is as wide as the table is
+    // measured in the same way.
+    for page in [
+        "<table id=t style='table-layout:fixed;width:min-content'>",
+        "<div style='float:left'><table id=t style='table-layout:fixed;width:100%'>",
+    ] {
+        let page = format!(
+            "{page}<tr><td style='width:100px'></td><td style='width:50px'></td></tr></table>"
+        );
+        assert_close(&widths(&page, &["t"]), &[150.]);
+    }
+}
+
+#[test]
+fn fixed_columns_with_percentages() {
+    // css-tables/tentative/table-width-redistribution-fixed and -fixed-padding, the widths of
+    // the tables without their spacing. The padding of a cell comes on top of its percentage.
+    for (width, padding, css, expected) in [
+        (100, 0, ["50%", "30%", "20%"], [50., 30., 20.]),
+        (100, 0, ["25%", "15%", "10%"], [50., 30., 20.]),
+        (100, 0, ["200%", "300%", "500%"], [20., 30., 50.]),
+        // Fixed widths come first, percentages take the rest.
+        (100, 0, ["20%", "60%", "60px"], [10., 30., 60.]),
+        (136, 6, ["50%", "30%", "20%"], [63., 42., 31.]),
+        (136, 6, ["25%", "15%", "10%"], [60., 43., 33.]),
+        (130, 6, ["20%", "60%", "60px"], [17.2, 40.8, 72.]),
+        // A width of 0 does not grow if there are other columns.
+        (100, 0, ["0", "20%", "30%"], [0., 40., 60.]),
+        (100, 0, ["0", "20px", "30px"], [0., 40., 60.]),
+        (90, 0, ["0", "0", "0"], [30.; 3]),
+    ] {
+        let cells = css.map(|width| format!("width:{width};padding:{padding}px"));
+        let cells = [&*cells[0], &*cells[1], &*cells[2]];
+        assert_close(&fixed(&format!("width:{width}px"), cells), &expected);
+    }
+}

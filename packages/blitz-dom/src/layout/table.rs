@@ -64,13 +64,16 @@ impl TableTreeWrapper<'_, '_> {
     /// not its min-content width, so a nested table of fixed-width cells still
     /// shrinks to fit its container.
     ///
-    /// Returns `None` (keeping Taffy's sizing) for fixed-layout tables or for
+    /// A fixed-layout table whose columns all have a width is as wide as they are at least, and
+    /// they share its spare width (CSS 2.1 17.5.2.1). Its cells are not measured.
+    ///
+    /// Returns `None` (keeping Taffy's sizing) for other fixed-layout tables or for
     /// `<col>` sizes other than auto and lengths.
     pub(crate) fn auto_layout_style(
         &mut self,
         inputs: taffy::LayoutInput,
     ) -> Option<taffy::Style<Atom>> {
-        if self.ctx.is_fixed || self.ctx.cells.is_empty() {
+        if self.ctx.cells.is_empty() {
             return None;
         }
         let style = &self.ctx.style;
@@ -99,9 +102,18 @@ impl TableTreeWrapper<'_, '_> {
             return None;
         }
         let mut columns: Vec<ColumnWidth> = Vec::with_capacity(n);
-        // The `min-width` of `<col>`s
+        // The `min-width` of `<col>`s, or the widths of the columns of a fixed-layout table
         let mut floors: Vec<f32> = Vec::with_capacity(n);
-        for track in tracks {
+        let mut percent_extras: Vec<f32> = Vec::new();
+        for &(column, extra) in self.ctx.fixed_columns.iter().flatten() {
+            columns.push(column);
+            floors.push(match column {
+                ColumnWidth::Fixed(width) => width,
+                _ => 0.0,
+            });
+            percent_extras.push(extra);
+        }
+        for track in tracks.iter().skip(columns.len()) {
             let taffy::GridTemplateComponent::Single(track) = track else {
                 return None;
             };
@@ -169,7 +181,13 @@ impl TableTreeWrapper<'_, '_> {
         let mut min = vec![0.0f32; n];
         let mut max = vec![0.0f32; n];
         let mut spanning = Vec::new();
-        for index in 0..self.ctx.cells.len() {
+        // The cells of a fixed-layout table do not count.
+        let measured = if self.ctx.is_fixed {
+            0
+        } else {
+            self.ctx.cells.len()
+        };
+        for index in 0..measured {
             let cell = &self.ctx.cells[index];
             let (column, colspan, width) =
                 (cell.column as usize, cell.colspan as usize, cell.width);
@@ -308,8 +326,14 @@ impl TableTreeWrapper<'_, '_> {
             style.min_size.width = style_helpers::length(width);
             style.max_size.width = style_helpers::auto();
         }
-        let widths =
-            distribute_auto_table_width(available, &min, &max, &columns, specified.is_some());
+        let widths = distribute_auto_table_width(
+            available,
+            &min,
+            &max,
+            &columns,
+            &percent_extras,
+            specified.is_some(),
+        );
         style.grid_template_columns = widths.into_iter().map(style_helpers::length).collect();
         Some(style)
     }
@@ -393,14 +417,17 @@ impl ColumnWidth {
 /// min-content to their max-content width. Above the max guess, auto columns
 /// share what is left in proportion to their max-content width; without auto
 /// columns, fixed columns in a table with a specified width do, in
-/// proportion to their width; otherwise percentage columns, in proportion to
-/// their percentage. `constrained` says whether the table has a specified
-/// width.
+/// proportion to their width; otherwise (also if all of these have a width of
+/// 0) percentage columns, in proportion to their percentage. `constrained`
+/// says whether the table has a specified width. In a table with fixed layout a
+/// percentage is for the content box of a cell, and `percent_extras` holds the
+/// edges that come on top of it.
 fn distribute_auto_table_width(
     available: f32,
     min: &[f32],
     max: &[f32],
     columns: &[ColumnWidth],
+    percent_extras: &[f32],
     constrained: bool,
 ) -> Vec<f32> {
     // Percentages beyond 100% in total are cut from the last columns.
@@ -427,7 +454,8 @@ fn distribute_auto_table_width(
         .collect();
     let max = &max[..];
     let target = available.max(min.iter().sum());
-    let percent_width = |c: usize, p: f32| min[c].max(p * target);
+    let with_extra = |c: usize, p: f32| p * target + percent_extras.get(c).unwrap_or(&0.0);
+    let percent_width = |c: usize, p: f32| min[c].max(with_extra(c, p));
 
     let n = min.len();
     let (mut min_guess, mut percent_guess, mut specified_guess, mut max_guess) =
@@ -442,7 +470,7 @@ fn distribute_auto_table_width(
             specified_guess += w;
             max_guess += w;
             percent_count += 1;
-            total_percent += p;
+            total_percent += with_extra(c, p);
         } else if is_fixed(c) {
             percent_guess += min[c];
             specified_guess += max[c];
@@ -539,7 +567,7 @@ fn distribute_auto_table_width(
                     } else {
                         0.0
                     }
-                } else if fixed_count > 0 && constrained {
+                } else if constrained && (fixed_sum > 0.0 || percent_count == 0) {
                     if is_fixed(c) {
                         share(max[c], fixed_sum, fixed_count)
                     } else {
@@ -547,7 +575,7 @@ fn distribute_auto_table_width(
                     }
                 } else if percent_count > 0 {
                     match percent[c] {
-                        Some(p) => share(p, total_percent, percent_count),
+                        Some(p) => share(with_extra(c, p), total_percent, percent_count),
                         None => 0.0,
                     }
                 } else {
@@ -578,6 +606,9 @@ pub struct TableContext {
     pub border_collapse: BorderCollapse,
     /// Whether the table uses the fixed table layout algorithm
     pub is_fixed: bool,
+    /// The columns of a fixed-layout table if all of them have a width, with the padding and
+    /// border that come on top of a percentage
+    fixed_columns: Option<Vec<(ColumnWidth, f32)>>,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
     #[allow(dead_code)]
@@ -1027,7 +1058,35 @@ pub(crate) fn build_table_context(
     if !is_fixed {
         merge_columns_without_cells(&mut cells, &mut columns, &mut column_sizes);
     }
+    let mut fixed_columns: Option<Vec<(ColumnWidth, f32)>> = None;
     if is_fixed {
+        fixed_columns = column_sizes
+            .iter()
+            .enumerate()
+            .map(|(index, column)| {
+                let width = column.max.into_raw();
+                Some(match width.tag() {
+                    taffy::CompactLength::LENGTH_TAG => (ColumnWidth::Fixed(width.value()), 0.0),
+                    taffy::CompactLength::PERCENT_TAG => {
+                        let cell = percent_columns.iter().find(|cell| cell.0 as usize == index);
+                        let extra = cell.map_or(0.0, |&(_, _, extra)| extra);
+                        (ColumnWidth::Percent(width.value()), extra)
+                    }
+                    _ => return None,
+                })
+            })
+            .collect();
+        // Percentages above 100% in total are scaled down.
+        let percentages = fixed_columns.iter_mut().flatten();
+        let percentages = percentages.filter_map(|(column, _)| match column {
+            ColumnWidth::Percent(p) => Some(p),
+            _ => None,
+        });
+        let mut percentages: Vec<&mut f32> = percentages.collect();
+        let total: f32 = percentages.iter().map(|p| **p).sum();
+        for p in &mut percentages {
+            **p /= total.max(1.0);
+        }
         // In the fixed table layout algorithm, percentage column widths resolve against
         // the table's content width minus the horizontal border-spacing between columns,
         // whereas Taffy resolves percentage tracks against the container's inner width
@@ -1174,6 +1233,7 @@ pub(crate) fn build_table_context(
             border_collapse,
             border_style: first_cell_border,
             is_fixed,
+            fixed_columns,
             calc_values,
         },
         layout_children,
@@ -2070,8 +2130,14 @@ mod tests {
         // max 400) in 300px: the 220px above the min-content widths go in
         // proportion to how much each column can grow (20 : 340), as in
         // Chromium. WebKit gave shares of the max-content widths (27.3, 272.7).
-        let widths =
-            distribute_auto_table_width(300.0, &[20.0, 60.0], &[40.0, 400.0], &[Auto; 2], true);
+        let widths = distribute_auto_table_width(
+            300.0,
+            &[20.0, 60.0],
+            &[40.0, 400.0],
+            &[Auto; 2],
+            &[],
+            true,
+        );
         assert_eq!(round(widths), vec![32.2, 267.8]);
     }
 
@@ -2084,6 +2150,7 @@ mod tests {
             &[30.0, 30.0, 50.0],
             &[30.0, 30.0, 500.0],
             &[Auto; 3],
+            &[],
             true,
         );
         assert_eq!(round(widths), vec![30.0, 30.0, 140.0]);
@@ -2091,8 +2158,14 @@ mod tests {
 
     #[test]
     fn wide_tables_grow_auto_columns_in_proportion() {
-        let widths =
-            distribute_auto_table_width(400.0, &[10.0, 10.0], &[50.0, 150.0], &[Auto; 2], true);
+        let widths = distribute_auto_table_width(
+            400.0,
+            &[10.0, 10.0],
+            &[50.0, 150.0],
+            &[Auto; 2],
+            &[],
+            true,
+        );
         assert_eq!(round(widths), vec![100.0, 300.0]);
     }
 
@@ -2105,6 +2178,7 @@ mod tests {
             &[10.0, 10.0, 10.0],
             &[20.0, 20.0, 900.0],
             &[Percent(0.5), Fixed(100.0), Auto],
+            &[],
             true,
         );
         assert_eq!(round(widths), vec![200.0, 100.0, 100.0]);
@@ -2117,6 +2191,7 @@ mod tests {
             &[0.0, 0.0],
             &[10.0, 10.0],
             &[Percent(0.8), Percent(0.6)],
+            &[],
             true,
         );
         assert_eq!(round(widths), vec![80.0, 20.0]);
@@ -2130,6 +2205,7 @@ mod tests {
             &[20.0, 20.0],
             &[80.0, 80.0],
             &[Fixed(80.0), Fixed(80.0)],
+            &[],
             true,
         );
         assert_eq!(round(widths), vec![50.0, 50.0]);

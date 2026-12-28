@@ -1626,7 +1626,9 @@ fn nowrap_sets_a_cell_floor() {
         ("table-layout:fixed", 25.),
         ("border-collapse:collapse", 70.),
     ] {
-        let page = format!("{SMALL_TABLE}<table style='{css}'><tr><td nowrap width=70></table>");
+        // A fixed table is as wide as the columns in its first row, so the cell is in the second.
+        let page =
+            format!("{SMALL_TABLE}<table style='{css}'><tr><td><tr><td nowrap width=70></table>");
         assert_eq!(width(&load(&page, Quirks), "table"), expected, "{css}");
     }
     let border_box = format!(
