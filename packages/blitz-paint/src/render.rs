@@ -475,6 +475,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 crate::text::stroke_text(
                     scene,
                     layout.layout.lines(),
+                    &layout.text,
                     self.dom,
                     text_transform,
                     options,
@@ -1180,6 +1181,7 @@ impl ElementCx<'_, '_> {
             crate::text::stroke_text(
                 scene,
                 std::iter::once(marker_line),
+                "",
                 self.context.dom,
                 transform * Affine::translate(offset),
                 options,
@@ -1338,6 +1340,7 @@ impl ElementCx<'_, '_> {
             crate::text::stroke_text(
                 scene,
                 text_layout.layout.lines(),
+                &text_layout.text,
                 self.context.dom,
                 transform,
                 options,
@@ -1425,6 +1428,7 @@ impl ElementCx<'_, '_> {
                 crate::text::stroke_text(
                     scene,
                     layout.lines(),
+                    "",
                     self.context.dom,
                     transform,
                     TextPaintOptions {
@@ -1517,6 +1521,7 @@ impl ElementCx<'_, '_> {
             crate::text::stroke_text(
                 scene,
                 layout.lines(),
+                "",
                 self.context.dom,
                 transform,
                 TextPaintOptions {

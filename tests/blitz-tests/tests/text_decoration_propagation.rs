@@ -177,3 +177,70 @@ fn markers_are_not_decorated_from_outside() {
         &format!("<div style='{cut}'><span class=u>long long text</span></div>"),
     );
 }
+
+#[test]
+fn spaces_at_the_ends_of_a_line_are_not_decorated() {
+    // `text-decoration-skip-spaces: start end`, the initial value:
+    // WPT css/css-text-decor/text-decoration-skip-spaces-001.html to -004.html.
+    same(
+        "<div class=u style='white-space: pre'>  one two  </div>",
+        "<div style='white-space: pre'>  <span class=u>one two</span>  </div>",
+    );
+    same(
+        "<div class=u>&nbsp;&#x3000;text&#x2003;&nbsp;</div>",
+        "<div>&nbsp;&#x3000;<span class=u>text</span>&#x2003;&nbsp;</div>",
+    );
+    // The space at a soft wrap, alone in its box or not.
+    let wrapped = "<div style='width: 50px'><span class=u>text</span> <span class=u>text</span>";
+    same("<div class=u style='width: 50px'>text text</div>", wrapped);
+    let space = "<div style='width: 50px'>text<span class=u> </span>text</div>";
+    assert_eq!(lines("<!doctype html>", space), []);
+    // The font of a space does not place the line under the text.
+    for (body, reference) in [
+        ("SPACEtext", "SPACE<span class=u>text</span>"),
+        ("<i>text</i>SPACE", "<span class=u><i>text</i></span>SPACE"),
+    ] {
+        let space = "<span style='font-size: 60px'>&nbsp;</span>";
+        same(
+            &format!("<div class=u>{}</div>", body.replace("SPACE", space)),
+            &format!("<div>{}</div>", reference.replace("SPACE", space)),
+        );
+    }
+}
+
+#[test]
+fn a_blank_of_no_break_spaces_is_decorated() {
+    // A line to write on, as in Chrome and Firefox.
+    let width = |body: &str| match lines("<!doctype html>", body)[..] {
+        [(_, _, width)] => width,
+        ref lines => panic!("{lines:?}: {body}"),
+    };
+    let blank = "<span class=u>&nbsp;&nbsp;&nbsp;&nbsp;</span>";
+    let inside = width(&format!("Name{blank}Name"));
+    assert!(inside > 10);
+    // Up to a pixel that is partly covered.
+    for edge in [format!("Name{blank}"), format!("{blank}Name")] {
+        assert!(width(&edge).abs_diff(inside) <= 1, "{edge}");
+    }
+    // It is not a blank when the box has text on the line, on either side.
+    same(
+        "Name<span class=u><b>&nbsp;</b>text<b>&nbsp;</b></span>",
+        "Name<span class=u><b>&nbsp;</b>text</span>&nbsp;",
+    );
+    let small = "<b style='font-size: 10px'>&nbsp;</b>";
+    same(
+        &format!("<span class=u>{small}<i>text</i></span>"),
+        &format!("{small}<span class=u><i>text</i></span>"),
+    );
+    // Other spaces are no blank, also next to one.
+    for end in [
+        "&nbsp;<span class=u> </span>",
+        "<span class=u> </span>&nbsp;",
+    ] {
+        let body = format!("<div style='white-space: pre'>Name{end}</div>");
+        assert_eq!(lines("<!doctype html>", &body), [], "{end}");
+    }
+    // A line without any text keeps its decoration.
+    assert!(width("<div class=u>&nbsp;&nbsp;&nbsp;</div>") > 10);
+    assert!(width("<div class=u style='white-space: pre'>   </div>") > 10);
+}

@@ -284,6 +284,8 @@ pub(crate) struct LineDecoration {
     /// Whether the decorating box holds the whole line: the inline root or a box around it.
     pub(crate) around_line: bool,
     pub(crate) deco: ResolvedDecoration,
+    /// Whether the box has only no-break spaces from an end of the line so far.
+    pub(crate) blank: bool,
     pub(crate) min_x: f64,
     pub(crate) max_x: f64,
     /// Geometry from a run whose innermost node is the decorating box itself.

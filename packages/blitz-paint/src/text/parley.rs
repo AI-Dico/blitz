@@ -241,12 +241,47 @@ fn is_flex_or_grid_item<'a>(doc: &'a BaseDocument, mut parent: Option<&'a Node>)
     false
 }
 
-/// Paints the text of `lines`. `text_overflow_cuts` is where `text-overflow` cuts the lines it
-/// truncates, as `(line index, cut)` in line order: content past a cut is not painted.
+/// The clusters of a line in visual order: where each starts and ends, and its text range.
+fn positioned_clusters<'a>(
+    line: &Line<'a, TextBrush>,
+) -> impl Iterator<Item = (f64, f64, std::ops::Range<usize>)> + use<'a> {
+    let mut x = line.metrics().inline_min_coord + line.metrics().offset;
+    line.runs()
+        .flat_map(|run| run.visual_clusters())
+        .map(move |cluster| {
+            let start = x;
+            x += cluster.advance();
+            (start as f64, x as f64, cluster.text_range())
+        })
+}
+
+/// The part of a line that decorations cover when there are spaces at its ends, which they
+/// skip, or `None` when they cover all of it, as in a line of spaces only.
+/// <https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property>
+fn extent_without_end_spaces(line: &Line<'_, TextBrush>, text: &str) -> Option<(f64, f64)> {
+    let range = line.text_range();
+    let line_text = text.get(range.clone())?;
+    let rest = line_text.trim_start();
+    let start = range.end - rest.len();
+    let end = start + rest.trim_end().len();
+    if (start, end) == (range.start, range.end) {
+        return None;
+    }
+    positioned_clusters(line)
+        .filter(|(_, _, range)| range.start < end && range.end > start)
+        .map(|(x0, x1, _)| (x0, x1))
+        .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+}
+
+/// Paints the text of `lines`. `text` is what the lines were made from, or empty for a marker or
+/// an editor, whose decorations also cover the spaces at the ends of a line.
+/// `text_overflow_cuts` is where `text-overflow` cuts the lines it truncates, as
+/// `(line index, cut)` in line order: content past a cut is not painted.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn stroke_text<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    text: &str,
     doc: &BaseDocument,
     transform: Affine,
     options: TextPaintOptions,
@@ -258,6 +293,7 @@ pub(crate) fn stroke_text<'a>(
         stroke_text_in::<true>(
             scene,
             lines,
+            text,
             doc,
             transform,
             options,
@@ -269,6 +305,7 @@ pub(crate) fn stroke_text<'a>(
         stroke_text_in::<false>(
             scene,
             lines,
+            text,
             doc,
             transform,
             options,
@@ -283,6 +320,7 @@ pub(crate) fn stroke_text<'a>(
 fn stroke_text_in<'a, const QUIRKS: bool>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
+    text: &str,
     doc: &BaseDocument,
     transform: Affine,
     options: TextPaintOptions,
@@ -352,6 +390,8 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         let mut decoration_start = 0;
         run_records.clear();
         let mut line_has_shadows = false;
+        // Computed at the first decorated run of the line.
+        let mut extent: Option<Option<(f64, f64)>> = None;
         // The underline of the text an input method is composing on this line, spanning its runs.
         let mut composing: Option<LineDecoration> = None;
 
@@ -467,7 +507,29 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 (run_x0, run_x1) = (x0 as f64, x1 as f64);
             }
 
-            for (depth, entry) in stack.iter().enumerate() {
+            let mut decorated = &stack[..];
+            let (mut deco_x0, mut deco_x1) = (run_x0, run_x1);
+            // Whether the run has only spaces that decorations skip.
+            let mut blank = false;
+            if stack.iter().any(|entry| entry.decoration.is_some())
+                && let Some((x0, x1)) =
+                    *extent.get_or_insert_with(|| extent_without_end_spaces(&line, text))
+            {
+                // The sums of advances can differ in the last digits.
+                const EPSILON: f64 = 0.01;
+                blank = run_x1.min(x1) - run_x0.max(x0) < EPSILON;
+                if !blank {
+                    (deco_x0, deco_x1) = (run_x0.max(x0), run_x1.min(x1));
+                } else if !positioned_clusters(&line).any(|(x0, x1, range)| {
+                    x0 > run_x0 - EPSILON
+                        && x1 < run_x1 + EPSILON
+                        && text.get(range).is_some_and(|text| text.contains('\u{a0}'))
+                }) {
+                    decorated = &[];
+                }
+            }
+
+            for (depth, entry) in decorated.iter().enumerate() {
                 if entry.decoration.is_none() {
                     continue;
                 }
@@ -482,6 +544,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                                 around_line: depth < around_line,
                                 sticky_offset,
                                 deco: entry.decoration.clone().unwrap(),
+                                blank,
                                 min_x: f64::INFINITY,
                                 max_x: f64::NEG_INFINITY,
                                 own: None,
@@ -491,8 +554,18 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                         }
                     };
                 let acc = &mut deco_boxes[idx];
-                acc.min_x = acc.min_x.min(run_x0);
-                acc.max_x = acc.max_x.max(run_x1);
+                // Browsers draw a blank (`Name: <u>&nbsp;&nbsp;</u>`) at the end of a line, so
+                // no-break spaces count as long as the box has nothing else on the line.
+                if blank && !acc.blank {
+                    continue;
+                }
+                if !blank && acc.blank {
+                    acc.blank = false;
+                    (acc.min_x, acc.max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+                    (acc.own, acc.first) = (None, None);
+                }
+                acc.min_x = acc.min_x.min(deco_x0);
+                acc.max_x = acc.max_x.max(deco_x1);
                 // A box around the line decorates the root inline box, whatever is raised in it.
                 let geometry = || {
                     let mut geometry = geometry.clone();
@@ -520,6 +593,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                     around_line: run_node_id == container,
                     sticky_offset,
                     deco: ResolvedDecoration::composition_underline(fill_color),
+                    blank: false,
                     min_x: f64::INFINITY,
                     max_x: f64::NEG_INFINITY,
                     own: None,
