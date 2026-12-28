@@ -691,13 +691,7 @@ fn collect_layout_children_with_wrap(
                 .downcast_element_mut()
                 .unwrap()
                 .special_data = data;
-            if let Some(before) = doc.nodes[container_node_id].before() {
-                out.push(before, doc);
-            }
             out.extend(&tlayout_children, doc);
-            if let Some(after) = doc.nodes[container_node_id].after() {
-                out.push(after, doc);
-            }
         }
 
         // Flow, FlowRoot and TableCell, plus internal table displays (row,
@@ -809,7 +803,7 @@ fn pe_content_text(
     }
 }
 
-fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
+pub(super) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
     let (before_style, after_style, before_node_id, after_node_id) = {
         let node = &doc.nodes[node_id];
 

@@ -422,3 +422,164 @@ fn a_cell_inherits_from_its_row() {
     assert_fresh(&mut doc, "font-size");
     assert_ne!(rects(&doc, ".t, b"), old);
 }
+
+/// The owners of generated content in and around a table
+const OWNERS: [(&str, &str); 7] = [
+    ("", "<div class=r><div title class=c>one</div></div>"),
+    ("", "<div title class=c>one</div>"),
+    ("", ""),
+    (
+        "<div class=r><div title class=c>one</div></div>",
+        "<div title class=c>two</div>",
+    ),
+    ("<div title class=w></div>", "<div title class=w></div>"),
+    ("<div title class=c>one</div>", "text <b title>two</b>"),
+    ("text", " <b title>two</b>"),
+];
+
+#[test]
+fn generated_content_is_wrapped_like_a_child() {
+    for style in [
+        "",
+        "display:block;width:80px;height:20px",
+        "display:table-cell;width:50px",
+        "display:table-row",
+        "display:table-row-group",
+        "display:table-header-group",
+        "display:table-footer-group",
+        "display:table-caption",
+        "display:table;border-spacing:2px",
+        "display:contents",
+        "display:none",
+        "position:absolute",
+        "float:left",
+    ] {
+        for (before, inside) in OWNERS {
+            for owner in ["t", "g", "r", "n"] {
+                for text in ["", "xx"] {
+                    for (first, pseudo) in [(true, "before"), (false, "after")] {
+                        let child = format!("<span style='{style}'>{text}</span>");
+                        let (front, back) = if first { (&*child, "") } else { ("", &*child) };
+                        let page = |attr: &str, front: &str, back: &str| {
+                            let part =
+                                format!("<div {attr} class={owner}>{front}{inside}{back}</div>");
+                            if owner == "t" {
+                                return part.replacen("<div", "<div title", 1);
+                            }
+                            format!("<div title class=t>{before}{part}{before}</div>")
+                        };
+                        let rule = format!("#o::{pseudo} {{ content: '{text}'; {style} }}");
+                        let html = page("id=o", "", "");
+                        same(
+                            &format!("<style>{rule}</style>{html}"),
+                            &format!("<style></style>{}", page("", front, back)),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_content_is_laid_out() {
+    // css-display-3 2.5: "its children and pseudo-elements still generate boxes"
+    for (rule, html) in [
+        ("#t::before", "<div class=t id=t></div>"),
+        ("#t::after", "<table class=t id=t></table>"),
+        (
+            "#x::before",
+            "<div class=t id=t><div class=n id=x></div></div>",
+        ),
+        (
+            "#x::after",
+            "<div class=t id=t><div class=n><div class=n id=x></div></div></div>",
+        ),
+        (
+            "#x::before",
+            "<div class=t id=t><div class=g id=x></div></div>",
+        ),
+        (
+            "#x::after",
+            "<div class=t id=t><div class=r id=x></div></div>",
+        ),
+        (
+            "#x::before",
+            "<table class=t id=t><thead id=x></thead></table>",
+        ),
+        (
+            "#x::after",
+            "<table class=t id=t><tfoot id=x></tfoot></table>",
+        ),
+    ] {
+        let style = "content: ''; display: block; width: 80px; height: 20px";
+        let doc = load(&format!("<style>{rule} {{ {style} }}</style>{html}"));
+        // With the spacing and the border
+        assert_eq!(rects(&doc, "#t"), [[0., 0., 88., 28.]], "{rule} {html}");
+    }
+}
+
+#[test]
+fn changing_generated_content() {
+    let style = "<style>
+        .text::before { content: 'text' } .long::before { content: 'longer text' }
+        .block::before { content: ''; display: block; width: 80px; height: 20px }
+        .wide::before { content: ''; display: block; width: 90px; height: 20px }
+        .cell::after { content: 'cell'; display: table-cell }
+        .row::after { content: 'row'; display: table-row }
+        .both::before { content: 'a' } .both::after { content: 'b' }
+        .none::before { content: 'text'; display: none }
+        .abs::before { content: 'text'; position: absolute }
+        </style>";
+    let classes = [
+        "", "text", "long", "block", "wide", "cell", "row", "both", "none", "abs",
+    ];
+    let displays = [
+        "table",
+        "table-row-group",
+        "table-row",
+        "table-cell",
+        "table-column",
+        "contents",
+        "none",
+        "block",
+    ];
+    let rows = "<div class=g id=g><div class=r id=r><div class=c>cell</div></div></div>";
+    for html in [
+        format!("<div class=t id=t><div class=n id=n>{rows}</div></div>end"),
+        "<div class=t id=t><div class=g id=g><div class=n id=n></div></div><div class=r id=r>\
+         </div></div>end"
+            .to_string(),
+    ] {
+        for target in ["#t", "#g", "#r", "#n"] {
+            let mut doc = load(&format!("{html}{style}"));
+            let target_id = id(&doc, target);
+            let own = doc.get_node(target_id).unwrap();
+            let own = own
+                .attr(blitz_dom::local_name!("class"))
+                .unwrap()
+                .to_string();
+            for from in classes {
+                for to in classes {
+                    for class in [from, to] {
+                        let name = blitz_dom::QualName::new(None, blitz_dom::ns!(), "class".into());
+                        let class = format!("{own} {class}");
+                        doc.mutate().set_attribute(target_id, name, &class);
+                        assert_fresh(&mut doc, &format!("{target} {from} -> {to}"));
+                    }
+                }
+                // The boxes of the content come and go with its owner.
+                for display in displays.into_iter().chain(displays.into_iter().rev()) {
+                    set_style(&mut doc, target_id, &format!("display:{display}"));
+                    if display == "table-column" {
+                        // Its content stays around without boxes.
+                        doc.resolve_at_time_origin();
+                        continue;
+                    }
+                    assert_fresh(&mut doc, &format!("{target} {from} {display}"));
+                }
+                set_style(&mut doc, target_id, "");
+            }
+        }
+    }
+}

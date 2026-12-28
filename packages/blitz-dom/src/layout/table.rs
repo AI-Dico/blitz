@@ -31,8 +31,10 @@ use taffy::{
 
 use crate::layout::LayoutPassState;
 use crate::node::SpecialElementData;
+use crate::traversal::iter_children_and_pseudos;
 use crate::{BaseDocument, Node};
 
+use super::construct::flush_pseudo_elements;
 use super::damage::{CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC};
 use super::resolve_calc_value;
 
@@ -924,6 +926,27 @@ fn has_table_part(doc: &BaseDocument, node: &Node, in_columns: bool) -> bool {
         })
 }
 
+/// Update the generated content of the parts below `node_id` that are no layout children. Box
+/// construction does not visit them.
+fn flush_pseudos_of_parts(doc: &mut BaseDocument, node_id: NodeId) {
+    doc.iter_children_mut(node_id, |id, doc| {
+        match doc.nodes[id].display_style().map(|d| d.inside()) {
+            Some(
+                DisplayInside::TableRowGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+                | DisplayInside::TableRow
+                | DisplayInside::Contents,
+            ) => {
+                flush_pseudo_elements(doc, id);
+                flush_pseudos_of_parts(doc, id);
+            }
+            Some(DisplayInside::None) => flush_pseudo_elements(doc, id),
+            _ => {}
+        }
+    });
+}
+
 pub(crate) fn build_table_context(
     doc: &mut BaseDocument,
     table_root_node_id: NodeId,
@@ -935,6 +958,8 @@ pub(crate) fn build_table_context(
     let mut row = 0u16;
     let mut cursor = ColumnCursor::default();
 
+    flush_pseudos_of_parts(doc, table_root_node_id);
+
     let wm = table_wm(doc, table_root_node_id);
     let quirks = doc.quirks_mode() == crate::QuirksMode::Quirks;
     let collapsed = quirks
@@ -943,6 +968,7 @@ pub(crate) fn build_table_context(
         && !has_table_part(doc, &doc.nodes[table_root_node_id], false);
     let root_node = &mut doc.nodes[table_root_node_id];
 
+    let (before, after) = (root_node.before(), root_node.after());
     let children = std::mem::take(&mut root_node.children);
 
     let Some(stylo_styles) = root_node.primary_styles() else {
@@ -1004,7 +1030,11 @@ pub(crate) fn build_table_context(
         collect_table_cells::<false>
     };
     for order in 0..3 {
-        for child_id in children.iter().copied() {
+        for child_id in before
+            .into_iter()
+            .chain(children.iter().copied())
+            .chain(after)
+        {
             if row_group_order(doc, child_id) != order {
                 // The rows on both sides of a header or footer are not in the same group.
                 cursor.end_row_group(&mut cells, &mut rows);
@@ -1427,7 +1457,9 @@ fn is_internal_table_box(display: Display) -> bool {
 
 /// Whether a `display: contents` node adds rows, cells or other table parts to the table around it
 fn contents_hold_internal_box(doc: &BaseDocument, node: &Node) -> bool {
-    node.children.iter().any(|&id| {
+    let children = node.children.iter().copied();
+    let mut children = children.chain(node.before()).chain(node.after());
+    children.any(|id| {
         let child = &doc.nodes[id];
         child.display_style().is_some_and(|display| {
             if display.inside() == DisplayInside::Contents {
@@ -1481,7 +1513,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
 
     let node = &mut doc.nodes[node_id];
 
-    if !node.is_element() && !is_wrapped {
+    if node.element_data().is_none() {
         return;
     }
 
@@ -1524,8 +1556,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 cursor.end_row_group(cells, rows);
             }
             let first_row = rows.len();
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
-            for child_id in children.iter().copied() {
+            iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
                 collect_table_cells::<VERTICAL_ROWS>(
                     doc,
                     child_id,
@@ -1543,8 +1574,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                     first_cell_border,
                     percent_columns,
                 );
-            }
-            doc.nodes[node_id].children = children;
+            });
             if is_group {
                 cursor.end_row_group(cells, rows);
                 for row in &mut rows[first_row..] {
@@ -1573,8 +1603,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
             });
 
             doc.discard_layout_box(node_id);
-            let children = std::mem::take(&mut doc.nodes[node_id].children);
-            for child_id in children.iter().copied() {
+            iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
                 collect_table_cells::<VERTICAL_ROWS>(
                     doc,
                     child_id,
@@ -1592,8 +1621,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                     first_cell_border,
                     percent_columns,
                 );
-            }
-            doc.nodes[node_id].children = children;
+            });
             cursor.open_row = None;
             cursor.open_cell = None;
         }
