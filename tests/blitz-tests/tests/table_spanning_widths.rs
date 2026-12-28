@@ -34,6 +34,20 @@ fn table_grows_to_fit_content_wider_than_its_width() {
 }
 
 #[test]
+fn shrink_to_fit_block_makes_room_for_a_table_wider_than_its_width() {
+    for style in ["float:left", "width:min-content", "width:max-content"] {
+        let html = format!(
+            r#"<div id="outer" style="{style}">
+                <table id="table" style="width:30px;margin:0 10px" cellpadding="0" cellspacing="0">
+                    <tr><td><div style="width:60px;height:10px"></div></td></tr>
+                </table>
+            </div>"#
+        );
+        assert_eq!(widths(&html, ["#outer", "#table"]), [80.0, 60.0]);
+    }
+}
+
+#[test]
 fn column_that_no_cell_starts_in_takes_no_width() {
     let html = r#"<table id="table" style="width:600px" cellpadding="0" cellspacing="0">
         <tr><td colspan="2">Heading text</td></tr>
