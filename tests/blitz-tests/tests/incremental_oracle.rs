@@ -811,6 +811,58 @@ fn floats_and_clean_blocks() {
     assert_eq!(x(&oracle, "#inline"), 0.0);
 }
 
+/// Negative margins can bring the content of a clean block beside a float that ends above it.
+#[test]
+fn floats_and_clean_blocks_that_reach_up() {
+    let up = [
+        r#"<div style="margin-top: -30px;"></div><p></p>"#,
+        r#"<p style="margin-top: -30px;"></p>"#,
+        r#"<p style="margin-top: -15%;"></p>"#,
+        r#"<p style="margin-top: calc(10px - 20%);"></p>"#,
+        r#"<div style="height: 10px; margin-bottom: -40px;"></div><p></p>"#,
+        r#"<div><div style="padding-top: 1px;"><p style="margin-top: -30px;"></p></div></div>"#,
+    ];
+    for content in up {
+        let mut oracle = Oracle::new(&format!(
+            r#"<style>p {{ margin: 0; height: 10px; overflow: hidden; }}</style>
+            <body style="margin: 0;"><div style="width: 200px;">
+                <div id="float" style="float: left; width: 50px; height: 10px;"></div>
+                <div style="height: 40px;"></div>
+                <div style="padding-top: 1px;">{content}</div>
+            </div></body>"#
+        ));
+        let x = |oracle: &Oracle| layout_of(&oracle.inc, id(&oracle.inc, "p")).unwrap().0;
+        let float = |height| format!("float: left; width: 50px; height: {height}px;");
+        for (step, style, expected) in [
+            ("grow the float", float(30), 50.0),
+            ("remove the float", "display: none;".into(), 0.0),
+            ("add the float", float(30), 50.0),
+            ("shrink the float", float(10), 0.0),
+        ] {
+            let step = format!("{content}: {step}");
+            oracle.step(&step, |doc| set_style(doc, "#float", &style));
+            assert_eq!(x(&oracle), expected, "{step}");
+        }
+    }
+}
+
+/// A float without height has no content beside it, but a cleared box still moves below it.
+#[test]
+fn empty_floats_and_clean_blocks() {
+    let mut oracle = Oracle::new(
+        r#"<body style="margin: 0;"><div style="width: 200px;">
+            <div id="float" style="float: left; width: 50px;"></div>
+            <div><div id="cleared" style="clear: left; margin-top: 20px; height: 10px;"></div></div>
+        </div></body>"#,
+    );
+    oracle.step("remove the float", |doc| {
+        set_style(doc, "#float", "display: none;")
+    });
+    oracle.step("add the float", |doc| {
+        set_style(doc, "#float", "float: left; width: 50px;")
+    });
+}
+
 /// Boxes which are out of flow or hidden move in and out of the anonymous block
 /// of the inline content before them.
 #[test]

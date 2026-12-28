@@ -75,6 +75,9 @@ bitflags! {
         /// Between a `::first-letter` rule's block and the text it styles, both ends included:
         /// the letter's style is cascaded from this node's.
         const ON_FIRST_LETTER_PATH = 1 << 9;
+        /// Negative margins may bring content of the block above its top. Set by layout, for
+        /// blocks that take part in the block formatting context of an ancestor.
+        const CONTENT_MAY_REACH_UP = 1 << 10;
     }
 }
 

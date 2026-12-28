@@ -4,6 +4,8 @@
 //! However, in Blitz, we do a style pass then a layout pass.
 //! This is slower, yes, but happens fast enough that it's not a huge issue.
 
+#[cfg(feature = "floats")]
+use crate::node::NodeFlags;
 use crate::node::{ComputedStyleRef, ImageData, NodeData, SpecialElementData};
 use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
@@ -268,7 +270,9 @@ impl LayoutPassState<'_> {
 
     /// Lay out a box that takes part in the block formatting context of an ancestor. It places its
     /// floats in that context and flows around the ones that are already there, and neither is part
-    /// of the cache key or of the output. So only a box away from floats is cached.
+    /// of the cache key or of the output. So only a box away from floats is cached: below them,
+    /// unless its content may reach up, and not where they still adjoin its top margin, as they
+    /// push down cleared content then even if they have no height.
     #[cfg(feature = "floats")]
     fn cached_layout_in_outer_bfc(
         &mut self,
@@ -278,19 +282,52 @@ impl LayoutPassState<'_> {
     ) -> taffy::LayoutOutput {
         use taffy::CacheTree as _;
 
-        let beside_floats = block_ctx.has_active_floats(0.0);
-        if !beside_floats && let Some(output) = self.cache_get(node_id, &inputs) {
+        let has_floats = block_ctx.has_floats();
+        let beside_floats =
+            block_ctx.has_active_floats(0.0) || block_ctx.has_adjoining_float(taffy::Clear::Both);
+        let reaches_floats = |state: &Self| {
+            let flags = state.nodes[dom_node_id(node_id)].flags;
+            beside_floats || (has_floats && flags.contains(NodeFlags::CONTENT_MAY_REACH_UP))
+        };
+        if !reaches_floats(self)
+            && let Some(output) = self.cache_get(node_id, &inputs)
+        {
             return output;
         }
         let mark = block_ctx.float_mark();
         let output = self.compute_child_layout_internal(node_id, inputs, Some(&mut *block_ctx));
-        if beside_floats || block_ctx.float_mark() != mark {
+        let may_reach_up = self.content_may_reach_up(dom_node_id(node_id));
+        self.nodes[dom_node_id(node_id)]
+            .flags
+            .set(NodeFlags::CONTENT_MAY_REACH_UP, may_reach_up);
+        if reaches_floats(self) || block_ctx.float_mark() != mark {
             // The descendants no longer have the layout that an older entry stands for
             self.cache_clear(node_id);
         } else {
             self.cache_store(node_id, &inputs, output.clone());
         }
         output
+    }
+
+    /// Whether a block that has just been laid out holds a box with a negative margin on its top
+    /// or bottom, at any depth in the same block formatting context. Lines never reach up.
+    #[cfg(feature = "floats")]
+    fn content_may_reach_up(&self, node_id: DomNodeId) -> bool {
+        let node = &self.nodes[node_id];
+        if node.flags.is_inline_root() {
+            return false;
+        }
+        let children = node.layout_children.borrow();
+        children.iter().flatten().any(|&child| {
+            let child = &self.nodes[child];
+            let margin = self.child_layout_style(child).margin();
+            child.flags.contains(NodeFlags::CONTENT_MAY_REACH_UP)
+                || [margin.top, margin.bottom].iter().any(|side| {
+                    let side = side.into_raw();
+                    // The sign of a calc() with percentages depends on the container
+                    side.is_plain_calc() || side.value() < 0.0
+                })
+        })
     }
 
     /// Run the node's layout algorithm, then lay out the out-of-flow (absolute/fixed)
