@@ -240,6 +240,20 @@ fn a_blank_of_no_break_spaces_is_decorated() {
         let body = format!("<div style='white-space: pre'>Name{end}</div>");
         assert_eq!(lines("<!doctype html>", &body), [], "{end}");
     }
+    // A narrow no-break space is not one of the spaces to skip.
+    let narrow = "&#x202F;".repeat(6);
+    let inside = width(&format!("Name<span class=u>{narrow}</span>Name"));
+    assert!(inside > 10);
+    for edge in [
+        "Name<span class=u>NARROW</span>",
+        "<span class=u>NARROW</span>Name",
+    ] {
+        let edge = width(&edge.replace("NARROW", &narrow));
+        assert!(edge.abs_diff(inside) <= 1, "{edge} {inside}");
+    }
+    let text = |end: &str| width(&format!("<span class=u>text{end}</span>"));
+    assert!((text("") + inside).abs_diff(text(&narrow)) <= 1);
+    assert_eq!(text(&format!("{narrow} &nbsp;")), text(&narrow));
     // A line without any text keeps its decoration.
     assert!(width("<div class=u>&nbsp;&nbsp;&nbsp;</div>") > 10);
     assert!(width("<div class=u style='white-space: pre'>   </div>") > 10);
@@ -467,6 +481,12 @@ fn an_inset_is_taken_from_the_ends_of_a_box_not_from_those_of_each_line() {
         same(
             &page(&u(&inset, &format!("{svg}text"))),
             &page(&format!("{svg}{one}")),
+        );
+        // One with a narrow no-break space is.
+        let narrow = "&#x202F;".repeat(6);
+        same(
+            &page(&u(&inset, &format!("text<br>{narrow}"))),
+            &page(&format!("{first}<br>{}", u(&format!("0px {end}"), &narrow))),
         );
         // WPT css/css-text-decor/text-decoration-inset-014.html
         let clone = format!("{inset}; box-decoration-break: clone");

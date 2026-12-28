@@ -259,15 +259,20 @@ fn positioned_clusters<'a>(
         })
 }
 
+/// Whether decorations skip this character at the ends of a line: a space, except for the narrow
+/// no-break space. <https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property>
+fn is_skipped_space(c: char) -> bool {
+    c.is_whitespace() && c != '\u{202f}'
+}
+
 /// The part of a line that decorations cover when there are spaces at its ends, which they
 /// skip, or `None` when they cover all of it, as in a line of spaces only.
-/// <https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property>
 fn extent_without_end_spaces(line: &Line<'_, TextBrush>, text: &str) -> Option<(f64, f64)> {
     let range = line.text_range();
     let line_text = text.get(range.clone())?;
-    let rest = line_text.trim_start();
+    let rest = line_text.trim_start_matches(is_skipped_space);
     let start = range.end - rest.len();
-    let end = start + rest.trim_end().len();
+    let end = start + rest.trim_end_matches(is_skipped_space).len();
     if (start, end) == (range.start, range.end) {
         return None;
     }
@@ -285,7 +290,7 @@ fn collect_ends_of_boxes<'a>(
     doc: &BaseDocument,
     ends: &mut HashMap<NodeId, (usize, usize)>,
 ) {
-    let blank = |c: char| c.is_whitespace() || c == INLINE_BOX_CHAR;
+    let blank = |c: char| is_skipped_space(c) || c == INLINE_BOX_CHAR;
     for (index, line) in lines.enumerate() {
         let mut previous = None;
         for cluster in line.runs().flat_map(|run| run.clusters()) {
