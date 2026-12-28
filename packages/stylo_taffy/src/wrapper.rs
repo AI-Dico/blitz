@@ -313,7 +313,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     }
 
     #[inline]
-    fn min_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+    fn min_size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
         let mut size = self.size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
@@ -322,20 +322,20 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         // The quirks-mode rules give the root and the body a minimum height that no
         // declaration can say, so the layout sets it here (see blitz-dom's `layout::quirks`).
         if let Some(min_height) = self.quirks_min_height {
-            size.height = taffy::LengthPercentageAuto::length(min_height);
+            size.height = taffy::Dimension::length(min_height);
         }
         size
     }
 
     #[inline]
-    fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
+    fn max_size(&self) -> taffy::Size<taffy::Dimension> {
         let position_styles = self.style.get_position();
         let mut size = self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
         });
         if let Some(height) = self.quirks_max_height {
-            size.height = taffy::LengthPercentageAuto::length(height);
+            size.height = taffy::Dimension::length(height);
         }
         size
     }

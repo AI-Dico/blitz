@@ -259,6 +259,10 @@ impl LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
+        // Floats around a multi-column container do not affect it, so it is cached like any other
+        // formatting context. It lays out its content for each measurement.
+        #[cfg(feature = "floats")]
+        let block_ctx = block_ctx.filter(|_| !self.is_multicol_container(node_id));
         #[cfg(feature = "floats")]
         if let Some(block_ctx) = block_ctx {
             return self.cached_layout_in_outer_bfc(node_id, inputs, block_ctx);

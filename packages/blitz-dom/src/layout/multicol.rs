@@ -123,6 +123,13 @@ pub(crate) fn compute_multicol_layout(
         })
         .maybe_apply_aspect_ratio(aspect_ratio)
         .maybe_add(box_sizing_adjustment);
+    let (min_size, max_size) = taffy::own_limits(
+        inputs.sizing_mode,
+        known_dimensions,
+        &style,
+        min_size,
+        max_size,
+    );
     let style_size = if inputs.sizing_mode == SizingMode::InherentSize {
         style
             .size()
@@ -191,6 +198,15 @@ pub(crate) fn compute_multicol_layout(
         vertical_margins_are_collapsible: Line::FALSE,
         ..inputs
     };
+    // The children keep the place that an earlier full layout gave them, as its result may still
+    // be in the cache.
+    let placed_children: Vec<(NodeId, Layout)> = if run_mode == RunMode::ComputeSize {
+        tree.child_ids(node_id)
+            .map(|child_id| (child_id, tree.get_unrounded_layout(child_id)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let mut output = compute_block_layout(tree, node_id, strip_inputs, None);
     let strip_height = output.size.height;
 
@@ -232,6 +248,9 @@ pub(crate) fn compute_multicol_layout(
 
     if run_mode == RunMode::ComputeSize {
         output.oof_candidates.clear();
+        for (child_id, layout) in placed_children {
+            tree.set_unrounded_layout(child_id, &layout);
+        }
         return output;
     }
 

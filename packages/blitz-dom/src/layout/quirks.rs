@@ -8,7 +8,8 @@ use style::values::computed::ColumnSpan;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use stylo_taffy::CopyStyleGetters;
 use taffy::{
-    BoxSizing, CompactLength, CoreStyle, LayoutInput, MaybeMath, MaybeResolve, ResolveOrZero, Size,
+    BoxSizing, CompactLength, CoreStyle, KeywordLimits, LayoutInput, MaybeMath, MaybeResolve,
+    ResolveOrZero, Size,
 };
 
 use super::{LayoutPassState, resolve_calc_value};
@@ -173,6 +174,7 @@ impl LayoutPassState<'_> {
     ) -> taffy::LayoutOutput {
         let id = dom_node_id(node_id);
         let parent_height = inputs.parent_size.height;
+        let given_height = inputs.known_dimensions.height;
         let (basis, mut depends) = self.percentage_basis(id, &mut inputs);
         let inherited = self.quirks_basis;
         // Taffy keys a measured size by the parent's width alone, so the parent's height has
@@ -193,7 +195,7 @@ impl LayoutPassState<'_> {
         let old_min = floor.and_then(|floor| {
             Some(std::mem::replace(
                 self.table_minimum(id)?,
-                taffy::LengthPercentageAuto::length(floor),
+                taffy::Dimension::length(floor),
             ))
         });
         let used = std::mem::take(&mut self.used_quirks_basis);
@@ -244,6 +246,21 @@ impl LayoutPassState<'_> {
             }
         }
         self.quirks_basis = basis;
+        // The parent took this height for an automatic one, so it has not applied keyword limits.
+        if inputs.sizing_mode == taffy::SizingMode::KeywordLimited
+            && given_height.is_none()
+            && inputs.known_dimensions.both_axis_defined()
+        {
+            let style = self.child_layout_style(&self.nodes[id]);
+            let limits = KeywordLimits::new(&style, inputs.parent_size, resolve_calc_value);
+            drop(style);
+            if let Some(limits) = limits {
+                let width = inputs.available_space.width;
+                limits.apply(self, &mut inputs, width, Size::NONE, |state, inputs| {
+                    state.cached_layout(node_id, inputs, None)
+                });
+            }
+        }
         let output = self.cached_layout(node_id, inputs, block_ctx);
         self.quirks_limits = previous;
         self.quirks_basis = inherited;
@@ -259,7 +276,7 @@ impl LayoutPassState<'_> {
         output
     }
 
-    fn table_minimum(&mut self, id: NodeId) -> Option<&mut taffy::LengthPercentageAuto> {
+    fn table_minimum(&mut self, id: NodeId) -> Option<&mut taffy::Dimension> {
         let crate::node::SpecialElementData::TableRoot(ctx) =
             &mut self.nodes[id].element_data_mut()?.special_data
         else {

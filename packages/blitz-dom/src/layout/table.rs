@@ -68,6 +68,9 @@ impl TableTreeWrapper<'_, '_> {
     /// not its min-content width, so a nested table of fixed-width cells still
     /// shrinks to fit its container.
     ///
+    /// Sizing keywords in `min-width` and `max-width` are for the columns' widths as well. For flex
+    /// and grid items they are not supported.
+    ///
     /// A fixed-layout table is at least as wide as the columns that have a width. Its spare
     /// width goes to the others or, if there are none, to all (CSS 2.1 17.5.2.1). Its cells are
     /// not measured.
@@ -77,12 +80,17 @@ impl TableTreeWrapper<'_, '_> {
     /// other than auto and lengths.
     pub(crate) fn auto_layout_style(
         &mut self,
+        id: taffy::NodeId,
         inputs: taffy::LayoutInput,
     ) -> Option<taffy::Style<Atom>> {
         if self.ctx.cells.is_empty() {
             return None;
         }
         let style = &self.ctx.style;
+        let (min_style, max_style) = (style.min_size.width, style.max_size.width);
+        let has_keyword_limits = inputs.known_dimensions.width.is_none()
+            && (min_style.is_sizing_keyword() || max_style.is_sizing_keyword())
+            && !self.is_flex_or_grid_item(id);
         // During intrinsic sizing (min- or max-content), a table without a
         // specified length is as wide as its columns' min- or max-content
         // widths in the table algorithm. Taffy's would differ: a column with a
@@ -162,13 +170,12 @@ impl TableTreeWrapper<'_, '_> {
             .min_size
             .width
             .maybe_resolve(parent_width, resolve_calc_value);
-        let min_width = border_box_width(min_width).unwrap_or(0.0);
+        let mut min_width = border_box_width(min_width).unwrap_or(0.0);
         let max_width = style
             .max_size
             .width
             .maybe_resolve(parent_width, resolve_calc_value);
-        let max_width = border_box_width(max_width).unwrap_or(f32::INFINITY);
-        let limit = |width: f32| width.min(max_width).max(min_width);
+        let mut max_width = border_box_width(max_width).unwrap_or(f32::INFINITY);
         // The table's border-box width if it is known or specified; otherwise
         // (`width: auto`) it is clamped to the columns' content widths below.
         let specified = inputs.known_dimensions.width.or_else(|| {
@@ -179,7 +186,7 @@ impl TableTreeWrapper<'_, '_> {
                 .size
                 .width
                 .maybe_resolve(parent_width, resolve_calc_value);
-            border_box_width(width).map(limit)
+            border_box_width(width)
         });
         if self.ctx.is_fixed && specified.is_none() && columns.contains(&ColumnWidth::Auto) {
             return None;
@@ -302,22 +309,65 @@ impl TableTreeWrapper<'_, '_> {
         // Percentage columns widen a table without a specified width so that each gets its
         // share with its max-content width in it.
         let wanted = percent_max_width(&max, &columns);
+        let content_max = if wanted.is_finite() {
+            wanted
+        } else {
+            max.iter().sum()
+        };
+        if has_keyword_limits {
+            let keyword_width = |limit: taffy::Dimension| {
+                let width = match (limit.tag(), inputs.available_space.width) {
+                    (taffy::CompactLength::MIN_CONTENT_TAG, _) => sum_min,
+                    (taffy::CompactLength::MAX_CONTENT_TAG, _) => content_max,
+                    (taffy::CompactLength::FIT_CONTENT_KEYWORD_TAG, space) => match space {
+                        taffy::AvailableSpace::MinContent => sum_min,
+                        taffy::AvailableSpace::MaxContent => content_max,
+                        taffy::AvailableSpace::Definite(width) => {
+                            (width - extras - gaps).min(content_max).max(sum_min)
+                        }
+                    },
+                    // Without a parent's width, this is for the parent's own content-based width
+                    (taffy::CompactLength::STRETCH_TAG, taffy::AvailableSpace::Definite(width))
+                        if parent_width.is_some() =>
+                    {
+                        width - extras - gaps
+                    }
+                    _ => return None,
+                };
+                Some(width + extras + gaps)
+            };
+            min_width = keyword_width(min_style).unwrap_or(min_width);
+            max_width = keyword_width(max_style).unwrap_or(max_width);
+        }
+        let limit = |width: f32| width.min(max_width).max(min_width);
+        // A width that the parent has fixed is limited already
+        let specified = match inputs.known_dimensions.width {
+            Some(_) => specified,
+            None => specified.map(limit),
+        };
         let mut available = match (specified, intrinsic) {
             (Some(width), _) => width - extras - gaps,
             (None, Some(taffy::AvailableSpace::MinContent)) => sum_min,
-            (None, Some(_)) => {
-                if wanted.is_finite() {
-                    wanted
-                } else {
-                    max.iter().sum()
-                }
-            }
+            (None, Some(_)) => content_max,
             (None, None) => (available_width - extras - gaps).min(wanted).max(sum_min),
         };
         if specified.is_none() {
             available = limit(available + extras + gaps) - extras - gaps;
         }
         let mut style = self.ctx.style.clone();
+        let box_sizing_width = |border_box: f32| match self.ctx.style.box_sizing {
+            taffy::BoxSizing::ContentBox => border_box - extras,
+            taffy::BoxSizing::BorderBox => border_box,
+        };
+        if has_keyword_limits {
+            // The grid limits its size itself
+            style.min_size.width = style_helpers::length(box_sizing_width(min_width).max(0.0));
+            style.max_size.width = if max_width.is_finite() {
+                style_helpers::length(box_sizing_width(max_width).max(0.0))
+            } else {
+                style_helpers::auto()
+            };
+        }
         if available + 0.01 < sum_min {
             // Narrower than its columns' min-content widths: browsers widen
             // the table, over its `width` and `max-width`. A width the parent
@@ -326,11 +376,7 @@ impl TableTreeWrapper<'_, '_> {
                 return None;
             }
             available = sum_min;
-            let border_box = sum_min + gaps + extras;
-            let width = match style.box_sizing {
-                taffy::BoxSizing::ContentBox => border_box - extras,
-                taffy::BoxSizing::BorderBox => border_box,
-            };
+            let width = box_sizing_width(sum_min + gaps + extras);
             style.size.width = style_helpers::length(width);
             style.min_size.width = style_helpers::length(width);
             style.max_size.width = style_helpers::auto();
@@ -345,6 +391,18 @@ impl TableTreeWrapper<'_, '_> {
         );
         style.grid_template_columns = widths.into_iter().map(style_helpers::length).collect();
         Some(style)
+    }
+
+    fn is_flex_or_grid_item(&self, id: taffy::NodeId) -> bool {
+        let table = &self.doc.nodes[crate::dom_node_id(id)];
+        let parent = table.layout_parent.get().map(|id| &self.doc.nodes[id]);
+        !table.layout_style().position().is_out_of_flow()
+            && parent.is_some_and(|parent| {
+                matches!(
+                    parent.taffy_display(),
+                    taffy::Display::Flex | taffy::Display::Grid | taffy::Display::GridLanes
+                )
+            })
     }
 }
 
@@ -1785,15 +1843,63 @@ impl TableTreeWrapper<'_, '_> {
     /// Lay out the grid, with the columns sized by [`Self::auto_layout_style`] for these inputs.
     fn layout_grid(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
         self.style_override = None;
-        self.style_override = self.auto_layout_style(inputs);
+        self.style_override = self.auto_layout_style(id, inputs);
         // A flex container leaves out the size that it knows, but not this one. The automatic
         // minimum size is the height of the rows alone.
         if self.is_measured_by_parent && inputs.available_space.height != AvailableSpace::MinContent
         {
             inputs.sizing_mode = taffy::SizingMode::InherentSize;
         }
+        self.resolve_height_keywords(id, inputs);
         self.make_room_for_rows(id, &mut inputs);
         compute_grid_layout(self, id, inputs)
+    }
+
+    /// Replace the sizing keywords in `min-height` and `max-height`. They are not supported for flex
+    /// and grid items, nor `stretch` for tables with captions.
+    fn resolve_height_keywords(&mut self, id: taffy::NodeId, inputs: LayoutInput) {
+        let style = self.style_override.as_ref().unwrap_or(&self.ctx.style);
+        let limits =
+            style.min_size.height.is_sizing_keyword() || style.max_size.height.is_sizing_keyword();
+        if !limits || self.is_flex_or_grid_item(id) {
+            return;
+        }
+        let is_out_of_flow = self.doc.nodes[crate::dom_node_id(id)]
+            .layout_style()
+            .position()
+            .is_out_of_flow();
+        let edges = |rect: taffy::Rect<taffy::LengthPercentage>| {
+            rect.resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
+                .vertical_axis_sum()
+        };
+        let margin = style
+            .margin
+            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let stretch = match inputs.available_space.height {
+            _ if !self.ctx.captions.is_empty() => None,
+            AvailableSpace::Definite(height) if is_out_of_flow => Some(height),
+            _ => (inputs.parent_size.height).map(|height| height - margin.vertical_axis_sum()),
+        };
+        let adjustment = match style.box_sizing {
+            taffy::BoxSizing::ContentBox => edges(style.padding) + edges(style.border),
+            taffy::BoxSizing::BorderBox => 0.0,
+        };
+        let resolve = |limit: taffy::Dimension| match (limit.tag(), stretch) {
+            (taffy::CompactLength::STRETCH_TAG, Some(height)) => {
+                style_helpers::length((height - adjustment).max(0.0))
+            }
+            (taffy::CompactLength::STRETCH_TAG, None) => style_helpers::auto(),
+            // The height of the rows is the least in any case
+            _ if limit.is_sizing_keyword() => style_helpers::length(0.0),
+            _ => limit,
+        };
+        let (min, max) = (
+            resolve(style.min_size.height),
+            resolve(style.max_size.height),
+        );
+        let mut style = style.clone();
+        (style.min_size.height, style.max_size.height) = (min, max);
+        self.style_override = Some(style);
     }
 
     /// Raise the minimum height of the table to the height of its rows: its `height` and
@@ -2119,8 +2225,7 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
             } else {
                 0.
             };
-            let resolve =
-                |d: taffy::LengthPercentageAuto| d.maybe_resolve(parent.height, resolve_calc_value);
+            let resolve = |d: taffy::Dimension| d.maybe_resolve(parent.height, resolve_calc_value);
             let min = resolve(s.min_size.height).unwrap_or(0.);
             let max = resolve(s.max_size.height).unwrap_or(f32::INFINITY);
             output.size.height = output

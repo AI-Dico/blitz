@@ -9,10 +9,10 @@ use style::values::{
 use stylo_taffy::CopyStyleGetters;
 use taffy::{
     AvailableSpace, AxisStaticPosition, BlockContainerStyle, BlockContext, BlockFormattingContext,
-    BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle, Direction, LayoutInput,
-    LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _, OofCandidate,
-    OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
-    ResolveOrZero as _, RunMode, Size, SizingMode,
+    BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle, Direction, KeywordLimits,
+    LayoutInput, LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _,
+    OofCandidate, OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
+    ResolveOrZero as _, RunMode, Size, SizingMode, own_limits,
 };
 
 #[cfg(feature = "floats")]
@@ -407,7 +407,7 @@ impl LayoutPassState<'_> {
                 let node_max_size = Size::NONE;
                 (node_size, node_min_size, node_max_size, None)
             }
-            SizingMode::InherentSize => {
+            SizingMode::InherentSize | SizingMode::KeywordLimited => {
                 let aspect_ratio = style.aspect_ratio();
                 let style_size = style
                     .size()
@@ -424,9 +424,22 @@ impl LayoutPassState<'_> {
                     .maybe_resolve(parent_size, resolve_calc_value)
                     .maybe_add(box_sizing_adjustment);
 
-                let node_size =
-                    known_dimensions.or(style_size.maybe_clamp(style_min_size, style_max_size));
-                (node_size, style_min_size, style_max_size, aspect_ratio)
+                if inputs.sizing_mode == SizingMode::KeywordLimited {
+                    let (min_size, max_size) = own_limits(
+                        inputs.sizing_mode,
+                        known_dimensions,
+                        &style,
+                        style_min_size,
+                        style_max_size,
+                    );
+                    // A known height is not one that the ratio gives
+                    let aspect_ratio = aspect_ratio.filter(|_| known_dimensions.height.is_none());
+                    (known_dimensions, min_size, max_size, aspect_ratio)
+                } else {
+                    let node_size =
+                        known_dimensions.or(style_size.maybe_clamp(style_min_size, style_max_size));
+                    (node_size, style_min_size, style_max_size, aspect_ratio)
+                }
             }
         };
 
@@ -533,11 +546,20 @@ impl LayoutPassState<'_> {
             .any(|side| side.into_raw().uses_percentage())
     }
 
+    /// Whether the margins or the size of an atomic inline or a float depend on the width of the
+    /// container in a way that does not count for that width
+    fn depends_on_container_width(&self, box_id: u64) -> bool {
+        let style = self.child_layout_style(&self.nodes[NodeId::from_u64(box_id)]);
+        self.has_percentage_margin(box_id)
+            || (KeywordLimits::applies_to(&style)
+                && (style.min_size().width.is_stretch() || style.max_size().width.is_stretch()))
+    }
+
     /// The inputs to measure an atomic inline or a float with, for its part in the intrinsic width
-    /// of the container. If its margins depend on that width then it is laid out again with other
+    /// of the container. If its margins or its size depend on that width then it is laid out again with other
     /// inputs, so only its width is measured: two layouts per level take exponential time.
     fn intrinsic_width_inputs(&self, box_id: u64, child_inputs: LayoutInput) -> LayoutInput {
-        if !self.has_percentage_margin(box_id) {
+        if !self.depends_on_container_width(box_id) {
             return child_inputs;
         }
         LayoutInput {
@@ -545,6 +567,47 @@ impl LayoutPassState<'_> {
             axis: RequestedAxis::Horizontal,
             ..child_inputs
         }
+    }
+
+    /// `inputs`, which are for an atomic inline or a float, with its size limited by the sizing
+    /// keywords in its `min-width`, `max-width`, `min-height` and `max-height`. `child_inputs`
+    /// are those of the pass, and `container_width` is the width of the container if that has been
+    /// computed.
+    fn keyword_limited_inputs(
+        &mut self,
+        box_id: u64,
+        margin: taffy::Rect<f32>,
+        container_width: Option<f32>,
+        child_inputs: &LayoutInput,
+        mut inputs: LayoutInput,
+    ) -> LayoutInput {
+        let style = self.child_layout_style(&self.nodes[NodeId::from_u64(box_id)]);
+        // Tables limit their own width
+        if taffy::BlockItemStyle::is_table(&style) {
+            return inputs;
+        }
+        let limits = KeywordLimits::new(&style, inputs.parent_size, resolve_calc_value);
+        drop(style);
+        if let Some(limits) = limits {
+            let container_size = Size {
+                width: container_width,
+                height: child_inputs.parent_size.height,
+            };
+            let stretch_size = container_size
+                .maybe_sub(margin.sum_axes())
+                .maybe_max(Size::ZERO);
+            let fit_space = subtract_margins(*child_inputs, margin)
+                .available_space
+                .width;
+            limits.apply(
+                self,
+                &mut inputs,
+                fit_space,
+                stretch_size,
+                |state, inputs| state.compute_child_layout(taffy::NodeId::from(box_id), inputs),
+            );
+        }
+        inputs
     }
 
     /// Lay out an atomic inline and set the space it takes on its line. `margin_basis` is what
@@ -590,6 +653,8 @@ impl LayoutPassState<'_> {
             || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
         let box_inputs = inline_box_inputs(style.size().width, margin, child_inputs);
         drop(style);
+        let box_inputs =
+            self.keyword_limited_inputs(ibox.id, margin, margin_basis, &child_inputs, box_inputs);
 
         let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
         ibox.width = (margin.left + margin.right + output.size.width) * scale;
@@ -701,7 +766,7 @@ impl LayoutPassState<'_> {
                 let node_max_size = Size::NONE;
                 (node_size, node_min_size, node_max_size, None)
             }
-            SizingMode::InherentSize => {
+            SizingMode::InherentSize | SizingMode::KeywordLimited => {
                 let aspect_ratio = style.aspect_ratio();
                 let style_size = style
                     .size()
@@ -718,10 +783,39 @@ impl LayoutPassState<'_> {
                     .maybe_resolve(parent_size, resolve_calc_value)
                     .maybe_add(box_sizing_adjustment);
 
-                let node_size =
-                    known_dimensions.or(style_size.maybe_clamp(style_min_size, style_max_size));
-                (node_size, style_min_size, style_max_size, aspect_ratio)
+                if sizing_mode == SizingMode::KeywordLimited {
+                    let (min_size, max_size) = own_limits(
+                        sizing_mode,
+                        known_dimensions,
+                        &style,
+                        style_min_size,
+                        style_max_size,
+                    );
+                    // A known height is not one that the ratio gives
+                    let aspect_ratio = aspect_ratio.filter(|_| known_dimensions.height.is_none());
+                    (known_dimensions, min_size, max_size, aspect_ratio)
+                } else {
+                    let node_size =
+                        known_dimensions.or(style_size.maybe_clamp(style_min_size, style_max_size));
+                    (node_size, style_min_size, style_max_size, aspect_ratio)
+                }
             }
+        };
+
+        // The basis for the percentage heights of the content. The height that keyword limits give the
+        // box is only one if it does not come from the content. Otherwise the specified height is.
+        let percentage_height = if sizing_mode == SizingMode::KeywordLimited {
+            let height = known_dimensions
+                .height
+                .filter(|_| inputs.known_dimensions_are_definite.height)
+                .or(style
+                    .size()
+                    .height
+                    .maybe_resolve(parent_size.height, resolve_calc_value)
+                    .maybe_add(box_sizing_adjustment.height));
+            height.map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0))
+        } else {
+            None
         };
 
         let suppresses_baseline = style.contain().suppresses_baseline();
@@ -789,6 +883,8 @@ impl LayoutPassState<'_> {
                 // Anonymous blocks do not establish the containing block for percentages.
                 height: if self.nodes[node_id].is_anonymous() {
                     parent_size.height
+                } else if sizing_mode == SizingMode::KeywordLimited {
+                    percentage_height
                 } else {
                     available_space.height.into_option()
                 },
@@ -891,10 +987,15 @@ impl LayoutPassState<'_> {
                             };
 
                             let box_inputs = self.intrinsic_width_inputs(ibox.id, child_inputs);
-                            let output = self.compute_child_layout(
-                                taffy::NodeId::from(ibox.id),
+                            let float_inputs = self.keyword_limited_inputs(
+                                ibox.id,
+                                margin,
+                                None,
+                                &box_inputs,
                                 float_box_inputs(size_style, margin, box_inputs),
                             );
+                            let output = self
+                                .compute_child_layout(taffy::NodeId::from(ibox.id), float_inputs);
                             width = width.max(output.size.width + margin.left + margin.right);
                         }
 
@@ -936,10 +1037,15 @@ impl LayoutPassState<'_> {
                             }
 
                             let box_inputs = self.intrinsic_width_inputs(ibox.id, child_inputs);
-                            let output = self.compute_child_layout(
-                                taffy::NodeId::from(ibox.id),
+                            let float_inputs = self.keyword_limited_inputs(
+                                ibox.id,
+                                margin,
+                                None,
+                                &box_inputs,
                                 float_box_inputs(size_style, margin, box_inputs),
                             );
+                            let output = self
+                                .compute_child_layout(taffy::NodeId::from(ibox.id), float_inputs);
                             let box_width = output.size.width + margin.left + margin.right;
 
                             match float {
@@ -1035,7 +1141,7 @@ impl LayoutPassState<'_> {
         percentage_margin_inputs.available_space.width = AvailableSpace::Definite(width.max(0.0));
         for index in 0..inline_box_count {
             inline_layout.layout.edit_inline_box(index, |ibox| {
-                if self.has_percentage_margin(ibox.id) {
+                if self.depends_on_container_width(ibox.id) {
                     self.measure_inline_box(ibox, margin_basis, percentage_margin_inputs, scale);
                 }
             });
@@ -1257,15 +1363,20 @@ impl LayoutPassState<'_> {
                             )
                         };
 
-                        let box_inputs = if self.has_percentage_margin(box_break_data.id) {
+                        let box_inputs = if self.depends_on_container_width(box_break_data.id) {
                             percentage_margin_inputs
                         } else {
                             child_inputs
                         };
-                        let output = self.compute_child_layout(
-                            crate::taffy_node_id(node_id),
+                        let float_inputs = self.keyword_limited_inputs(
+                            box_break_data.id,
+                            margin,
+                            margin_basis,
+                            &box_inputs,
                             float_box_inputs(size_style, margin, box_inputs),
                         );
+                        let output =
+                            self.compute_child_layout(crate::taffy_node_id(node_id), float_inputs);
                         let float_width = output.size.width + margin.left + margin.right;
                         let float = PendingFloat {
                             node_id,
@@ -1497,13 +1608,22 @@ impl LayoutPassState<'_> {
                             container_content_size.map(Some),
                             container_direction,
                         );
-                        let box_inputs = if self.has_percentage_margin(ibox.id) {
+                        let box_inputs = if self.depends_on_container_width(ibox.id) {
                             percentage_margin_inputs
                         } else {
                             child_inputs
                         };
-                        let box_inputs = inline_box_inputs(style.size().width, margin, box_inputs);
+                        let child_inputs = box_inputs;
+                        let box_inputs =
+                            inline_box_inputs(style.size().width, margin, child_inputs);
                         drop(style);
+                        let box_inputs = self.keyword_limited_inputs(
+                            ibox.id,
+                            margin,
+                            margin_basis,
+                            &child_inputs,
+                            box_inputs,
+                        );
 
                         // Re-measure the box to get its border-box size (this hits the layout
                         // cache). The size cannot be recovered from `ibox` dimensions as the
