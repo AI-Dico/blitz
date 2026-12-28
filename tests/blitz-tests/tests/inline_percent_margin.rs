@@ -74,7 +74,9 @@ fn intrinsic_width_is_the_basis_once_it_is_known() {
 #[test]
 fn nested_shrink_to_fit_boxes_are_laid_out_in_reasonable_time() {
     // Two full layouts of a box per level would take 2^30 of them for the innermost one
-    let open = r#"<i style="width:auto;height:auto;margin-right:1%">"#;
-    let html = format!("{}<i id=\"box\"></i>{}", open.repeat(30), "</i>".repeat(30));
-    assert_eq!(harness(&html).layout_rect("#box").width, 20.0);
+    for style in ["", "float:left;"] {
+        let open = format!(r#"<i style="{style}width:auto;height:auto;margin-right:1%"><i></i>"#);
+        let html = format!("{}<i id=\"box\"></i>{}", open.repeat(30), "</i>".repeat(30));
+        assert_eq!(harness(&html).layout_rect("#box").width, 20.0);
+    }
 }

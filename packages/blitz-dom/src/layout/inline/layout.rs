@@ -533,6 +533,20 @@ impl LayoutPassState<'_> {
             .any(|side| side.into_raw().uses_percentage())
     }
 
+    /// The inputs to measure an atomic inline or a float with, for its part in the intrinsic width
+    /// of the container. If its margins depend on that width then it is laid out again with other
+    /// inputs, so only its width is measured: two layouts per level take exponential time.
+    fn intrinsic_width_inputs(&self, box_id: u64, child_inputs: LayoutInput) -> LayoutInput {
+        if !self.has_percentage_margin(box_id) {
+            return child_inputs;
+        }
+        LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            axis: RequestedAxis::Horizontal,
+            ..child_inputs
+        }
+    }
+
     /// Lay out an atomic inline and set the space it takes on its line. `margin_basis` is what
     /// its percentage margins are fractions of.
     fn measure_inline_box(
@@ -817,12 +831,7 @@ impl LayoutPassState<'_> {
         // Percentage margins count as zero in intrinsic widths (css-sizing-3 §5.2.1).
         for index in 0..inline_box_count {
             inline_layout.layout.edit_inline_box(index, |ibox| {
-                let mut box_inputs = child_inputs;
-                if self.has_percentage_margin(ibox.id) {
-                    // Only the width matters until the box is measured again below
-                    box_inputs.run_mode = RunMode::ComputeSize;
-                    box_inputs.axis = RequestedAxis::Horizontal;
-                }
+                let box_inputs = self.intrinsic_width_inputs(ibox.id, child_inputs);
                 self.measure_inline_box(ibox, None, box_inputs, scale)
             });
         }
@@ -881,9 +890,10 @@ impl LayoutPassState<'_> {
                                 )
                             };
 
+                            let box_inputs = self.intrinsic_width_inputs(ibox.id, child_inputs);
                             let output = self.compute_child_layout(
                                 taffy::NodeId::from(ibox.id),
-                                float_box_inputs(size_style, margin, child_inputs),
+                                float_box_inputs(size_style, margin, box_inputs),
                             );
                             width = width.max(output.size.width + margin.left + margin.right);
                         }
@@ -925,9 +935,10 @@ impl LayoutPassState<'_> {
                                 right_band = 0.0;
                             }
 
+                            let box_inputs = self.intrinsic_width_inputs(ibox.id, child_inputs);
                             let output = self.compute_child_layout(
                                 taffy::NodeId::from(ibox.id),
-                                float_box_inputs(size_style, margin, child_inputs),
+                                float_box_inputs(size_style, margin, box_inputs),
                             );
                             let box_width = output.size.width + margin.left + margin.right;
 
