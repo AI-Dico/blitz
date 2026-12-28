@@ -122,6 +122,7 @@ pub struct LayoutPassState<'doc> {
     layout_child: ChildLayout<'doc>,
     quirks_basis: Option<f32>,
     used_quirks_basis: bool,
+    quirks_limits: Option<(DomNodeId, Option<f32>, Option<f32>)>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -169,6 +170,7 @@ impl<'doc> LayoutPassState<'doc> {
             layout_child,
             quirks_basis: None,
             used_quirks_basis: false,
+            quirks_limits: None,
         }
     }
 }
@@ -234,14 +236,17 @@ impl LayoutPassState<'_> {
         &mut self.nodes[dom_node_id(node_id)]
     }
 
-    /// Gives the root or the body the minimum height the quirks-mode rules ask for.
+    /// Only the box currently being laid out needs the root, body or cell overrides.
     pub(super) fn apply_quirks_floor(
         &self,
         dom_id: crate::NodeId,
         style: &mut TaffyStyloStyle<ComputedStyleRef<'_>>,
     ) {
-        if let Some(min_height) = self.quirks_floors.minimum(dom_id) {
-            style.set_quirks_min_height(min_height);
+        if let Some((id, min, max)) = self.quirks_limits
+            && id == dom_id
+        {
+            style.quirks_min_height = min;
+            style.quirks_max_height = max;
         }
     }
 
@@ -304,8 +309,13 @@ impl LayoutPassState<'_> {
         };
         #[cfg(not(feature = "writing-mode"))]
         let mut style = node.layout_style();
-        if node.captioned_table().is_some() {
-            style.flags.insert(stylo_taffy::StyleFlags::TABLE_WRAPPER);
+        if let Some(table) = node.table_context() {
+            if table.collapsed {
+                style.flags.insert(stylo_taffy::StyleFlags::COLLAPSED_TABLE);
+                style.set_quirks_min_height(0.);
+            } else if !table.captions.is_empty() {
+                style.flags.insert(stylo_taffy::StyleFlags::TABLE_WRAPPER);
+            }
         }
         style
     }

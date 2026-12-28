@@ -560,15 +560,7 @@ pub(crate) fn style(
         stylo::LineBreak::Auto | stylo::LineBreak::Strict => parley::LineBreak::Strict,
         stylo::LineBreak::Anywhere => parley::LineBreak::Anywhere,
     };
-    // `word-break: break-word` implies `overflow-wrap: anywhere`
-    let overflow_wrap = match itext_styles.overflow_wrap {
-        _ if itext_styles.word_break == stylo::WordBreak::BreakWord => {
-            parley::OverflowWrap::Anywhere
-        }
-        stylo::OverflowWrap::Normal => parley::OverflowWrap::Normal,
-        stylo::OverflowWrap::BreakWord => parley::OverflowWrap::BreakWord,
-        stylo::OverflowWrap::Anywhere => parley::OverflowWrap::Anywhere,
-    };
+    let overflow_wrap = overflow_wrap(style);
     let text_wrap_mode = text_wrap_mode(itext_styles.text_wrap_mode);
 
     parley::TextStyle {
@@ -642,6 +634,19 @@ pub(crate) fn collapsed_space(text_transform: stylo::TextTransform) -> parley::C
         parley::CollapsedSpace::IdeographicSpace
     } else {
         parley::CollapsedSpace::Space
+    }
+}
+
+pub(crate) fn overflow_wrap(style: &stylo::ComputedValues) -> parley::OverflowWrap {
+    let itext_styles = style.get_inherited_text();
+    // `word-break: break-word` implies `overflow-wrap: anywhere`
+    match itext_styles.overflow_wrap {
+        _ if itext_styles.word_break == stylo::WordBreak::BreakWord => {
+            parley::OverflowWrap::Anywhere
+        }
+        stylo::OverflowWrap::Normal => parley::OverflowWrap::Normal,
+        stylo::OverflowWrap::BreakWord => parley::OverflowWrap::BreakWord,
+        stylo::OverflowWrap::Anywhere => parley::OverflowWrap::Anywhere,
     }
 }
 

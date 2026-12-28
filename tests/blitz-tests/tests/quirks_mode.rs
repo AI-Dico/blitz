@@ -1161,3 +1161,827 @@ fn a_measured_width_follows_the_width_of_a_vertical_parent() {
     );
     assert_eq!(width(&doc), width(&load(&page(200), NoQuirks)));
 }
+
+fn width(doc: &BaseDocument, selector: &str) -> f32 {
+    doc.get_node(id(doc, selector))
+        .unwrap()
+        .final_layout()
+        .size
+        .width
+}
+
+#[test]
+fn lines_without_a_strut() {
+    // §3.4: “the element’s line-height must be ignored for the purpose of calculating
+    // the minimal height of line boxes within the element. This means that the "strut"
+    // is not created.”
+    let page = |content: &str| {
+        format!(
+            "<style>main{{font:16px/60px serif}}i{{line-height:20px}}\
+        b{{display:inline-block;width:1px;height:2px}}img{{width:1px;height:1px}}\
+        .before:before,.after:after{{content:'x';line-height:22px}}\
+        .empty:before{{content:'';border:1px solid;line-height:28px}}\
+        .letter:first-letter{{line-height:26px}}</style><main>{content}</main>"
+        )
+    };
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        let mut doc = load(&page("x"), mode);
+        let main = id(&doc, "main");
+        for (content, expected) in [
+            ("<img>", 1.),
+            ("<b></b>", 2.),
+            ("<i>x</i>", 20.),
+            ("<i>x</i><br><i>x</i>", 40.),
+            ("<br>", 60.),
+            ("<b></b> <br>", 2.),
+            ("<img> <img>", 60.),
+            ("<img>x", 60.),
+            ("x<br><img>", 61.),
+            ("<i style='float:left'>x</i>", 0.),
+            ("<i style='position:absolute'>x</i>", 0.),
+            ("<i style='float:left'>x</i><img>", 1.),
+            ("<i style='position:absolute'>x</i><img>", 1.),
+            ("<span class=before></span>", 22.),
+            ("<span class=after></span>", 22.),
+            ("<span class=empty></span>", 28.),
+            ("<div class=letter>x</div>", 26.),
+            ("<li style='list-style-position:inside'><b></b></li>", 60.),
+            ("<li><br><b></b></li>", 120.),
+        ] {
+            doc.mutate().set_inner_html(main, content);
+            doc.resolve_at_time_origin();
+            let h = height(&doc, "main");
+            assert_eq!(
+                h,
+                height(&load(&page(content), mode), "main"),
+                "{mode:?} {content}"
+            );
+            if mode != NoQuirks {
+                assert_eq!(h, expected, "{mode:?} {content}");
+            } else if content == "<img>" {
+                assert_eq!(h, 60.);
+            }
+        }
+    }
+}
+
+fn inline_data<'a>(doc: &'a BaseDocument, selector: &str) -> &'a blitz_dom::node::TextLayout {
+    doc.get_node(id(doc, selector))
+        .unwrap()
+        .element_data()
+        .unwrap()
+        .inline_layout_data
+        .as_deref()
+        .unwrap()
+}
+
+#[test]
+fn text_without_a_matching_font() {
+    // §3.3: text that survives collapsing counts even if shaping finds no font.
+    let page = |mode, display| {
+        let mut cfg = config(Some(mode), 220);
+        // build_single_font_ctx maps the font to every common generic. Register
+        // just the marker font, as a host without system fonts can do.
+        let mut fonts = blitz_dom::build_font_ctx([]);
+        assert!(
+            !fonts
+                .collection
+                .register_fonts(blitz_dom::BULLET_FONT.to_vec().into(), None)
+                .is_empty()
+        );
+        cfg.font_ctx = Some(fonts);
+        let mut doc = HtmlDocument::from_html(
+            &format!(
+                "<details open><summary>1</summary><p id=p style='display:{display}'>4</p>\
+                 <p id=s><span>4</span></p><p id=i><img width=1 height=1></p><p id=e> </p></details>"
+            ),
+            cfg,
+        );
+        doc.resolve_at_time_origin();
+        doc
+    };
+    let expected = height(&page(NoQuirks, "block"), "#p");
+    assert!(expected > 0.);
+    for mode in [Quirks, LimitedQuirks] {
+        let fresh = page(mode, "block");
+        let mut doc = page(mode, "none");
+        attr(&mut doc, "#p", "style", "display:block");
+        assert_eq!(height(&doc, "#p"), height(&fresh, "#p"));
+        for selector in ["#p", "#s"] {
+            let data = inline_data(&doc, selector);
+            assert_eq!(data.text, "4");
+            assert!(data.layout.lines().all(|l| l.runs().next().is_none()));
+            assert_eq!(height(&doc, selector), expected, "{mode:?} {selector}");
+        }
+        assert!(height(&doc, "#i") < expected);
+        assert_eq!(height(&doc, "#e"), 0.);
+    }
+}
+
+#[test]
+fn aligned_inline_subtree() {
+    use anyrender::{Scene, recording::RenderCommand};
+    // §3.3 leaves the alignment of text and child boxes within a span alone.
+    for align in [
+        "top",
+        "bottom",
+        "text-top",
+        "text-bottom",
+        "middle",
+        "sub",
+        "super",
+        "5px",
+    ] {
+        // For parent-relative alignment give the parent its own text. Otherwise
+        // the standards-mode strut adds its leading even below text-bottom.
+        let sibling = if matches!(align, "top" | "bottom") {
+            ""
+        } else {
+            "y"
+        };
+        let page = format!(
+            "<style>main{{font:16px/20px serif}}span{{vertical-align:{align}}}b{{font-weight:normal}}</style>\
+            <main><span>x<img width=10 height=60></span>{sibling}</main>\
+            <main><span>a<b>b</b><i style='display:contents'>c</i></span></main>"
+        );
+        let normal = load(&page, NoQuirks);
+        for mode in [Quirks, LimitedQuirks] {
+            let mut doc = load(&page, mode);
+            let mut scene = Scene::new();
+            blitz_paint::paint_scene(&mut scene, &mut *doc, 1.0, 600, 220, 0, 0);
+            let mut text = Vec::new();
+            for command in &scene.commands {
+                if let RenderCommand::GlyphRun(run) = command
+                    && let Some(glyph) = run.glyphs.first()
+                {
+                    text.push(run.transform.as_coeffs()[5] as f32 + glyph.y);
+                }
+            }
+            let img = doc.get_node(id(&doc, "img")).unwrap();
+            let reference = normal.get_node(id(&normal, "img")).unwrap();
+            assert_eq!(
+                img.final_layout().location.y,
+                reference.final_layout().location.y,
+                "{mode:?} {align}"
+            );
+            assert_eq!(
+                img.absolute_position(0., 0.).y + 60.,
+                text[0],
+                "{mode:?} {align}"
+            );
+            let nested = &text[1 + sibling.len()..];
+            assert!(
+                nested.len() >= 2 && nested.iter().all(|y| *y == nested[0]),
+                "{mode:?} {align} {nested:?}"
+            );
+            assert_eq!(
+                height(&doc, "main"),
+                height(&normal, "main"),
+                "{mode:?} {align}"
+            );
+        }
+    }
+}
+
+#[test]
+fn text_only_spans_need_one_style() {
+    let page = format!("<body>{}", "<a href=#>x</a><br>".repeat(33_000));
+    for mode in [NoQuirks, LimitedQuirks, Quirks] {
+        assert!(height(&load(&page, mode), "body") > 33_000.);
+        let doc = load(
+            "<main><span style='vertical-align:top'><i style='vertical-align:bottom'>x</i></span></main>",
+            mode,
+        );
+        let data = inline_data(&doc, "main");
+        assert_eq!(data.layout.styles().len(), 3);
+        assert!(data.layout.first_baseline().unwrap().is_finite());
+    }
+}
+
+#[test]
+fn decorated_empty_boxes_preserve_breaks() {
+    // §3.3 changes a box only “for the purpose of line height calculation”.
+    let page = "<style>main{display:inline-block;font:16px/20px serif}i{padding-left:16px}</style>\
+        <main id=a>a <i></i> b</main><br><main id=b><i></i> b</main><br>\
+        <main id=c style='width:min-content'>aaa <i></i>bbb</main><br>\
+        <main id=d>Menu <i></i></main><br><main id=e>Menu <i style='padding-left:10%'></i> item</main><br>\
+        <main id=f><img width=1 height=1><i></i></main><br><main id=g>a<br><i></i> b</main><br>\
+        <main id=h style='width:min-content'>x<i></i>y</main><br>\
+        <main id=j style='width:min-content;white-space:pre-wrap'>aaa <i></i>bbb</main>";
+    let measure = |doc: &BaseDocument, selector| {
+        (
+            width(doc, selector),
+            inline_data(doc, selector).layout.len(),
+        )
+    };
+    let normal = load(page, NoQuirks);
+    assert_eq!(measure(&normal, "#c").1, 2);
+    for mode in [Quirks, LimitedQuirks] {
+        let doc = load(page, mode);
+        for selector in ["#a", "#b", "#c", "#d", "#e", "#f", "#g", "#h", "#j"] {
+            assert_eq!(
+                measure(&doc, selector),
+                measure(&normal, selector),
+                "{mode:?} {selector}"
+            );
+        }
+        assert_eq!(height(&doc, "#f"), 20.);
+    }
+}
+
+#[test]
+fn decorated_empty_box_selection() {
+    for mode in [Quirks, LimitedQuirks] {
+        let mut doc = load(
+            "<main style='display:inline-block;font:16px/20px serif'>a <i style='padding-left:1px'></i> b</main>",
+            mode,
+        );
+        let root = id(&doc, "main");
+        let node = doc.get_node(root).unwrap();
+        let data = inline_data(&doc, "main");
+        let end = data.text.len();
+        let source = |i: usize| node.children[i].as_u64();
+        assert_eq!(data.offset_map.layout_offset(source(0), 1), Some(end - 2));
+        assert_eq!(data.offset_map.layout_offset(source(0), 2), Some(end - 1));
+        assert_eq!(data.offset_map.layout_range(source(1)), None);
+        assert_eq!(data.offset_map.layout_offset(source(2), 1), Some(end - 1));
+        assert_eq!(
+            data.offset_map
+                .source_position(end - 2, blitz_dom::node::Affinity::Downstream),
+            Some((source(0), 1))
+        );
+        assert_eq!(
+            data.offset_map
+                .source_position(end - 1, blitz_dom::node::Affinity::Upstream),
+            Some((source(0), 2))
+        );
+        let pos = node.absolute_position(0., 0.);
+        assert_eq!(
+            doc.find_text_position(pos.x + 1., pos.y + 10.),
+            Some((root, 0))
+        );
+        assert_eq!(
+            doc.find_text_position(pos.x + width(&doc, "main") - 1., pos.y + 10.),
+            Some((root, end))
+        );
+        doc.set_text_selection(root, 0, root, end);
+        assert_eq!(doc.get_selected_text().as_deref(), Some("a b"));
+    }
+}
+
+#[test]
+fn collapsed_inline_content() {
+    // §3.3: “It either contains no text or it contains only collapsed whitespace.”
+    // “the border-right-width, border-left-width, padding-right and padding-left
+    // properties have a used value of zero and the box has a horizontal writing mode.”
+    let page = |css: &str, text: &str| {
+        format!(
+            "<style>main{{font:16px/20px serif}}span{{line-height:80px;{css}}}i{{line-height:24px}}</style><main><span>{text}</span></main>"
+        )
+    };
+    for mode in [Quirks, LimitedQuirks] {
+        for (css, text, expected) in [
+            ("", " <i>x</i> ", 24.),
+            ("padding-top:3px", "<i>x</i>", 24.),
+            ("border-left:5px hidden", "<i>x</i>", 24.),
+            ("border-right:1px solid", "<i>x</i>", 80.),
+            ("padding-left:1px", "", 80.),
+            ("padding-right:10%", "", 80.),
+            ("white-space:pre", " ", 80.),
+            ("white-space:pre-line", "\n", 80.),
+            ("", "<i>x</i> <i>y</i>", 80.),
+            ("", "<i><img width=1 height=1></i> ", 1.),
+        ] {
+            let mut doc = load(&page(css, "x"), mode);
+            let span = id(&doc, "span");
+            doc.mutate().set_inner_html(span, text);
+            doc.resolve_at_time_origin();
+            let h = height(&doc, "main");
+            assert_eq!(
+                h,
+                height(&load(&page(css, text), mode), "main"),
+                "{css} {text:?}"
+            );
+            assert_eq!(h, expected, "{mode:?} {css} {text:?}");
+        }
+    }
+}
+
+#[test]
+fn line_alignment_and_text_ownership() {
+    for mode in [Quirks, LimitedQuirks] {
+        let doc = load(
+            "<style>main{font:30px/90px serif}span{font:12px/18px serif;vertical-align:super}</style>\
+            <main id=a>x<span>y</span></main><main id=b><span>y</span></main>\
+            <main id=c><img id=base width=1 height=1><img id=up style='vertical-align:super' width=1 height=1></main>\
+            <main id=d style='width:32px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis'>abcdefghijk</main>",
+            mode,
+        );
+        assert_eq!(height(&doc, "#b"), 18.);
+        let main = id(&doc, "#a");
+        let layout = doc
+            .get_node(main)
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        let line = layout.layout.get(0).unwrap();
+        let ids: Vec<_> = line
+            .runs()
+            .flat_map(|r| r.clusters().map(|c| c.style().brush.id))
+            .collect();
+        assert_eq!(ids, [main, id(&doc, "#a span")]);
+        assert_eq!(layout.text, "xy");
+        assert!(line.metrics().baseline.is_finite());
+        let source = |selector| doc.get_node(id(&doc, selector)).unwrap().children[0].as_u64();
+        assert_eq!(
+            layout.offset_map.layout_range(source("#a")),
+            Some((0..1).into())
+        );
+        assert_eq!(
+            layout.offset_map.layout_range(source("#a span")),
+            Some((1..2).into())
+        );
+        let y = |selector| {
+            doc.get_node(id(&doc, selector))
+                .unwrap()
+                .final_layout()
+                .location
+                .y
+        };
+        assert_eq!(y("#base") - y("#up"), 10.);
+        let clipped = doc
+            .get_node(id(&doc, "#d"))
+            .unwrap()
+            .element_data()
+            .unwrap()
+            .inline_layout_data
+            .as_ref()
+            .unwrap();
+        assert!(clipped.text_overflow.is_some());
+        assert_eq!(clipped.layout.styles()[0].brush.id, id(&doc, "#d"));
+    }
+}
+
+const SMALL_TABLE: &str = "<style>table{border-spacing:0;width:25px}td,th{padding:0}img,b{display:inline-block;width:20px;height:2px}</style>";
+
+#[test]
+fn cell_image_minimum() {
+    // §3.8: “if cell has a computed value of the width property that is auto, img elements
+    // that are inline-level replaced elements in that inline formatting context must
+    // not have a soft wrap opportunity before or after them.”
+    let page = |css: &str, content: &str| {
+        format!("{SMALL_TABLE}<table><tr><td style='{css}'>{content}</table>")
+    };
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        assert_eq!(
+            width(&load(&page("", "<img><img><img>"), mode), "table"),
+            if mode == Quirks { 60. } else { 25. }
+        );
+        let pair = "<span><img><img></span>";
+        let mut doc = load(&page("", pair), mode);
+        assert_eq!(
+            width(&doc, "table"),
+            if mode == Quirks { 40. } else { 25. },
+            "{mode:?}"
+        );
+        for css in ["width:0", "width:25px", "width:auto"] {
+            attr(&mut doc, "td", "style", css);
+            assert_eq!(
+                width(&doc, "table"),
+                if mode == Quirks && css == "width:auto" {
+                    40.
+                } else {
+                    25.
+                }
+            );
+            assert_eq!(
+                width(&doc, "table"),
+                width(&load(&page(css, pair), mode), "table"),
+                "{mode:?} {css}"
+            );
+        }
+        for content in [
+            "<div><img><img></div>",
+            "<span style='display:inline-block'><img><img></span>",
+            "<b></b><b></b>",
+            "<img><br><img>",
+            // The space's own break opportunity survives §3.8.
+            "<img> <img> <img>",
+            "i <img>",
+            "<img> i",
+            "<img><img style='position:absolute'>",
+        ] {
+            assert_eq!(
+                width(&load(&page("", content), mode), "table"),
+                25.,
+                "{mode:?} {content}"
+            );
+        }
+    }
+}
+
+#[test]
+fn nowrap_sets_a_cell_floor() {
+    // §3.9: “the bigger value of cell’s computed value of the width property and the
+    // outer min-content width of a table cell.”
+    // WPT quirks/table-cell-nowrap-minimum-width-calculation.html compares a padded
+    // width:10px cell with a padded cell holding a 10px image. The floor is outer.
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        for (tag, css, expected, normal) in [
+            ("td", "padding:4px", 78., 25.),
+            ("th", "padding:4px;box-sizing:border-box", 70., 25.),
+            ("td", "width:0", 25., 25.),
+            ("td", "width:50%", 25., 25.),
+            ("td", "width:70px;max-width:40px", 70., 25.),
+            ("td", "width:70px;min-width:90px", 90., 90.),
+        ] {
+            let page = |nowrap: &str| {
+                format!(
+                    "{SMALL_TABLE}<table><tr><{tag} {nowrap} colspan=2 style='width:70px;white-space:normal;{css}'></{tag}><tr><td><td></table>"
+                )
+            };
+            let mut doc = load(&page(""), mode);
+            attr(&mut doc, tag, "nowrap", "");
+            assert_eq!(
+                width(&doc, "table"),
+                width(&load(&page("nowrap"), mode), "table")
+            );
+            assert_eq!(
+                width(&doc, "table"),
+                if mode == Quirks { expected } else { normal },
+                "{mode:?} {css}"
+            );
+            let cell = id(&doc, tag);
+            doc.mutate()
+                .clear_attribute(cell, QualName::new(None, ns!(), local_name!("nowrap")));
+            doc.resolve_at_time_origin();
+            assert_eq!(width(&doc, "table"), width(&load(&page(""), mode), "table"));
+        }
+    }
+    for (css, expected) in [
+        ("", 70.),
+        ("table-layout:fixed", 25.),
+        ("border-collapse:collapse", 70.),
+    ] {
+        let page = format!("{SMALL_TABLE}<table style='{css}'><tr><td nowrap width=70></table>");
+        assert_eq!(width(&load(&page, Quirks), "table"), expected, "{css}");
+    }
+    let border_box = format!(
+        "{SMALL_TABLE}<table style='border-collapse:collapse'><tr><td nowrap style='box-sizing:border-box;width:70px;border:2px solid;padding:4px'></table>"
+    );
+    assert_eq!(width(&load(&border_box, Quirks), "table"), 70.);
+    let page = |body| {
+        format!(
+            "{SMALL_TABLE}<table style='border-collapse:collapse'><tr><td nowrap style='width:70px;border:2px solid;padding:4px'>{body}</table>"
+        )
+    };
+    let mut doc = load(&page(""), Quirks);
+    assert_eq!(width(&doc, "table"), 82.);
+    let cell = id(&doc, "td");
+    let body = "<img style='width:100px'>";
+    doc.mutate().set_inner_html(cell, body);
+    doc.resolve_at_time_origin();
+    assert_eq!(
+        width(&doc, "table"),
+        width(&load(&page(body), Quirks), "table")
+    );
+    assert!(width(&doc, "table") >= 112.);
+}
+
+#[test]
+fn collapsing_table_uses_box_children() {
+    // §3.10: “must have a used value of the height property of 0 and a used value of the
+    // border-style property of none.”
+    let page = |inside: &str| {
+        format!(
+            "<style>main{{display:table;box-sizing:border-box;height:60px;border:4px solid}}section{{display:contents}}</style><main>{inside}</main>"
+        )
+    };
+    let limited = |display| {
+        format!(
+            "<main style='display:table;min-height:60px'><div style='display:{display}'></div></main>"
+        )
+    };
+    let mut table = load(&limited("none"), Quirks);
+    assert_eq!(height(&table, "main"), 0.);
+    for display in ["table-row", "none"] {
+        attr(&mut table, "div", "style", &format!("display:{display}"));
+        assert_eq!(
+            height(&table, "main"),
+            height(&load(&limited(display), Quirks), "main")
+        );
+    }
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        let mut doc = load(&page(""), mode);
+        let main = id(&doc, "main");
+        for (inside, empty) in [
+            ("<div style='display:table-row'></div>", false),
+            ("", true),
+            (
+                "<section><div style='display:table-header-group'></div></section>",
+                false,
+            ),
+            ("<div style='display:table-caption'></div>", false),
+            // §3.10 requires a column group that “itself has a child table-column box”.
+            ("<div style='display:table-column'></div>", true),
+            ("<div style='display:table-column-group'></div>", true),
+            (
+                "<div style='display:table-column-group'><i style='display:table-column'></i></div>",
+                false,
+            ),
+            ("<div style='display:none'></div>", true),
+            ("<div style='position:absolute'></div>", true),
+            ("&nbsp;", false),
+        ] {
+            doc.mutate().set_inner_html(main, inside);
+            doc.resolve_at_time_origin();
+            assert_eq!(
+                height(&doc, "main"),
+                height(&load(&page(inside), mode), "main"),
+                "{inside}"
+            );
+            let collapse = empty && mode == Quirks;
+            assert_eq!(
+                height(&doc, "main"),
+                if collapse { 0. } else { 60. },
+                "{mode:?} {inside}"
+            );
+            assert_eq!(
+                doc.get_node(main).unwrap().final_layout().border.left,
+                if collapse { 0. } else { 4. }
+            );
+        }
+    }
+}
+
+#[test]
+fn cell_height_not_width_is_border_box() {
+    // §3.13: “must act as they have used value of the box-sizing property of border-box,
+    // but only for the purpose of the height, min-height and max-height properties.”
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        let page = |css: &str| {
+            format!(
+                "<style>main{{display:table;border-spacing:0}}section{{display:table-row}}div{{display:table-cell;box-sizing:content-box;width:50px;padding:5px;border:2px solid}}</style><main><section><div style='{css}'></div></section></main>"
+            )
+        };
+        let mut doc = load(&page(""), mode);
+        for css in [
+            "height:40px",
+            "min-height:40px",
+            "height:80px;max-height:40px",
+        ] {
+            attr(&mut doc, "div", "style", css);
+            assert_eq!(
+                height(&doc, "main"),
+                height(&load(&page(css), mode), "main"),
+                "{css}"
+            );
+            assert_eq!(
+                height(&doc, "main"),
+                if mode == Quirks { 40. } else { 54. },
+                "{mode:?} {css}"
+            );
+            assert_eq!(width(&doc, "main"), 64.);
+            assert_eq!(
+                doc.resolved_style_value(id(&doc, "div"), "box-sizing"),
+                "content-box"
+            );
+            assert_eq!(
+                doc.get_node(id(&doc, "div"))
+                    .unwrap()
+                    .primary_styles()
+                    .unwrap()
+                    .clone_box_sizing(),
+                style::computed_values::box_sizing::T::ContentBox
+            );
+        }
+    }
+}
+
+#[test]
+fn used_inline_edges_and_contents() {
+    // §3.3 says “have a used value of zero”, not a computed value of zero.
+    let page = |width: u32, edge: &str| {
+        format!(
+            "<main style='width:{width}px;line-height:60px'><span style='{edge}'><img width=1 height=1></span></main>"
+        )
+    };
+    for mode in [Quirks, LimitedQuirks] {
+        let mut doc = load(&page(200, ""), mode);
+        for (w, edge, h) in [
+            (200, "padding-left:1px", 60.),
+            (200, "border-left:0 solid", 1.),
+            (200, "padding-right:calc(50% - 80px)", 60.),
+            (100, "padding-right:calc(50% - 80px)", 1.),
+        ] {
+            attr(&mut doc, "span", "style", edge);
+            attr(
+                &mut doc,
+                "main",
+                "style",
+                &format!("width:{w}px;line-height:60px"),
+            );
+            assert_eq!(
+                height(&doc, "main"),
+                height(&load(&page(w, edge), mode), "main"),
+                "{w} {edge}"
+            );
+            assert_eq!(height(&doc, "main"), h, "{w} {edge}");
+        }
+        let mixed = |edge| {
+            format!(
+                "<main style='line-height:60px'><section></section><span style='{edge}'><img width=1 height=1></span></main>"
+            )
+        };
+        let mut wrapper = load(&mixed(""), mode);
+        attr(&mut wrapper, "span", "style", "padding-right:2px");
+        assert_eq!(
+            height(&wrapper, "main"),
+            height(&load(&mixed("padding-right:2px"), mode), "main")
+        );
+        assert_eq!(height(&wrapper, "main"), 60.);
+        attr(&mut doc, "span", "style", "display:contents");
+        let span = id(&doc, "span");
+        doc.mutate().set_inner_html(span, "x");
+        doc.resolve_at_time_origin();
+        assert_eq!(height(&doc, "main"), 60.);
+    }
+}
+
+#[test]
+fn image_breaks_are_intrinsic_only() {
+    // §3.8: “for the purpose of calculating the min-content width of an inline formatting context”.
+    let text_and_image = |white_space| {
+        let page = format!(
+            "{SMALL_TABLE}<table><tr><td style='white-space:{white_space}'>word<img>word</table>"
+        );
+        width(&load(&page, Quirks), "table")
+    };
+    assert_eq!(text_and_image("normal"), text_and_image("nowrap"));
+    let doc = load(
+        &format!("{SMALL_TABLE}<table><tr><td><img><wbr><img><img id=third><img id=last></table>"),
+        Quirks,
+    );
+    assert_eq!(width(&doc, "table"), 60.);
+    let pos = |selector| {
+        doc.get_node(id(&doc, selector))
+            .unwrap()
+            .final_layout()
+            .location
+    };
+    assert_eq!(pos("#third").x, 40.);
+    assert_eq!(pos("#last").x, 0.);
+    let content = doc
+        .get_node(id(&doc, "td"))
+        .unwrap()
+        .element_data()
+        .unwrap()
+        .inline_layout_data
+        .as_ref()
+        .unwrap();
+    assert_eq!(content.text, "\u{fffc}".repeat(4));
+    let doc = load(
+        &format!("{SMALL_TABLE}<table><tr><td><b></b><img><b></b><b></b></table>"),
+        Quirks,
+    );
+    assert_eq!(width(&doc, "table"), 60.);
+    let doc = load(
+        &format!(
+            "{SMALL_TABLE}<table><tr><td><canvas width=20 height=2></canvas><canvas width=20 height=2></canvas></table>"
+        ),
+        Quirks,
+    );
+    assert_eq!(width(&doc, "table"), 25.);
+}
+
+#[test]
+fn host_selected_mode_reaches_lines_and_cells() {
+    // The host can change mode until the first element is created.
+    let html = "<main style='line-height:60px'><img width=1 height=1></main><table style='height:80px;border:3px solid'></table>";
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        let mut doc = BaseDocument::new(config(Some(Quirks), 220));
+        assert!(doc.set_quirks_mode(NoQuirks));
+        assert!(doc.set_quirks_mode(mode));
+        DocumentHtmlParser::parse_markup_into_mutator(&mut doc.mutate(), html);
+        doc.resolve_at_time_origin();
+        let fresh = load(html, mode);
+        for tag in ["main", "table"] {
+            assert_eq!(height(&doc, tag), height(&fresh, tag));
+        }
+        assert_eq!(
+            height(&doc, "main"),
+            if mode == NoQuirks { 60. } else { 1. }
+        );
+        if mode == Quirks {
+            assert_eq!(height(&doc, "table"), 0.);
+        }
+    }
+}
+
+#[test]
+fn vertical_line_edges_and_cell_height() {
+    // §3.3: “The border-top-width, border-bottom-width, padding-top and padding-bottom
+    // properties have a used value of zero and the box has a vertical writing mode”.
+    for mode in [Quirks, LimitedQuirks] {
+        let doc = load(
+            "<style>body{writing-mode:vertical-rl}main{line-height:60px}table{border-spacing:0}td{width:40px;height:50px;padding:5px;box-sizing:content-box}</style>\
+            <main id=a><span style='padding-top:1px'><img width=1 height=1></span></main>\
+            <main id=b><span style='padding-left:1px'><img width=1 height=1></span></main>\
+            <table><tr><td></td></tr></table>",
+            mode,
+        );
+        let vertical =
+            taffy::CoreStyle::size(&doc.get_node(id(&doc, "td")).unwrap().layout_style())
+                .width
+                .value()
+                == 50.;
+        if vertical && mode == Quirks {
+            let page = |w| {
+                format!(
+                    "<style>body{{writing-mode:vertical-rl}}table{{border-spacing:0}}tr{{height:20px}}td{{padding:0}}</style><table><tr style='width:{w}px'><td></table>"
+                )
+            };
+            let mut rows = load(&page(30), mode);
+            attr(&mut rows, "tr", "style", "width:80px");
+            assert_eq!(
+                width(&rows, "table"),
+                width(&load(&page(80), mode), "table")
+            );
+            assert_eq!(width(&rows, "table"), 80.);
+        }
+        if vertical {
+            assert_eq!(width(&doc, "#a"), 60.);
+            assert_eq!(width(&doc, "#b"), 1.);
+            assert_eq!(width(&doc, "table"), if mode == Quirks { 40. } else { 50. });
+            assert_eq!(height(&doc, "table"), 60.);
+        } else {
+            assert_eq!(height(&doc, "#a"), 1.);
+            assert_eq!(height(&doc, "#b"), 60.);
+        }
+    }
+}
+
+#[test]
+fn auto_cell_height_with_limits() {
+    // §3.13: “elements that have a computed value of the display property of table-cell”.
+    for container in ["block", "table"] {
+        let page = |css| {
+            format!(
+                "<main style='display:{container};border-spacing:0'><div style='display:table-cell;box-sizing:content-box;padding:5px;{css}'><section style='height:80px'></section></div></main>"
+            )
+        };
+        let mut doc = load(&page(""), Quirks);
+        for css in ["height:30px", "max-height:30px", "min-height:100px"] {
+            attr(
+                &mut doc,
+                "div",
+                "style",
+                &format!("display:table-cell;box-sizing:content-box;padding:5px;{css}"),
+            );
+            let fresh = load(&page(css), Quirks);
+            assert_eq!(
+                height(&doc, "div"),
+                height(&fresh, "div"),
+                "{container} {css}"
+            );
+            assert_eq!(
+                height(&doc, "div"),
+                if css.starts_with("min") { 100. } else { 30. },
+                "{container} {css}"
+            );
+        }
+    }
+}
+
+#[test]
+fn constrained_cell_and_row_share_block_size() {
+    // §3.13: “but only for the purpose of the height, min-height and max-height properties.”
+    let page = |css| {
+        format!(
+            "<style>table{{height:100px;border-spacing:0}}td{{padding:5px;box-sizing:content-box}}</style><table><tr><td id=a style='{css}'><div></div><tr><td id=b></table>"
+        )
+    };
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        let limits = load(
+            "<table style='border-spacing:0;width:20px'><tr><td style='height:30px;min-width:50px;box-sizing:content-box;padding:5px;border:2px solid'></table>",
+            mode,
+        );
+        assert_eq!(width(&limits, "table"), 64.);
+        let mut doc = load(&page(""), mode);
+        for css in ["height:30px", "height:20px", "height:auto"] {
+            attr(&mut doc, "#a", "style", css);
+            let fresh = load(&page(css), mode);
+            for selector in ["#a", "#b"] {
+                assert_eq!(height(&doc, selector), height(&fresh, selector), "{css}");
+            }
+            if css == "height:30px" {
+                let expected = if mode == Quirks { 30. } else { 40. };
+                assert_eq!(height(&doc, "#a"), expected);
+                assert_eq!(height(&doc, "#b"), 100. - expected);
+            }
+        }
+    }
+}

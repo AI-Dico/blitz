@@ -1,6 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{FloatedBox, FontContext, InlineBox, LayoutContext, WhiteSpaceCollapse};
+use style::dom::TDocument as _;
 use style::{
     computed_values::position::T as PositionProperty,
     values::{
@@ -9,6 +10,7 @@ use style::{
     },
 };
 use stylo_taffy::CopyStyleGetters;
+use taffy::{CoreStyle as _, ResolveOrZero as _};
 
 use crate::{
     NodeData,
@@ -24,6 +26,68 @@ use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
 type Letter<'a> = Option<&'a (NodeId, std::ops::Range<usize>, NodeId)>;
 
+// Parley 0.14 unions every ancestor's over/under with f32::max. Even a
+// zero-height strut contributes a point above the baseline (half-leading).
+// Missing extents are ignored by max, leaving the font metrics available
+// to children for middle, text-top, sub and super alignment.
+const NO_STRUT: parley::LineHeight = parley::LineHeight::Absolute(f32::NAN);
+
+struct InlineBoxes<'a> {
+    items: &'a mut Vec<InlineLayoutBox>,
+    width: Option<f32>,
+    needs_width: bool,
+    image_quirk: bool,
+}
+
+fn has_inline_edges(node: &crate::Node, boxes: &mut InlineBoxes) -> bool {
+    let style = node.layout_style();
+    let border = style
+        .border()
+        .resolve_or_zero(None, crate::layout::resolve_calc_value);
+    let padding = style.padding();
+    border.left != 0.
+        || border.right != 0.
+        || [padding.left, padding.right].into_iter().any(|v| {
+            boxes.needs_width |= v.into_raw().tag() != taffy::CompactLength::LENGTH_TAG;
+            v.resolve_or_zero(boxes.width, crate::layout::resolve_calc_value) > 0.
+        })
+}
+
+fn needs_box_style(
+    node: &crate::Node,
+    nodes: &crate::NodeTree,
+    style: &parley::TextStyle<'_, '_, TextBrush>,
+    letter: Letter,
+) -> bool {
+    // A text-only span contributes only where its text survives collapsing.
+    let mut has_child = node.before().is_some() || node.after().is_some();
+    let text_edge = matches!(
+        style.vertical_align.alignment,
+        parley::AlignmentBaseline::TextTop | parley::AlignmentBaseline::TextBottom
+    );
+    for &id in node.children.iter() {
+        match &nodes[id].data {
+            NodeData::Text(text) => {
+                // Text-edge alignment needs the span's real over/under. For
+                // collapsible spaces we can only approximate the shift: whether
+                // they survive isn't known until after the span has been built.
+                if text_edge
+                    && Builder::has_preserved_text(style.white_space_collapse, &text.content)
+                {
+                    return false;
+                }
+                has_child |= letter.is_some_and(|l| l.0 == id);
+            }
+            NodeData::Comment { .. } => {}
+            _ => has_child = true,
+        }
+        if has_child && !text_edge {
+            break;
+        }
+    }
+    has_child
+}
+
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
     layout_ctx: &mut LayoutContext<TextBrush>,
@@ -31,6 +95,31 @@ pub(crate) fn build_inline_layout_into(
     inline_scratch: &mut InlineBuilderScratch,
     text_layout: &mut TextLayout,
     scale: f32,
+    inline_context_root_node_id: NodeId,
+) {
+    let mode = crate::stylo::BlitzNode(&nodes[inline_context_root_node_id]).quirks_mode();
+    let build = match mode {
+        crate::QuirksMode::NoQuirks => build_with_width::<false>,
+        _ => build_with_width::<true>,
+    };
+    build(
+        nodes,
+        layout_ctx,
+        font_ctx,
+        inline_scratch,
+        text_layout,
+        (scale, None, mode, false),
+        inline_context_root_node_id,
+    );
+}
+
+pub(super) fn build_with_width<const QUIRKS: bool>(
+    nodes: &crate::NodeTree,
+    layout_ctx: &mut LayoutContext<TextBrush>,
+    font_ctx: &mut FontContext,
+    inline_scratch: &mut InlineBuilderScratch,
+    text_layout: &mut TextLayout,
+    (scale, width, mode, keep_strut): (f32, Option<f32>, crate::QuirksMode, bool),
     inline_context_root_node_id: NodeId,
 ) {
     // Get the inline context's root node's text styles
@@ -41,7 +130,7 @@ pub(crate) fn build_inline_layout_into(
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
 
-    let parley_style = root_node_style
+    let mut parley_style = root_node_style
         .as_ref()
         .map(|s| stylo_to_parley::style(inline_context_root_node_id, s))
         .unwrap_or_else(|| parley::TextStyle {
@@ -54,6 +143,17 @@ pub(crate) fn build_inline_layout_into(
         .map(|s| stylo_to_parley::case_transform(s))
         .unwrap_or(CaseTransform::NONE);
 
+    let height = parley_style.line_height;
+    // List items force strict line height; see https://github.com/whatwg/quirks/issues/38
+    let omit_strut = QUIRKS
+        && !keep_strut
+        && !root_node_style
+            .as_ref()
+            .is_some_and(|s| s.clone_display().is_list_item());
+    if omit_strut {
+        parley_style.line_height = NO_STRUT;
+        parley_style.vertical_align = parley::VerticalAlign::BASELINE;
+    }
     let runs = layout_ctx.style_run_builder(font_ctx, scale, true);
     let mut builder = InlineBuilder::new(
         runs,
@@ -62,6 +162,9 @@ pub(crate) fn build_inline_layout_into(
         text_transform,
         std::mem::take(&mut text_layout.text),
     );
+    if omit_strut {
+        builder.set_text_line_height(height);
+    }
     if let Some(style) = root_node_style.as_deref() {
         builder.set_base_direction(stylo_to_parley::base_direction(
             style.clone_direction(),
@@ -103,30 +206,50 @@ pub(crate) fn build_inline_layout_into(
     };
     // The marker is a separate box, so words in the content don't continue from it.
     builder.push_word_boundary();
-    let boxes = &mut text_layout.boxes;
-    boxes.clear();
+    text_layout.boxes.clear();
+    let mut boxes = InlineBoxes {
+        items: &mut text_layout.boxes,
+        width,
+        needs_width: false,
+        image_quirk: QUIRKS && mode == crate::QuirksMode::Quirks && {
+            let cell = root_node.text_overflow_block();
+            cell.display_style()
+                .is_some_and(|d| d.inside() == DisplayInside::TableCell)
+                && cell.layout_style().size().width.is_auto()
+        },
+    };
 
     let letter = root_node
         .element_data()
         .and_then(|el| el.first_letter_layout.as_ref())
         .and_then(|l| l.target.as_ref());
-    build_inline_children(
+    build_inline_children::<QUIRKS>(
         &mut builder,
-        boxes,
+        &mut boxes,
         nodes,
         root_node,
         inline_context_root_node_id,
         letter,
     );
 
+    if QUIRKS {
+        text_layout.span_cb_flags.set(
+            stylo_taffy::StyleFlags::SPAN_PERCENT_EDGES,
+            boxes.needs_width,
+        );
+        text_layout.span_cb_flags.set(
+            stylo_taffy::StyleFlags::CELL_IMAGE_MINIMUM,
+            boxes.image_quirk,
+        );
+    }
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
     text_layout.offset_map = offset_map;
     return;
 
-    fn build_inline_children(
+    fn build_inline_children<const QUIRKS: bool>(
         builder: &mut Builder,
-        boxes: &mut Vec<InlineLayoutBox>,
+        boxes: &mut InlineBoxes,
         nodes: &crate::NodeTree,
         node: &crate::Node,
         // The box that text directly in `node` belongs to.
@@ -134,19 +257,19 @@ pub(crate) fn build_inline_layout_into(
         letter: Letter,
     ) {
         if let Some(before_id) = node.before() {
-            build_inline_layout_recursive(builder, boxes, nodes, before_id, span, letter);
+            build_inline_layout_recursive::<QUIRKS>(builder, boxes, nodes, before_id, span, letter);
         }
         for &child_id in node.children.iter() {
-            build_inline_layout_recursive(builder, boxes, nodes, child_id, span, letter);
+            build_inline_layout_recursive::<QUIRKS>(builder, boxes, nodes, child_id, span, letter);
         }
         if let Some(after_id) = node.after() {
-            build_inline_layout_recursive(builder, boxes, nodes, after_id, span, letter);
+            build_inline_layout_recursive::<QUIRKS>(builder, boxes, nodes, after_id, span, letter);
         }
     }
 
-    fn build_inline_layout_recursive(
+    fn build_inline_layout_recursive<const QUIRKS: bool>(
         builder: &mut Builder,
-        boxes: &mut Vec<InlineLayoutBox>,
+        boxes: &mut InlineBoxes,
         nodes: &crate::NodeTree,
         node_id: NodeId,
         span: NodeId,
@@ -190,29 +313,72 @@ pub(crate) fn build_inline_layout_into(
                                 ),
                             ]
                         });
-                        builder
-                            .push_modified_span(properties.into_iter().flatten(), text_transform);
-                        build_inline_children(builder, boxes, nodes, node, span, letter);
+                        let properties = properties.into_iter().flatten();
+                        if QUIRKS {
+                            builder.push_contents_span(properties, text_transform);
+                        } else {
+                            builder.push_modified_span(properties, text_transform);
+                        }
+                        build_inline_children::<QUIRKS>(builder, boxes, nodes, node, span, letter);
                         builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
                         if !node.is_inline_box_element() =>
                     {
+                        let edges = QUIRKS && style.is_some() && has_inline_edges(node, boxes);
                         if *tag_name == local_name!("br") {
                             // TODO: update span id for br spans
-                            builder.push_line_break(node_id.as_u64());
-                        } else if node.before().is_some()
+                            if QUIRKS {
+                                builder.push_quirks_line_break(node_id.as_u64());
+                            } else {
+                                builder.push_line_break(node_id.as_u64());
+                            }
+                        } else if QUIRKS && boxes.image_quirk && *tag_name == local_name!("wbr") {
+                            // Keep the source boundary for §3.8, without inserting
+                            // anything into the text used for real line breaking.
+                            builder.push_text(node_id.as_u64(), "");
+                        } else if edges
+                            || node.before().is_some()
                             || !node.children.is_empty()
                             || node.after().is_some()
                         {
-                            let style = style
+                            let mut style = style
                                 .map(|s| stylo_to_parley::style(node.id, s))
                                 .unwrap_or_else(|| parley::TextStyle {
                                     white_space_collapse: WhiteSpaceCollapse::Collapse,
                                     ..Default::default()
                                 });
+                            let height = style.line_height;
+                            let separate =
+                                QUIRKS && !edges && needs_box_style(node, nodes, &style, letter);
+                            if separate {
+                                // Top/bottom start independent subtrees. Parley's
+                                // Extents::or_zero also handles empty subtrees.
+                                style.line_height = if style.vertical_align.alignment
+                                    == parley::AlignmentBaseline::Baseline
+                                {
+                                    NO_STRUT
+                                } else {
+                                    parley::LineHeight::Absolute(0.)
+                                };
+                            }
                             builder.push_span(style, text_transform);
-                            build_inline_children(builder, boxes, nodes, node, node_id, letter);
+                            if separate {
+                                builder.set_text_line_height(height);
+                            }
+                            let start = builder.text().len();
+                            build_inline_children::<QUIRKS>(
+                                builder, boxes, nodes, node, node_id, letter,
+                            );
+                            if edges && start == builder.text().len() {
+                                // The fragment has no advance or source text. Treat it
+                                // as a box, not copied text, in selection and innerText.
+                                boxes.items.push(InlineLayoutBox {
+                                    node_id,
+                                    text_index: builder.push_empty_inline_box(),
+                                    kind: InlineLayoutBoxKind::Inline,
+                                });
+                            }
                             builder.pop_span();
                         }
                     }
@@ -249,7 +415,7 @@ pub(crate) fn build_inline_layout_into(
                                 builder.push_inline_box(id, inline_box),
                             )
                         };
-                        boxes.push(InlineLayoutBox {
+                        boxes.items.push(InlineLayoutBox {
                             node_id,
                             text_index,
                             kind,

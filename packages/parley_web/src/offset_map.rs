@@ -166,6 +166,20 @@ impl TextOffsetMap {
         Some(Range::from(units.first()?.layout()..units.last()?.layout()))
     }
 
+    /// Source nodes mapped to an empty range at this boundary, e.g. `wbr`.
+    pub fn empty_nodes_at(&self, layout: usize) -> impl Iterator<Item = u64> + '_ {
+        let start = self
+            .nodes
+            .partition_point(|&(_, first)| self.units[first as usize].layout() < layout);
+        self.nodes[start..]
+            .iter()
+            .enumerate()
+            .take_while(move |&(_, &(_, first))| self.units[first as usize].layout() == layout)
+            .filter_map(move |(i, &(node, _))| {
+                (self.units[self.node_end(start + i) - 1].layout() == layout).then_some(node)
+            })
+    }
+
     /// Whether the character `c` at `layout` is a space that a collapsible white space run
     /// collapsed to, which CSS removes at a line end.
     pub fn is_collapsible_space(&self, layout: usize, c: char) -> bool {

@@ -16,6 +16,8 @@ pub struct InlineBuilderScratch {
     transformer: TextTransformer,
     /// The open spans, innermost last.
     spans: Vec<Span>,
+    /// Byte offsets of empty boxes in the shaping buffer.
+    empty_boxes: Vec<usize>,
 }
 
 /// Builds the text and style runs of an inline formatting context from a tree of styled spans,
@@ -36,6 +38,10 @@ pub struct InlineBuilder<'a, B: Brush> {
 struct Span {
     /// The span's entry in the `StyleRunBuilder`'s style table.
     style: u16,
+    /// The style of text that survives collapsing, not of child boxes.
+    text_style: u16,
+    /// Deferred until this span actually emits direct text.
+    text_height: Option<parley::LineHeight>,
     /// Its parent's entry (`None` for the root).
     parent_style: Option<u16>,
     white_space: WhiteSpace,
@@ -58,8 +64,11 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let white_space = WhiteSpace::from_style(&root_style);
         let style = runs.push_style(root_style, None);
         scratch.spans.clear();
+        scratch.empty_boxes.clear();
         scratch.spans.push(Span {
             style,
+            text_style: style,
+            text_height: None,
             parent_style: None,
             white_space,
             transform: root_transform,
@@ -102,6 +111,28 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         self.open(style, parent_style, white_space, transform);
     }
 
+    /// Override whitespace for direct text without creating another alignment box.
+    pub fn push_contents_span<'p>(
+        &mut self,
+        properties: impl Iterator<Item = StyleProperty<'p, B>>,
+        transform: CaseTransform,
+    ) {
+        let parent = self.scratch.spans.last().unwrap();
+        let mut white_space = parent.white_space;
+        let text_style = self.runs.push_modified_style(
+            parent.text_style,
+            Some(parent.style),
+            properties
+                .inspect(|p| white_space.apply(p))
+                .chain(parent.text_height.map(StyleProperty::LineHeight))
+                .chain([StyleProperty::VerticalAlign(
+                    parley::VerticalAlign::BASELINE,
+                )]),
+        );
+        self.open(parent.style, parent.parent_style, white_space, transform);
+        self.scratch.spans.last_mut().unwrap().text_style = text_style;
+    }
+
     fn open(
         &mut self,
         style: u16,
@@ -111,10 +142,23 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     ) {
         self.scratch.spans.push(Span {
             style,
+            text_style: style,
+            text_height: None,
             parent_style,
             white_space,
             transform,
         });
+    }
+
+    /// Give only the text emitted by the collapser this line height. Child spans,
+    /// first letters and atomic boxes still resolve against the enclosing span.
+    pub fn set_text_line_height(&mut self, height: parley::LineHeight) {
+        self.scratch.spans.last_mut().unwrap().text_height = Some(height);
+    }
+
+    /// Whether some text is guaranteed to survive white space collapsing.
+    pub fn has_preserved_text(mode: parley::WhiteSpaceCollapse, text: &str) -> bool {
+        text.contains(|c| !crate::collapse::is_collapsible(mode, c))
     }
 
     /// Closes the current span.
@@ -131,7 +175,29 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     }
 
     #[inline]
-    fn current_style(&self) -> SpanStyle {
+    fn current_style(&mut self) -> SpanStyle {
+        let span = self.scratch.spans.last_mut().unwrap();
+        if let Some(height) = span.text_height.take() {
+            span.text_style = self.runs.push_modified_style(
+                span.style,
+                Some(span.style),
+                [
+                    StyleProperty::LineHeight(height),
+                    StyleProperty::VerticalAlign(parley::VerticalAlign::BASELINE),
+                ],
+            );
+        }
+        SpanStyle {
+            style: span.text_style,
+            parent: if span.text_style == span.style {
+                span.parent_style
+            } else {
+                Some(span.style)
+            },
+        }
+    }
+
+    fn box_style(&self) -> SpanStyle {
         let span = self.scratch.spans.last().unwrap();
         SpanStyle {
             style: span.style,
@@ -176,7 +242,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     ) {
         let parent = self.current_style();
         let span = self.scratch.spans.last().unwrap();
-        let letter = self.runs.push_style(style, Some(parent.style));
+        let letter = self.runs.push_style(style, Some(span.style));
         // Transform the entire node so the suffix keeps its word and casing context.
         let (text, changes) = self.scratch.transformer.transform(
             source,
@@ -221,7 +287,13 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             styled.end = styled.start + unit.len();
             (replaced.as_str(), adjusted.as_slice())
         };
-        self.collapser.first_letter = Some((styled, letter));
+        self.collapser.first_letter = Some((
+            styled,
+            SpanStyle {
+                style: letter,
+                parent: Some(span.style),
+            },
+        ));
         self.collapser.push_text(
             &mut self.runs,
             parent,
@@ -250,15 +322,36 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         self.push_word_boundary();
     }
 
+    /// A forced break gives an otherwise empty line its height.
+    pub fn push_quirks_line_break(&mut self, node: u64) {
+        let style = if self.collapser.at_line_start() {
+            self.current_style()
+        } else {
+            self.box_style()
+        };
+        self.collapser.push_line_break(&mut self.runs, style, node);
+        self.push_word_boundary();
+    }
+
     /// Pushes an in-flow inline box for `node`, with its `index` set to the byte offset of its
     /// U+FFFC in the layout text, and returns that offset.
     pub fn push_inline_box(&mut self, node: u64, inline_box: InlineBox) -> usize {
-        let style = self.current_style();
+        let style = self.box_style();
         let index = self
             .collapser
             .push_inline_box(&mut self.runs, style, node, inline_box);
         self.push_word_boundary();
         index
+    }
+
+    /// Give an empty inline box a line fragment without changing white space or
+    /// adding an atomic wrap opportunity. Returns its offset in the layout text.
+    pub fn push_empty_inline_box(&mut self) -> usize {
+        let start = self.text().len();
+        let style = self.box_style();
+        self.collapser.push_empty_box(&mut self.runs, style);
+        self.scratch.empty_boxes.push(start);
+        start
     }
 
     /// Pushes a floated box for `node`, with its `index` set to its byte offset in the layout
@@ -319,8 +412,13 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     /// Drops any white space at the end of the text, builds `layout`, and returns the layout
     /// text and its offset map.
     pub fn build_into(self, layout: &mut Layout<B>) -> (String, TextOffsetMap) {
-        let (text, map) = self.collapser.finish();
+        let (mut text, map) = self.collapser.finish();
         self.runs.build_into(layout, &text);
+        // Only Parley needs the combining marker. Expose the usual (same
+        // UTF-8 length) object replacement character to selection and copy.
+        for &start in &self.scratch.empty_boxes {
+            text.replace_range(start..start + crate::INLINE_BOX_CHAR.len_utf8(), "\u{fffc}");
+        }
         (text, map)
     }
 }

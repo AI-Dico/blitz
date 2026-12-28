@@ -57,6 +57,13 @@ impl BaseDocument {
     /// without revisiting their DOM children. Damage inside an anonymous box
     /// also invalidates its cache by walking `layout_parent` upward.
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
+        match self.quirks_mode() {
+            crate::QuirksMode::NoQuirks => self.propagate_damage::<false>(node_id),
+            _ => self.propagate_damage::<true>(node_id),
+        }
+    }
+
+    fn propagate_damage<const QUIRKS: bool>(&mut self, node_id: NodeId) -> RestyleDamage {
         // Skip subtrees which contain no damage. Anonymous nodes are never
         // skipped themselves because damage marking walks the DOM parent
         // chain, which bypasses anonymous boxes: a damaged node's flagged
@@ -93,13 +100,13 @@ impl BaseDocument {
         let mut damage_from_children = RestyleDamage::empty();
         let children = std::mem::take(&mut self.nodes[node_id].children);
         for child in children.iter() {
-            damage_from_children |= self.propagate_damage_flags(*child);
+            damage_from_children |= self.propagate_damage::<QUIRKS>(*child);
         }
         if let Some(before_id) = self.nodes[node_id].before() {
-            damage_from_children |= self.propagate_damage_flags(before_id);
+            damage_from_children |= self.propagate_damage::<QUIRKS>(before_id);
         }
         if let Some(after_id) = self.nodes[node_id].after() {
-            damage_from_children |= self.propagate_damage_flags(after_id);
+            damage_from_children |= self.propagate_damage::<QUIRKS>(after_id);
         }
 
         // A child's `order` changed: this container re-collects (and so re-sorts)
@@ -118,6 +125,16 @@ impl BaseDocument {
 
         // Put children back
         self.nodes[node_id].children = children;
+
+        // §3.3 bakes a span's edges into the runs. Recollect on its own
+        // relayout, not when an unrelated descendant changes size or order.
+        if QUIRKS
+            && own_damage.intersects(ONLY_RELAYOUT)
+            && !damage.contains(CONSTRUCT_BOX)
+            && self.nodes[node_id].is_non_atomic_inline()
+        {
+            damage.insert(CONSTRUCT_BOX);
+        }
 
         if damage.contains(CONSTRUCT_BOX) {
             damage.insert(RestyleDamage::RELAYOUT);

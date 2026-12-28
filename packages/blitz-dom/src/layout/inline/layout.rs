@@ -27,6 +27,70 @@ use crate::layout::resolve_calc_value;
 use crate::node::InlineLayoutBoxKind;
 use crate::text::parley::stylo_to_parley;
 
+// §3.8. Break a scratch layout at every opportunity, then join the fragments
+// on either side of images. Keep interior spaces, but not the final hanging
+// advance. Never change line breaking in the layout used for paint.
+fn image_minimum(nodes: &crate::NodeTree, text: &crate::node::TextLayout) -> Option<f32> {
+    let images: SmallVec<[usize; 4]> = text
+        .layout
+        .inline_boxes()
+        .filter_map(|b| {
+            let node = &nodes[NodeId::from_u64(b.id)];
+            (node.element_data().is_some_and(|e| {
+                e.name.ns == markup5ever::ns!(html)
+                    && e.name.local == markup5ever::local_name!("img")
+            }) && node.is_replaced_element()
+                && node.display_style()?.outside() == DisplayOutside::Inline)
+                .then_some(b.index)
+        })
+        .collect();
+    if images.is_empty() {
+        return None;
+    }
+    let mut probe = text.layout.clone();
+    probe.break_all_lines(Some(0.));
+    let mut largest = 0f32;
+    let mut fragment = None;
+    for line in probe.lines() {
+        let m = line.metrics();
+        let width = fragment.unwrap_or(m.indent) + m.advance;
+        let end = line.text_range().end;
+        let touches_image = images.binary_search(&end).is_ok()
+            || end
+                .checked_sub(parley_web::INLINE_BOX_CHAR.len_utf8())
+                .is_some_and(|i| images.binary_search(&i).is_ok());
+        let explicit = || {
+            // A break after white space belongs to the space, not the image.
+            text.text[..end].ends_with([' ', '\t', '\u{3000}', '\u{200b}'])
+                || text.text[end..].starts_with('\u{200b}')
+                || text.offset_map.empty_nodes_at(end).any(|node| {
+                    nodes[NodeId::from_u64(node)]
+                        .data
+                        .is_element_with_tag_name(&markup5ever::local_name!("wbr"))
+                })
+        };
+        let join = match line.break_reason() {
+            BreakReason::Regular => touches_image && !explicit(),
+            BreakReason::Emergency => {
+                touches_image
+                    || !parley::layout::Cluster::from_byte_index(&probe, end)
+                        .and_then(|cluster| nodes[cluster.style().brush.id].primary_styles())
+                        .is_some_and(|style| {
+                            stylo_to_parley::overflow_wrap(&style) == parley::OverflowWrap::Anywhere
+                        })
+            }
+            _ => false,
+        };
+        if join {
+            fragment = Some(width);
+        } else {
+            largest = largest.max(width - m.hanging_advance);
+            fragment = None;
+        }
+    }
+    Some(largest)
+}
+
 /// Subtract a child's margins from the definite axes of the available space it is laid out in.
 /// Taffy's convention is that the parent subtracts a child's margins from the available space
 /// before passing it to the child, and that the child does not subtract them again.
@@ -304,11 +368,21 @@ impl LayoutPassState<'_> {
             }
         }
 
+        // Only two kinds of inline contexts need quirks during measurement.
+        // Dispatch once, leaving the normal inner loop free of quirk checks.
+        let layout = if style
+            .flags
+            .intersects(StyleFlags::SPAN_PERCENT_EDGES | StyleFlags::CELL_IMAGE_MINIMUM)
+        {
+            Self::compute_inline_layout_inner::<true>
+        } else {
+            Self::compute_inline_layout_inner::<false>
+        };
         drop(style);
-
         // Unwrap the block formatting context if one was passed, or else create a new one
         match block_ctx {
-            Some(inherited_bfc) if !is_scroll_container => self.compute_inline_layout_inner(
+            Some(inherited_bfc) if !is_scroll_container => layout(
+                self,
                 node_id,
                 LayoutInput {
                     known_dimensions: styled_based_known_dimensions,
@@ -319,7 +393,8 @@ impl LayoutPassState<'_> {
             _ => {
                 let mut root_bfc = BlockFormattingContext::new();
                 let mut root_ctx = root_bfc.root_block_context();
-                self.compute_inline_layout_inner(
+                layout(
+                    self,
                     node_id,
                     LayoutInput {
                         known_dimensions: styled_based_known_dimensions,
@@ -364,7 +439,7 @@ impl LayoutPassState<'_> {
         StyleFlags::empty()
     }
 
-    fn compute_inline_layout_inner(
+    fn compute_inline_layout_inner<const QUIRKS: bool>(
         &mut self,
         node_id: NodeId,
         inputs: taffy::tree::LayoutInput,
@@ -476,6 +551,10 @@ impl LayoutPassState<'_> {
             && aspect_ratio.is_none()
             && inline_layout.text.is_empty()
             && inline_layout.boxes.is_empty()
+            && (!QUIRKS
+                || !inline_layout
+                    .span_cb_flags
+                    .contains(StyleFlags::SPAN_PERCENT_EDGES))
         {
             // Put layout back
             self.nodes[node_id]
@@ -660,7 +739,17 @@ impl LayoutPassState<'_> {
                 // and a min-content or max-content constraint. So if we want to compute both widths in one pass then
                 // we need to store both a min-content and max-content size on each box.
                 let content_sizes = inline_layout.layout.calculate_content_widths();
-                let min_content_width = content_sizes.min / scale;
+                let mut min_content_width = content_sizes.min / scale;
+                if QUIRKS
+                    && available_space.width == AvailableSpace::MinContent
+                    && inline_box_count > 0
+                    && inline_layout
+                        .span_cb_flags
+                        .contains(StyleFlags::CELL_IMAGE_MINIMUM)
+                    && let Some(width) = image_minimum(&self.nodes, &inline_layout)
+                {
+                    min_content_width = min_content_width.max(width / scale);
+                }
                 let max_content_width = content_sizes.max / scale;
 
                 #[cfg(feature = "floats")]
@@ -810,6 +899,39 @@ impl LayoutPassState<'_> {
                 .maybe_max(container_pb.sum_axes().map(Some));
 
             return LayoutOutput::from_outer_size(clamped_size);
+        }
+
+        // §3.3 depends on *used* padding. Only a percentage or calc can
+        // require a second build once the containing width is known.
+        let mut saved_text = None;
+        if QUIRKS
+            && inline_layout
+                .span_cb_flags
+                .contains(StyleFlags::SPAN_PERCENT_EDGES)
+        {
+            let mut rebuilt = Box::new(crate::node::TextLayout::new());
+            let doc = &mut *self.doc;
+            let mode = doc.quirks_mode();
+            super::build::build_with_width::<true>(
+                &doc.nodes,
+                &mut doc.layout_ctx,
+                &mut doc.font_ctx.lock().unwrap(),
+                &mut doc.inline_scratch,
+                &mut rebuilt,
+                (scale, Some(width.max(0.)), mode, false),
+                node_id,
+            );
+            for (index, old) in inline_layout.layout.inline_boxes().enumerate() {
+                rebuilt.layout.edit_inline_box(index, |b| {
+                    b.width = old.width;
+                    b.height = old.height;
+                    b.baseline = old.baseline;
+                });
+            }
+            let old = std::mem::replace(&mut inline_layout, rebuilt);
+            if needs_restore {
+                saved_text = Some(old);
+            }
         }
 
         let resolved_text_indent = text_indent
@@ -1033,6 +1155,33 @@ impl LayoutPassState<'_> {
             container_pb.top + float_height_contribution,
         );
 
+        // Parley exposes runs only after line breaking. Without a usable font it
+        // produces an empty line even for surviving text. Size it by the strut.
+        if inline_layout.layout.height() == 0.
+            && !inline_layout.text.is_empty()
+            && inline_layout.layout.lines().all(|line| line.is_empty())
+            && self.doc.quirks_mode() != crate::QuirksMode::NoQuirks
+            && inline_layout.text.contains(|c| {
+                !matches!(
+                    c,
+                    parley_web::INLINE_BOX_CHAR | '\n' | '\r' | '\u{2028}' | '\u{2029}'
+                )
+            })
+        {
+            let doc = &mut *self.doc;
+            let mode = doc.quirks_mode();
+            super::build::build_with_width::<true>(
+                &doc.nodes,
+                &mut doc.layout_ctx,
+                &mut doc.font_ctx.lock().unwrap(),
+                &mut doc.inline_scratch,
+                &mut inline_layout,
+                (scale, Some(width.max(0.)), mode, true),
+                node_id,
+            );
+            inline_layout.layout.break_all_lines(Some(max_advance));
+        }
+
         // The lines are final, so find the ones that `text-overflow` truncates. This reads the
         // style here rather than at construction, as a style change can relayout without
         // reconstructing.
@@ -1147,7 +1296,12 @@ impl LayoutPassState<'_> {
         // Store sizes and positions of inline boxes, floats, and out-of-flow anchors.
         // Measure passes must not overwrite stored child layouts. Walking a line's items
         // builds every glyph run on it, so lines are only walked when there are boxes to find.
-        let mut span_cb_flags = StyleFlags::empty();
+        let mut span_cb_flags = if QUIRKS {
+            inline_layout.span_cb_flags
+                & (StyleFlags::SPAN_PERCENT_EDGES | StyleFlags::CELL_IMAGE_MINIMUM)
+        } else {
+            StyleFlags::empty()
+        };
         if perform_layout {
             let has_inline_boxes = inline_layout.layout.inline_boxes().len() > 0;
             let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
@@ -1381,6 +1535,9 @@ impl LayoutPassState<'_> {
         }
 
         // Restore the pre-measure inline layout state and put the layout back
+        if let Some(saved) = saved_text {
+            inline_layout = saved;
+        }
         if let Some(saved) = saved_layout {
             inline_layout.layout = saved;
         }

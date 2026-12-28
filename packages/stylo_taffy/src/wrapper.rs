@@ -22,7 +22,7 @@ bitflags! {
     /// Flags for style information that Taffy needs but which is not part of the
     /// stylo [`ComputedValues`]
     #[derive(Copy, Clone, Debug, PartialEq, Eq, Default)]
-    pub struct StyleFlags: u8 {
+    pub struct StyleFlags: u16 {
         /// Whether the node is a replaced element (e.g. an image or form control)
         const IS_REPLACED = 1 << 0;
         /// Whether an inline span laid out by the node (an inline root) is a containing block
@@ -37,6 +37,12 @@ bitflags! {
         const IS_BUTTON_INPUT = 1 << 4;
         /// The parent is sizing a table wrapper that also contains captions.
         const TABLE_WRAPPER = 1 << 5;
+        /// An empty table collapsed under Quirks §3.10.
+        const COLLAPSED_TABLE = 1 << 6;
+        /// Inline fragments whose line heights depend on percentage padding.
+        const SPAN_PERCENT_EDGES = 1 << 7;
+        /// The inline context belongs to an auto-width quirks cell.
+        const CELL_IMAGE_MINIMUM = 1 << 8;
     }
 }
 
@@ -65,6 +71,8 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     /// box's own `box-sizing`. It replaces the style's own `min-height`, which is a floor as
     /// well, so the larger of the two is what the rules ask for.
     pub quirks_min_height: Option<f32>,
+    /// A table-cell maximum converted to the box's own sizing units.
+    pub quirks_max_height: Option<f32>,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -94,6 +102,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             #[cfg(feature = "writing-mode")]
             percent_basis: None,
             quirks_min_height: None,
+            quirks_max_height: None,
         }
     }
 
@@ -111,6 +120,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             #[cfg(feature = "writing-mode")]
             percent_basis: None,
             quirks_min_height: None,
+            quirks_max_height: None,
         }
     }
 
@@ -280,7 +290,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             width: convert::dimension(&position_styles.width),
             height: convert::dimension(&position_styles.height),
         };
-        if self.flags.contains(StyleFlags::TABLE_WRAPPER) {
+        if self
+            .flags
+            .intersects(StyleFlags::TABLE_WRAPPER | StyleFlags::COLLAPSED_TABLE)
+        {
             // A specified block size belongs to the grid. Measure the wrapper
             // including captions without allowing auto-size stretching.
             let block = if self.style.writing_mode.swaps_axes() {
@@ -288,7 +301,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             } else {
                 &mut size.height
             };
-            if !block.is_auto() {
+            if self.flags.contains(StyleFlags::COLLAPSED_TABLE) {
+                *block = taffy::Dimension::length(0.);
+            } else if !block.is_auto() {
                 *block = taffy::Dimension::max_content();
             }
         }
@@ -313,10 +328,14 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::LengthPercentageAuto> {
         let position_styles = self.style.get_position();
-        self.size(taffy::Size {
+        let mut size = self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
-        })
+        });
+        if let Some(height) = self.quirks_max_height {
+            size.height = taffy::LengthPercentageAuto::length(height);
+        }
+        size
     }
 
     #[inline]
@@ -363,6 +382,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        if self.flags.contains(StyleFlags::COLLAPSED_TABLE) {
+            return taffy::Rect::ZERO.map(taffy::style_helpers::length);
+        }
         let border_styles = self.style.get_border();
         self.rect(taffy::Rect {
             left: convert::border(

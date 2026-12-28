@@ -561,6 +561,7 @@ fn distribute_auto_table_width(
 #[derive(Debug)]
 pub struct TableContext {
     pub style: taffy::Style<Atom>,
+    pub(super) collapsed: bool,
     pub cells: Vec<TableCell>,
     pub(super) captions: Vec<NodeId>,
     top_caption_count: usize,
@@ -584,14 +585,18 @@ pub struct TableContext {
 
 impl Node {
     #[inline]
-    pub(super) fn captioned_table(&self) -> Option<&TableContext> {
+    pub(super) fn table_context(&self) -> Option<&TableContext> {
         if self.flags.is_table_root()
             && let SpecialElementData::TableRoot(table) = &self.element_data()?.special_data
-            && !table.captions.is_empty()
         {
             return Some(table);
         }
         None
+    }
+
+    pub(super) fn captioned_table(&self) -> Option<&TableContext> {
+        self.table_context()
+            .filter(|table| !table.captions.is_empty())
     }
 }
 
@@ -775,6 +780,33 @@ fn percent_plus_length(
     dim.into()
 }
 
+// §3.10 counts boxes before empty tracks are discarded. A bare row or cell
+// generates its missing ancestors, and display:contents generates no box.
+fn has_table_part(doc: &BaseDocument, node: &Node, in_columns: bool) -> bool {
+    node.children
+        .iter()
+        .copied()
+        .chain(node.before())
+        .chain(node.after())
+        .any(|id| {
+            let child = &doc.nodes[id];
+            let Some(display) = child.display_style() else {
+                return !in_columns
+                    && matches!(&child.data, crate::NodeData::Text(_))
+                    && !child.is_whitespace_node();
+            };
+            match display.inside() {
+                DisplayInside::Contents => has_table_part(doc, child, in_columns),
+                DisplayInside::None => false,
+                _ if child.is_out_of_flow() => false,
+                DisplayInside::TableColumn => in_columns,
+                DisplayInside::TableColumnGroup => !in_columns && has_table_part(doc, child, true),
+                // Other in-flow boxes get an anonymous row unless they are captions or groups.
+                _ => !in_columns,
+            }
+        })
+}
+
 pub(crate) fn build_table_context(
     doc: &mut BaseDocument,
     table_root_node_id: NodeId,
@@ -787,6 +819,11 @@ pub(crate) fn build_table_context(
     let mut cursor = ColumnCursor::default();
 
     let wm = table_wm(doc, table_root_node_id);
+    let quirks = doc.quirks_mode() == crate::QuirksMode::Quirks;
+    let collapsed = quirks
+        && doc.nodes[table_root_node_id].display_style()
+            == Some(style::values::computed::Display::Table)
+        && !has_table_part(doc, &doc.nodes[table_root_node_id], false);
     let root_node = &mut doc.nodes[table_root_node_id];
 
     let children = std::mem::take(&mut root_node.children);
@@ -845,12 +882,18 @@ pub(crate) fn build_table_context(
             _ => 1,
         }
     };
+    // Only quirks tables use the logical block size for row constraints.
+    let collect = if quirks && wm.swaps_axes() {
+        collect_table_cells::<true>
+    } else {
+        collect_table_cells::<false>
+    };
     for order in 0..3 {
         for child_id in children.iter().copied() {
             if row_group_order(doc, child_id) != order {
                 continue;
             }
-            collect_table_cells(
+            collect(
                 doc,
                 child_id,
                 wm,
@@ -866,6 +909,51 @@ pub(crate) fn build_table_context(
                 &mut first_cell_border,
                 &mut percent_columns,
             );
+        }
+    }
+    if quirks {
+        for cell in &mut cells {
+            let node = &doc.nodes[cell.node_id];
+            let s = &mut cell.style;
+            // §3.13: the grid item has auto width. Keep its width limits in
+            // outer units before asking Taffy to use border-box heights.
+            let content_box = s.box_sizing == taffy::BoxSizing::ContentBox;
+            if content_box {
+                let padding = s.padding.resolve_or_zero(None, resolve_calc_value);
+                let extra = padding.left + padding.right + cell.border_width;
+                for limit in [&mut s.min_size.width, &mut s.max_size.width] {
+                    if limit.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
+                        *limit = style_helpers::length(limit.into_raw().value() + extra);
+                    }
+                }
+                s.box_sizing = taffy::BoxSizing::BorderBox;
+            }
+            // §3.9: use the outer width already computed for the column, not
+            // the width attribute. Raise the floor even for spanning cells.
+            if !is_fixed
+                && let ColumnWidth::Fixed(width) = cell.width
+                && node.element_data().is_some_and(|el| {
+                    el.name.ns == markup5ever::ns!(html)
+                        && matches!(el.name.local, local_name!("td") | local_name!("th"))
+                        && el.attr(local_name!("nowrap")).is_some()
+                })
+                && node.layout_style().size().width.value() > 0.
+            {
+                // Collapsed borders are gutters outside the track. Content-box
+                // widths already exclude them in ColumnWidth::Fixed.
+                let width = if !content_box && border_collapse == BorderCollapse::Collapse {
+                    (width - cell.border_width).max(0.)
+                } else {
+                    width
+                };
+                cell.width = ColumnWidth::Fixed(width);
+                let min = s
+                    .min_size
+                    .width
+                    .maybe_resolve(None, resolve_calc_value)
+                    .unwrap_or_default();
+                s.min_size.width = style_helpers::length(min.max(width));
+            }
         }
     }
     let remaining_column = if is_fixed {
@@ -991,6 +1079,13 @@ pub(crate) fn build_table_context(
         };
     }
 
+    if collapsed {
+        style.size.height = style_helpers::length(0.);
+        style.min_size.height = style_helpers::length(0.);
+        style.border = taffy::Rect::ZERO.map(style_helpers::length);
+        // No rows or columns to separate from the edges.
+        style.padding = doc.nodes[table_root_node_id].layout_style().padding();
+    }
     doc.nodes[table_root_node_id].children = children;
     // Header/footer reordering affects rows, not the order of captions on each side.
     let bottom = |id: NodeId| {
@@ -1014,6 +1109,7 @@ pub(crate) fn build_table_context(
     (
         TableContext {
             style,
+            collapsed,
             cells,
             captions,
             top_caption_count,
@@ -1155,7 +1251,7 @@ fn collect_columns(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_table_cells(
+fn collect_table_cells<const VERTICAL_ROWS: bool>(
     doc: &mut BaseDocument,
     node_id: NodeId,
     wm: WritingMode,
@@ -1213,7 +1309,7 @@ fn collect_table_cells(
             let first_row = rows.len();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
-                collect_table_cells(
+                collect_table_cells::<VERTICAL_ROWS>(
                     doc,
                     child_id,
                     wm,
@@ -1243,7 +1339,11 @@ fn collect_table_cells(
             cursor.start_row();
 
             let height = node.primary_styles().and_then(|style| {
-                let height = stylo_taffy::convert::dimension(style.get_height());
+                let height = stylo_taffy::convert::dimension(if VERTICAL_ROWS {
+                    &style.get_position().width
+                } else {
+                    style.get_height()
+                });
                 (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
             });
             rows.push(TableRow {
@@ -1256,7 +1356,7 @@ fn collect_table_cells(
             doc.discard_layout_box(node_id);
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
-                collect_table_cells(
+                collect_table_cells::<VERTICAL_ROWS>(
                     doc,
                     child_id,
                     wm,

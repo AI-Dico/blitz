@@ -107,14 +107,14 @@ pub(crate) struct Collapser {
     map: TextOffsetMapBuilder,
     /// The collapsed text committed so far (pending white space isn't).
     text: String,
-    ends_with_break: bool,
+    at_line_start: bool,
     pending: Option<PendingWhiteSpace>,
     /// The first of the current text node's changes not yet committed.
     next_change: usize,
     /// The last style given a wrapping copy by [`Self::wrappable_style`], and that copy.
     wrappable_style: Option<(u16, u16)>,
     /// A style override in transformed node offsets. Never splits mapping units.
-    pub(crate) first_letter: Option<(std::ops::Range<usize>, u16)>,
+    pub(crate) first_letter: Option<(std::ops::Range<usize>, SpanStyle)>,
 }
 
 impl Collapser {
@@ -122,6 +122,7 @@ impl Collapser {
         text.clear();
         Self {
             text,
+            at_line_start: true,
             ..Self::default()
         }
     }
@@ -132,6 +133,25 @@ impl Collapser {
 
     pub(crate) fn has_pending_whitespace(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub(crate) fn at_line_start(&self) -> bool {
+        self.at_line_start
+    }
+
+    pub(crate) fn push_empty_box(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        style: SpanStyle,
+    ) {
+        // CM, default ignorable, not a joiner. Keep a pending space after
+        // the marker so it can still collapse, hang or provide a break.
+        let start = self.text.len();
+        self.text.push('\u{206a}');
+        runs.push_style_run(style.style, start..self.text.len());
+        if let Some(pending) = &self.pending {
+            self.map.shift(pending.kept_unit, self.text.len() - start);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -180,7 +200,7 @@ impl Collapser {
         self.map.push(UnitKind::Identity, 0, start);
         self.text.push('\n');
         runs.push_style_run(style.style, start..self.text.len());
-        self.ends_with_break = true;
+        self.at_line_start = true;
         self.map.end_node(1, self.text.len());
     }
 
@@ -201,7 +221,7 @@ impl Collapser {
             index,
             ..inline_box
         });
-        self.ends_with_break = false;
+        self.at_line_start = false;
         self.map.end_node(1, self.text.len());
         index
     }
@@ -307,10 +327,7 @@ impl Collapser {
             return;
         }
         let style = match &self.first_letter {
-            Some((letter, index)) if letter.contains(&pos) => SpanStyle {
-                style: *index,
-                parent: Some(style.style),
-            },
+            Some((letter, style)) if letter.contains(&pos) => *style,
             _ => style,
         };
         let kept_unit = self.map.push(UnitKind::KeptSpace, source, self.text.len());
@@ -354,7 +371,7 @@ impl Collapser {
         let Some(pending) = self.pending.take() else {
             return;
         };
-        if self.text.is_empty() || self.ends_with_break {
+        if self.at_line_start {
             return;
         }
         let start = self.text.len();
@@ -367,7 +384,6 @@ impl Collapser {
         };
         runs.push_style_run(style, range);
         self.map.shift(pending.kept_unit + 1, pending.space.len());
-        self.ends_with_break = false;
     }
 
     /// Commits `text[range]` unchanged, mapping the parts outside `changes` as `exact`.
@@ -429,13 +445,13 @@ impl Collapser {
         }
         self.next_change = next;
         self.text.push_str(&text[range]);
-        self.ends_with_break = text[range].ends_with(is_segment_break);
+        self.at_line_start = text[range].ends_with(is_segment_break);
         // Collapsed white space inside the letter splits it over several commits.
         let (from, to, index) = match &self.first_letter {
             Some((letter, index)) => (
                 letter.start.clamp(start, range.end),
                 letter.end.clamp(start, range.end),
-                *index,
+                index.style,
             ),
             None => (start, start, style.style),
         };

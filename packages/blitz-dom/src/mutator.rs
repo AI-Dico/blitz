@@ -844,6 +844,8 @@ impl DocumentMutator<'_> {
     /// whose selectors depend on the attribute. `style`, `class` and `id` reach layout only
     /// through the computed style (whose diff yields the damage); other attributes may not.
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
+        let nowrap =
+            *attr == local_name!("nowrap") && self.doc.quirks_mode() == crate::QuirksMode::Quirks;
         let node = &mut self.doc.nodes[node_id];
         let is_style = *attr == local_name!("style");
         // Attributes that box construction or layout read directly. Any other attribute only
@@ -853,6 +855,11 @@ impl DocumentMutator<'_> {
             .element_data()
             .is_some_and(|element| element.name.ns == markup5ever::ns!(svg));
         let read_by_layout = is_svg
+            || (nowrap
+                && node.element_data().is_some_and(|el| {
+                    el.name.ns == markup5ever::ns!(html)
+                        && matches!(el.name.local, local_name!("td") | local_name!("th"))
+                }))
             || (*attr == local_name!("alt") && node.flags.contains(NodeFlags::IMAGE_UNAVAILABLE))
             || matches!(
                 *attr,

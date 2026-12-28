@@ -602,7 +602,12 @@ fn collect_layout_children_with_wrap(
     // Skip further construction if the node has no children or psuedo-children
     {
         let node = &doc.nodes[container_node_id];
-        if node.children.is_empty() && node.before().is_none() && node.after().is_none() {
+        if node.children.is_empty()
+            && node.before().is_none()
+            && node.after().is_none()
+            && !(*node.display_constructed_as() == Display::Table
+                && doc.quirks_mode() == crate::QuirksMode::Quirks)
+        {
             return;
         }
     }

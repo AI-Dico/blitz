@@ -1,4 +1,4 @@
-//! Quirks Standard §§3.5-7. Taffy works in logical axes: height is the block size,
+//! Quirks Standard §§3.5-7 and 3.13. Taffy works in logical axes: height is the block size,
 //! including when the root takes its writing mode from the body. Resolve the two
 //! floors with the same style getters and percentage bases as the layout itself.
 
@@ -189,15 +189,63 @@ impl LayoutPassState<'_> {
         }
         // Tables use a prebuilt grid rather than the core style. Preserve the
         // author's minimum in case this box is no longer the body next time.
-        let old_min = self.quirks_floors.minimum(id).and_then(|floor| {
+        let floor = self.quirks_floors.minimum(id);
+        let old_min = floor.and_then(|floor| {
             Some(std::mem::replace(
                 self.table_minimum(id)?,
                 taffy::LengthPercentageAuto::length(floor),
             ))
         });
         let used = std::mem::take(&mut self.used_quirks_basis);
+        // §3.13. Taffy has one box-sizing for both axes. Keep the inline axis
+        // untouched and express the cell's border-box heights in content units.
+        let previous = self.quirks_limits;
+        self.quirks_limits = floor.map(|h| (id, Some(h), None));
+        if self.nodes[id].display_constructed_as().inside() == DisplayInside::TableCell {
+            let style = self.nodes[id].layout_style();
+            if style.box_sizing() == BoxSizing::ContentBox {
+                let parent = inputs.parent_size;
+                let padding = style
+                    .padding()
+                    .resolve_or_zero(parent.width, resolve_calc_value);
+                let border = style
+                    .border()
+                    .resolve_or_zero(parent.width, resolve_calc_value);
+                let extra = (padding + border).sum_axes().height;
+                let [height, min, max] = [
+                    style
+                        .size()
+                        .height
+                        .maybe_resolve(parent.height, resolve_calc_value),
+                    style
+                        .min_size()
+                        .height
+                        .maybe_resolve(parent.height, resolve_calc_value),
+                    style
+                        .max_size()
+                        .height
+                        .maybe_resolve(parent.height, resolve_calc_value),
+                ];
+                // A cell outside a table is laid out by a flow container, which
+                // otherwise passes a known height including the edges twice.
+                if inputs.sizing_mode == taffy::SizingMode::InherentSize
+                    && (inputs.known_dimensions.height.is_none()
+                        || !self.nodes[id]
+                            .layout_parent
+                            .get()
+                            .is_some_and(|p| self.nodes[p].flags.is_table_root()))
+                {
+                    inputs.known_dimensions.height =
+                        height.map(|h| h.maybe_clamp(min, max).max(extra));
+                }
+                let content = |h: f32| (h - extra).max(0.);
+                drop(style);
+                self.quirks_limits = Some((id, min.map(content), max.map(content)));
+            }
+        }
         self.quirks_basis = basis;
         let output = self.cached_layout(node_id, inputs, block_ctx);
+        self.quirks_limits = previous;
         self.quirks_basis = inherited;
         if let Some(min) = old_min {
             *self.table_minimum(id).unwrap() = min;
