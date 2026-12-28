@@ -1,11 +1,12 @@
 use anyrender::{AntiAliasing, GlyphPixelSnap, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::node::{TextBrush, TextOverflowCut};
-use blitz_dom::{BaseDocument, NodeId};
+use blitz_dom::{BaseDocument, Node, NodeId};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
 use std::sync::Arc;
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::color::{Color, ToColorColor as _};
 use crate::text_decorations::{
@@ -117,6 +118,7 @@ pub(crate) struct RunRecord {
 pub(crate) struct DrawTextContext {
     stack: Vec<DecorationStackEntry>,
     path_scratch: Vec<NodeId>,
+    ancestors: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
     run_records: Vec<RunRecord>,
     win_ascent_ratios: WinAscentCache,
@@ -129,6 +131,8 @@ pub(crate) struct TextPaintOptions {
     pub scale: f64,
     pub brush_override: Option<Color>,
     pub hint: bool,
+    /// Whether boxes around the inline root decorate the text (not so for markers).
+    pub propagate_decorations: bool,
 }
 
 /// Visible glyph indices in paint order across all the styled runs of this line.
@@ -176,6 +180,65 @@ fn visible_glyphs(
     } else {
         0..usize::MAX
     }
+}
+
+fn is_html_table(node: &Node) -> bool {
+    node.element_data().is_some_and(|el| {
+        el.name.ns == blitz_dom::ns!(html) && el.name.local == blitz_dom::local_name!("table")
+    })
+}
+
+/// Pushes the boxes around `container` whose decorations reach its text, innermost first.
+/// A decoration propagates to all in-flow children of its box, but not into atomic inlines,
+/// floats and out-of-flow boxes: <https://drafts.csswg.org/css-text-decor-4/#line-decoration>.
+fn collect_decorating_ancestors<const QUIRKS: bool>(
+    doc: &BaseDocument,
+    container: NodeId,
+    ancestors: &mut Vec<NodeId>,
+) {
+    let mut walk = doc.get_node(container);
+    while let Some(node) = walk {
+        let parent = node.parent.and_then(|id| doc.get_node(id));
+        if QUIRKS && is_html_table(node) {
+            break;
+        }
+        if let Some(styles) = node.primary_styles()
+            // Without a box, `position` and `float` do nothing either.
+            && styles.clone_display().inside() != DisplayInside::Contents
+        {
+            // An inline button is laid out as an inline block, but by its computed display
+            // the decoration goes on, and WPT wants it to.
+            let display = styles.clone_display();
+            let atomic = display.outside() == DisplayOutside::Inline
+                && display.inside() != DisplayInside::Flow;
+            let floating = styles.clone_float().is_floating();
+            if atomic || node.is_out_of_flow() || (floating && !is_flex_or_grid_item(doc, parent)) {
+                break;
+            }
+        }
+        if let Some(parent) = parent
+            && let Some(styles) = parent.primary_styles()
+            && !styles.get_text().text_decoration_line.is_empty()
+        {
+            ancestors.push(parent.id);
+        }
+        walk = parent;
+    }
+}
+
+/// Whether the box of a child of `parent` is a flex or grid item, which cannot float.
+fn is_flex_or_grid_item<'a>(doc: &'a BaseDocument, mut parent: Option<&'a Node>) -> bool {
+    while let Some(node) = parent {
+        let Some(styles) = node.primary_styles() else {
+            return false;
+        };
+        match styles.clone_display().inside() {
+            DisplayInside::Contents => parent = node.parent.and_then(|id| doc.get_node(id)),
+            DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => return true,
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// Paints the text of `lines`. `text_overflow_cuts` is where `text-overflow` cuts the lines it
@@ -232,10 +295,12 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         scale,
         brush_override,
         hint,
+        propagate_decorations,
     } = options;
     let DrawTextContext {
         stack,
         path_scratch,
+        ancestors,
         deco_boxes,
         run_records,
         win_ascent_ratios,
@@ -244,9 +309,29 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
     path_scratch.clear();
     deco_boxes.clear();
     run_records.clear();
+    // An anonymous inline root is not on the DOM path of its runs, its container is.
+    // Generated content is a box of its own.
+    let mut container = inline_root_id;
+    while let Some(node) = doc.get_node(container)
+        && node.is_anonymous()
+        && let Some(parent) = node.parent.and_then(|id| doc.get_node(id))
+        && ![parent.before(), parent.after()].contains(&Some(container))
+    {
+        container = parent.id;
+    }
+    let root_font_size = doc
+        .get_node(container)
+        .and_then(|node| node.primary_styles())
+        .map_or(0.0, |styles| {
+            styles.get_font().font_size.used_size().px() as f64
+        });
+    ancestors.clear();
+    if propagate_decorations {
+        collect_decorating_ancestors::<QUIRKS>(doc, container, ancestors);
+    }
 
-    // Persistent stack mirroring the ancestor path (inline root -> current run's
-    // node) as we walk the runs. The `text-decoration-*` properties are *not*
+    // Persistent stack mirroring the ancestor path (decorating ancestors -> inline root ->
+    // current run's node) as we walk the runs. The `text-decoration-*` properties are *not*
     // inherited; instead a decoration set on an ancestor is propagated to the
     // descendant text it wraps. Rather than re-resolving styles for the whole
     // ancestor chain on every run, we cache each node's resolved values here and,
@@ -286,7 +371,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             let css_font_size = font_size as f64 / scale;
 
             // Reconcile the stack with this run's ancestor path. Build the path
-            // (inline root -> run node), keep the shared prefix already on the stack,
+            // (outermost ancestor -> run node), keep the shared prefix already on the stack,
             // pop the rest, and resolve styles only for the newly-descended nodes.
             path_scratch.clear();
             path_scratch.extend(style.brush.first_letter);
@@ -294,21 +379,20 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 .get_node(style.brush.id)
                 .map_or(style.brush.id, |node| node.inline_text_owner().id);
             let mut walk_id = Some(run_node_id);
+            // How many boxes at the start of the path hold the whole line.
+            let mut around_line = 0;
             while let Some(node_id) = walk_id {
                 path_scratch.push(node_id);
-                if node_id == inline_root_id {
+                if node_id == container {
+                    path_scratch.extend_from_slice(ancestors);
+                    around_line = ancestors.len() + 1;
                     break;
                 }
                 let Some(node) = doc.get_node(node_id) else {
                     break;
                 };
                 // §3.11 also applies when CSS makes a table an inline box.
-                if QUIRKS
-                    && node.element_data().is_some_and(|el| {
-                        el.name.ns == blitz_dom::ns!(html)
-                            && el.name.local == blitz_dom::local_name!("table")
-                    })
-                {
+                if QUIRKS && is_html_table(node) {
                     break;
                 }
                 walk_id = node.parent;
@@ -383,7 +467,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 (run_x0, run_x1) = (x0 as f64, x1 as f64);
             }
 
-            for entry in stack.iter() {
+            for (depth, entry) in stack.iter().enumerate() {
                 if entry.decoration.is_none() {
                     continue;
                 }
@@ -395,6 +479,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                         None => {
                             deco_boxes.push(LineDecoration {
                                 node_id: entry.node_id,
+                                around_line: depth < around_line,
                                 sticky_offset,
                                 deco: entry.decoration.clone().unwrap(),
                                 min_x: f64::INFINITY,
@@ -408,13 +493,23 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 let acc = &mut deco_boxes[idx];
                 acc.min_x = acc.min_x.min(run_x0);
                 acc.max_x = acc.max_x.max(run_x1);
+                // A box around the line decorates the root inline box, whatever is raised in it.
+                let geometry = || {
+                    let mut geometry = geometry.clone();
+                    if acc.around_line && run_node_id != container {
+                        geometry.resize(root_font_size);
+                    }
+                    geometry
+                };
                 if acc.first.is_none() {
-                    acc.first = Some(geometry.clone());
+                    acc.first = Some(geometry());
                 }
                 // A run whose innermost node is the box itself is the box's own text, so
-                // its font is the one Firefox positions and sizes the decoration with.
-                if entry.node_id == run_node_id {
-                    acc.own = Some(geometry.clone());
+                // its font is the one Firefox positions and sizes the decoration with. A box
+                // around the line has no text of its own there; its container's stands in.
+                if entry.node_id == run_node_id || (depth < around_line && run_node_id == container)
+                {
+                    acc.own = Some(geometry());
                 }
             }
 
@@ -422,6 +517,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             if style.underline.is_some() {
                 let acc = composing.get_or_insert_with(|| LineDecoration {
                     node_id: run_node_id,
+                    around_line: run_node_id == container,
                     sticky_offset,
                     deco: ResolvedDecoration::composition_underline(fill_color),
                     min_x: f64::INFINITY,
@@ -445,7 +541,6 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 win_ascent_ratios,
                 transform,
                 options,
-                inline_root_id,
             );
         }
 
@@ -468,7 +563,6 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             options,
             deco_boxes,
             win_ascent_ratios,
-            inline_root_id,
             line.metrics().baseline,
             None,
         );
@@ -479,7 +573,6 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 options,
                 std::slice::from_ref(&composing),
                 win_ascent_ratios,
-                inline_root_id,
                 line.metrics().baseline,
                 None,
             );

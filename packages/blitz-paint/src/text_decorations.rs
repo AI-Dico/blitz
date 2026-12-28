@@ -107,7 +107,7 @@ impl ResolvedDecoration {
     }
 }
 
-/// An element on the current ancestor path (inline root -> run node), caching the
+/// An element on the current ancestor path (outermost decorating box -> run node), caching the
 /// values resolved from its computed style so descending into the same node across
 /// consecutive runs doesn't re-resolve them.
 pub(crate) struct DecorationStackEntry {
@@ -251,6 +251,28 @@ pub(crate) struct DecorationRunGeometry {
     pub(crate) css_font_size: f64,
 }
 
+impl DecorationRunGeometry {
+    /// The geometry of the same font at another size.
+    pub(crate) fn resize(&mut self, css_font_size: f64) {
+        if self.css_font_size <= 0.0 || css_font_size <= 0.0 || self.css_font_size == css_font_size
+        {
+            return;
+        }
+        let ratio = (css_font_size / self.css_font_size) as f32;
+        for value in [
+            &mut self.ascent,
+            &mut self.descent,
+            &mut self.underline_offset,
+            &mut self.underline_size,
+            &mut self.strikethrough_size,
+            &mut self.font_size,
+        ] {
+            *value *= ratio;
+        }
+        self.css_font_size = css_font_size;
+    }
+}
+
 /// A decoration accumulated across the runs of a single line for one decorating box.
 ///
 /// The `text-decoration-*` properties describe the whole box, so we gather the horizontal
@@ -259,6 +281,8 @@ pub(crate) struct DecorationRunGeometry {
 pub(crate) struct LineDecoration {
     pub(crate) sticky_offset: kurbo::Vec2,
     pub(crate) node_id: NodeId,
+    /// Whether the decorating box holds the whole line: the inline root or a box around it.
+    pub(crate) around_line: bool,
     pub(crate) deco: ResolvedDecoration,
     pub(crate) min_x: f64,
     pub(crate) max_x: f64,
@@ -472,7 +496,6 @@ pub(crate) fn flush_line_decorations(
     options: TextPaintOptions,
     deco_boxes: &[LineDecoration],
     win_ascent_ratios: &mut WinAscentCache,
-    inline_root_id: NodeId,
     line_baseline: f32,
     shadow: Option<(&ResolvedTextShadow, Rect)>,
 ) {
@@ -507,8 +530,8 @@ pub(crate) fn flush_line_decorations(
                 let mut geom = first.clone();
                 // A descendant run's baseline may be shifted by `vertical-align`, but the
                 // decoration is positioned from the decorating box's own baseline. For the
-                // inline root that is the line's baseline.
-                if acc.node_id == inline_root_id {
+                // inline root and what is around it that is the line's baseline.
+                if acc.around_line {
                     geom.baseline = line_baseline;
                 }
                 geom
@@ -682,7 +705,6 @@ pub(crate) fn draw_line_text_shadows(
     win_ascent_ratios: &mut WinAscentCache,
     transform: Affine,
     options: TextPaintOptions,
-    inline_root_id: NodeId,
 ) {
     let line_metrics = line.metrics();
     let line_baseline = line_metrics.baseline;
@@ -772,7 +794,6 @@ pub(crate) fn draw_line_text_shadows(
                     options,
                     deco_boxes,
                     win_ascent_ratios,
-                    inline_root_id,
                     line_baseline,
                     Some((shadow, deco_clip)),
                 );

@@ -1,0 +1,179 @@
+//! A text decoration is drawn across all in-flow text of the box that sets it, also in block
+//! children, which have their own inline layout.
+//! <https://drafts.csswg.org/css-text-decor-4/#line-decoration>
+
+use anyrender::render_to_buffer;
+use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::DocumentConfig;
+use blitz_html::HtmlDocument;
+use blitz_traits::shell::{ColorScheme, Viewport};
+
+const WIDTH: u32 = 300;
+const HEIGHT: u32 = 200;
+const STYLE: &str = "<style>body { margin: 0; font: 20px/30px serif; color: transparent }
+    .u { text-decoration: underline solid red 2px } .o { text-decoration: overline solid red 2px }
+    table { border-spacing: 0 }</style>";
+
+/// The red rows of the page as `(first row, rows, red pixels in the first row)`.
+fn lines(doctype: &str, body: &str) -> Vec<(usize, usize, usize)> {
+    let config = DocumentConfig {
+        viewport: Some(Viewport::new(WIDTH, HEIGHT, 1.0, ColorScheme::Light)),
+        ..Default::default()
+    };
+    let mut doc = HtmlDocument::from_html(&format!("{doctype}{STYLE}{body}"), config);
+    doc.resolve_at_time_origin();
+    let pixels = render_to_buffer::<VelloCpuImageRenderer, _>(
+        |scene| blitz_paint::paint_scene(scene, &mut *doc, 1.0, WIDTH, HEIGHT, 0, 0),
+        WIDTH,
+        HEIGHT,
+    );
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for (y, row) in pixels.chunks(WIDTH as usize * 4).enumerate() {
+        let red = |p: &&[u8]| p[0] > 200 && p[1] < 50 && p[2] < 50;
+        let count = row.chunks(4).filter(red).count();
+        match out.last_mut() {
+            _ if count == 0 => {}
+            Some((start, rows, _)) if *start + *rows == y => *rows += 1,
+            _ => out.push((y, 1, count)),
+        }
+    }
+    out
+}
+
+fn same(body: &str, reference: &str) {
+    let expected = lines("<!doctype html>", reference);
+    assert_eq!(lines("<!doctype html>", body), expected, "{body}");
+}
+
+#[test]
+fn a_decoration_reaches_block_children() {
+    let one = "<div class=u>text</div>";
+    assert_eq!(lines("<!doctype html>", one).len(), 1);
+    for body in [
+        "<div class=u><div>text</div></div>",
+        "<div class=u><div><p style='margin: 0'>text</p></div></div>",
+        "<a class=u><div>text</div></a>",
+        "<span class=u><span><div>text</div></span></span>",
+        "<div class=u style='display: flex'><div>text</div></div>",
+        "<div class=u style='display: grid'><div>text</div></div>",
+        "<div class=u><table><tr><td style='padding: 0'>text</table></div>",
+        "<div class=u><div style='display: contents'>text</div></div>",
+        "<div class=u><div style='position: relative'>text</div></div>",
+        // `float` has no effect on a flex or grid item.
+        "<div class=u style='display: flex'><div style='float: left'>text</div></div>",
+        "<div class=u style='display: grid-lanes'><div style='float: left'>text</div></div>",
+        // Neither has it on an element without a box.
+        "<div class=u><div style='display: contents; float: left'><div>text</div></div></div>",
+        "<div class=u><div style='display: contents; position: absolute'><div>text</div></div></div>",
+        "<div class=u style='display: flex'><div style='display: contents'>\
+         <div style='float: left'>text</div></div></div>",
+    ] {
+        same(body, one);
+    }
+    // The anonymous boxes around a block child keep the one line of their own.
+    same(
+        "<span class=u>one<div>two</div>three</span>",
+        "<div class=u>one</div><div class=u>two</div><div class=u>three</div>",
+    );
+}
+
+#[test]
+fn a_decoration_stops_at_boxes_out_of_the_flow() {
+    for style in [
+        "display: inline-block",
+        "display: inline-flex",
+        "float: left",
+        "position: absolute",
+        "position: fixed",
+    ] {
+        let body = format!("<div class=u><div style='{style}'><div>text</div></div></div>");
+        assert_eq!(lines("<!doctype html>", &body), [], "{style}");
+        // The box and what is in it keep their own decorations.
+        let own = format!("<div class=o><div class=u style='{style}'><div>text</div></div></div>");
+        assert_eq!(lines("<!doctype html>", &own).len(), 1, "{style}");
+    }
+    let table = |class: &str| {
+        let cell = "<tr><td><div>text</div>";
+        format!("<div class=o><table {class} style='display: inline-table'>{cell}</table></div>")
+    };
+    assert_eq!(lines("<!doctype html>", &table("")), []);
+    assert_eq!(lines("<!doctype html>", &table("class=u")).len(), 1);
+    // Text next to a block child is in an anonymous box, which stops there too.
+    let mixed = "<div class=u><div style='float: left'><b>one</b><div>two</div></div></div>";
+    assert_eq!(lines("<!doctype html>", mixed), []);
+    for style in ["display: inline-block", "float: left", "position: absolute"] {
+        let generated =
+            format!("<style>p::before {{ content: 'text'; {style} }}</style><p class=u>");
+        assert_eq!(lines("<!doctype html>", &generated), [], "{style}");
+    }
+    // WPT html/rendering/widgets/button-layout/propagate-text-decoration.html
+    let button = |display: &str| {
+        let style = format!("font: inherit; color: transparent; display: {display}");
+        format!("<div class=u><input type=button value=text style='{style}'></div>")
+    };
+    assert_eq!(lines("<!doctype html>", &button("inline-block")), []);
+    assert_eq!(lines("<!doctype html>", &button("inline")).len(), 1);
+    // An element without a box sets none.
+    let contents = "<div class=u style='display: contents'><div>text</div></div>";
+    assert_eq!(lines("<!doctype html>", contents), []);
+}
+
+#[test]
+fn a_decoration_stops_at_a_table_in_quirks_mode() {
+    let table = "<div class=u><table><tr><td><div>text</div></table></div>";
+    assert_eq!(lines("<!doctype html>", table).len(), 1);
+    assert_eq!(lines("", table), []);
+    let own = "<div><table class=u><tr><td><div>text</div></table></div>";
+    assert_eq!(lines("", own).len(), 1);
+}
+
+#[test]
+fn a_decoration_from_outside_stays_on_the_baseline_of_the_line() {
+    // The first text of the line is raised, the line under it is not.
+    same(
+        "<div class=u><div><sup>a</sup>text</div></div>",
+        "<div class=u><sup>a</sup>text</div>",
+    );
+    // Also when no text of the block itself shows where that is.
+    let rows = |text: &str| {
+        let raised = "<span style='vertical-align: 10px'>a</span>";
+        let body = format!("<div class=u><div>{text}{raised}</div></div>");
+        let [(start, rows, _)] = lines("<!doctype html>", &body)[..] else {
+            panic!("not one line: {body}");
+        };
+        (start, rows)
+    };
+    assert_eq!(rows(""), rows("b"));
+}
+
+#[test]
+fn a_decoration_from_outside_has_the_size_of_the_block() {
+    // It goes to the anonymous inline box around the text of the block:
+    // WPT css/css-text-decor/text-decoration-subelements-004.html.
+    let page = |inner: &str| {
+        let style = "text-decoration: underline solid red 10%";
+        let body = format!("<div style='{style}'><div style='font-size: 30px'>{inner}</div></div>");
+        lines("<!doctype html>", &body)[0].1
+    };
+    assert_eq!(page("text"), 3);
+    for size in [10, 60] {
+        assert_eq!(
+            page(&format!("<sup style='font-size: {size}px'>text</sup>")),
+            3,
+            "{size}px"
+        );
+    }
+}
+
+#[test]
+fn markers_are_not_decorated_from_outside() {
+    same(
+        "<div class=u><ul style='margin: 0'><li>text</ul></div>",
+        "<ul style='margin: 0'><li><span class=u>text</span></ul>",
+    );
+    let cut = "width: 60px; overflow: hidden; white-space: nowrap; text-overflow: ellipsis";
+    same(
+        &format!("<div class=u><div style='{cut}'>long long text</div></div>"),
+        &format!("<div style='{cut}'><span class=u>long long text</span></div>"),
+    );
+}

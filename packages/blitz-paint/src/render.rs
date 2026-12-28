@@ -469,6 +469,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     scale: self.scale,
                     brush_override: Some(Color::BLACK),
                     hint: self.visual_zoom == 1.0,
+                    propagate_decorations: true,
                 };
                 let mut draw_text_context = self.draw_text_context.borrow_mut();
                 crate::text::stroke_text(
@@ -1173,6 +1174,7 @@ impl ElementCx<'_, '_> {
             let options = TextPaintOptions {
                 marker_clip: (cut.marker_x < left || cut.marker_x + advance > right)
                     .then_some((left - cut.marker_x, right - cut.marker_x)),
+                propagate_decorations: false,
                 ..options
             };
             crate::text::stroke_text(
@@ -1330,6 +1332,7 @@ impl ElementCx<'_, '_> {
                 scale: self.scale,
                 brush_override: None,
                 hint: self.visual_zoom == 1.0,
+                propagate_decorations: true,
             };
             let mut draw_text_context = self.context.draw_text_context.borrow_mut();
             crate::text::stroke_text(
@@ -1429,6 +1432,7 @@ impl ElementCx<'_, '_> {
                         scale: self.scale,
                         brush_override,
                         hint: self.visual_zoom == 1.0,
+                        propagate_decorations: false,
                     },
                     self.node.id,
                     &mut draw_text_context,
@@ -1520,6 +1524,7 @@ impl ElementCx<'_, '_> {
                     scale: self.scale,
                     brush_override: None,
                     hint: self.visual_zoom == 1.0,
+                    propagate_decorations: false,
                 },
                 self.node.id,
                 &mut draw_text_context,
