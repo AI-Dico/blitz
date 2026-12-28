@@ -616,6 +616,8 @@ pub struct TableCell {
     pub column: u16,
     /// The number of columns the cell spans
     pub colspan: u16,
+    /// The number of rows the cell spans
+    rowspan: u16,
     /// The cell's specified width (border-box lengths and percentages)
     pub width: ColumnWidth,
     /// Definite height in the cell's box-sizing units, before adding edges.
@@ -663,6 +665,8 @@ struct ColumnCursor {
     num_columns: u16,
     /// For each column, the number of further rows it is occupied by a rowspan cell
     rowspans: Vec<u16>,
+    /// The index of the first cell of the current row group
+    group_start: usize,
 }
 
 impl ColumnCursor {
@@ -691,6 +695,25 @@ impl ColumnCursor {
         }
         self.col = end;
         self.num_columns = self.num_columns.max(end);
+    }
+
+    /// End the current row group (which may be a run of rows without a group element).
+    /// No cell spans rows past its end:
+    /// <https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-ending-a-row-group>
+    fn end_row_group(&mut self, cells: &mut [TableCell], rows: &mut [TableRow]) {
+        for cell in &mut cells[self.group_start..] {
+            let rows_left = rows.len().saturating_sub(cell.row as usize).max(1);
+            cell.rowspan = cell.rowspan.min(rows_left.min(u16::MAX as usize) as u16);
+            cell.style.grid_row.end = style_helpers::span(cell.rowspan);
+            if cell.rowspan == 1
+                && cell.height.is_some()
+                && let Some(row) = rows.get_mut(cell.row as usize)
+            {
+                row.is_constrained = true;
+            }
+        }
+        self.group_start = cells.len();
+        self.rowspans.fill(0);
     }
 }
 
@@ -913,6 +936,7 @@ pub(crate) fn build_table_context(
             );
         }
     }
+    cursor.end_row_group(&mut cells, &mut rows);
     if quirks {
         for cell in &mut cells {
             let node = &doc.nodes[cell.node_id];
@@ -1310,6 +1334,10 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
         | DisplayInside::Contents => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             doc.discard_layout_box(node_id);
+            let is_group = display.inside() != DisplayInside::Contents;
+            if is_group {
+                cursor.end_row_group(cells, rows);
+            }
             let first_row = rows.len();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
@@ -1331,7 +1359,8 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 );
             }
             doc.nodes[node_id].children = children;
-            if display.inside() != DisplayInside::Contents {
+            if is_group {
+                cursor.end_row_group(cells, rows);
                 for row in &mut rows[first_row..] {
                     row.group.get_or_insert(node_id);
                 }
@@ -1387,10 +1416,11 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 .and_then(|val| val.parse::<u16>().ok())
                 .map(|v| v.clamp(1, MAX_SPAN))
                 .unwrap_or(1);
+            // 0 stands for all rows left in the row group (see `end_row_group`)
             let rowspan: u16 = node
                 .attr(local_name!("rowspan"))
                 .and_then(|val| val.parse::<u16>().ok())
-                .map(|v| v.clamp(1, 65534))
+                .map(|v| if v == 0 { u16::MAX } else { v })
                 .unwrap_or(1);
             let mut style = table_taffy_style(stylo_style, wm);
             let col = cursor.next_free();
@@ -1482,18 +1512,13 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
             };
             style.grid_row = taffy::Line {
                 start: style_helpers::line(*row as i16),
-                end: style_helpers::span(rowspan),
+                end: style_helpers::span(1), // See `end_row_group`
             };
             // CSS 2.1 §17.5.3: a cell height is a floor on the row, not a
             // definite grid item size. Let the cell stretch to the final track.
             let height = style.size.height.maybe_resolve(None, resolve_calc_value);
             if height.is_some() {
                 style.size.height = style_helpers::auto();
-                if rowspan == 1
-                    && let Some(row) = rows.last_mut()
-                {
-                    row.is_constrained = true;
-                }
             }
 
             let width = match style.size.width.tag() {
@@ -1519,6 +1544,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 row: row.saturating_sub(1),
                 column: col,
                 colspan: colspan.max(1),
+                rowspan,
                 width,
                 height,
                 border_width,

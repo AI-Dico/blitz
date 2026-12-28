@@ -114,3 +114,65 @@ fn columns_share_the_width_that_the_limits_of_the_table_leave() {
         }
     }
 }
+
+/// The heights of `ids` in a table without spacing or padding.
+fn heights<const N: usize>(table: &str, ids: [&str; N]) -> [f32; N] {
+    let harness = Harness::from_html(&format!(
+        "<!DOCTYPE html><style>td {{ padding: 0 }}</style>{table}"
+    ));
+    ids.map(|id| harness.layout_rect(id).height)
+}
+
+#[test]
+fn rowspans_end_with_their_row_group() {
+    // css-tables/zero-rowspan-001 and -002; HTML's algorithm for ending a row group
+    let page = |span: &str, group: &str| {
+        format!(
+            "<table id=t cellpadding=0 style='border-spacing:0 5px'><{group}>\
+             <tr><td id=a rowspan={span}><td height=10><tr><td id=b width=10 height=10></{group}>\
+             <tbody><tr><td id=c width=40 height=10><td height=10></table>"
+        )
+    };
+    // Rows without a row group are one as well.
+    for group in ["thead", "tbody", "tbody style='display:contents'"] {
+        for span in ["0", "2", "9", "65535"] {
+            let html = page(span, group);
+            // Two rows and the spacing between them; three rows and four spacings
+            assert_eq!(heights(&html, ["#a", "#t"]), [25., 50.], "{span} {group}");
+            // The column of `a` is free again in the next group.
+            assert_eq!(widths(&html, ["#a", "#c"]), [40.; 2], "{span} {group}");
+        }
+        assert_eq!(heights(&page("1", group), ["#a", "#t"]), [10., 50.]);
+    }
+    let table = |rows: &str| {
+        let html = format!("<table id=t style='border-spacing:0 5px'>{rows}</table>");
+        heights(&html, ["#a", "#t"])
+    };
+    let first = "<tr><td id=a rowspan=9><td height=10>";
+    let rows = "<tbody style='display:contents'><tr><td height=10>";
+    // The rows on both sides of the edge of a `display: contents` box are in the same group,
+    // here the last of the table.
+    assert_eq!(
+        table(&format!("<tbody style='display:contents'>{first}{rows}")),
+        [25., 35.]
+    );
+    // The rows after a row group are not in it.
+    assert_eq!(table(&format!("<tbody>{first}{rows}")), [10., 35.]);
+}
+
+#[test]
+fn a_cell_that_spans_only_its_own_row_fixes_its_height() {
+    // The row with the 10px cell gets none of the spare height, also if the cell would span
+    // more rows than its row group has.
+    for span in [1, 2, 0] {
+        let html = format!(
+            "<table height=100 style='border-spacing:0'><tr><td id=a rowspan={span} height=10>\
+             <tbody><tr><td id=b></table>"
+        );
+        assert_eq!(heights(&html, ["#a", "#b"]), [10., 90.], "{span}");
+    }
+    // A cell of two rows fixes neither.
+    let html = "<table height=100 style='border-spacing:0'><tr><td id=a rowspan=2 height=10>\
+                <td id=b><tr><td id=c></table>";
+    assert_eq!(heights(html, ["#a", "#b", "#c"]), [100., 50., 50.]);
+}
