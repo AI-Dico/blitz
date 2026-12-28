@@ -111,28 +111,6 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         self.open(style, parent_style, white_space, transform);
     }
 
-    /// Override whitespace for direct text without creating another alignment box.
-    pub fn push_contents_span<'p>(
-        &mut self,
-        properties: impl Iterator<Item = StyleProperty<'p, B>>,
-        transform: CaseTransform,
-    ) {
-        let parent = self.scratch.spans.last().unwrap();
-        let mut white_space = parent.white_space;
-        let text_style = self.runs.push_modified_style(
-            parent.text_style,
-            Some(parent.style),
-            properties
-                .inspect(|p| white_space.apply(p))
-                .chain(parent.text_height.map(StyleProperty::LineHeight))
-                .chain([StyleProperty::VerticalAlign(
-                    parley::VerticalAlign::BASELINE,
-                )]),
-        );
-        self.open(parent.style, parent.parent_style, white_space, transform);
-        self.scratch.spans.last_mut().unwrap().text_style = text_style;
-    }
-
     fn open(
         &mut self,
         style: u16,

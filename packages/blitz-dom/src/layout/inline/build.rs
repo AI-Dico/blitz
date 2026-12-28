@@ -267,6 +267,34 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         }
     }
 
+    /// Text directly in a `display: contents` element inherits from it, but no box with that
+    /// style is around the text (and the element itself is not in an anonymous block that its
+    /// children were put into). Opens a span with the style if `node` is such text.
+    fn push_contents_style(
+        builder: &mut Builder,
+        nodes: &crate::NodeTree,
+        node: &crate::Node,
+        span: NodeId,
+    ) -> bool {
+        let Some(parent) = node.parent.map(|id| &nodes[id]) else {
+            return false;
+        };
+        let is_contents = |d: Display| d.inside() == DisplayInside::Contents;
+        let Some(style) = parent
+            .primary_styles()
+            .filter(|_| parent.display_style().is_some_and(is_contents))
+        else {
+            return false;
+        };
+        let text_style = parley::TextStyle {
+            // Not inherited
+            vertical_align: parley::VerticalAlign::BASELINE,
+            ..stylo_to_parley::style(span, &style)
+        };
+        builder.push_span(text_style, stylo_to_parley::case_transform(&style));
+        true
+    }
+
     fn build_inline_layout_recursive<const QUIRKS: bool>(
         builder: &mut Builder,
         boxes: &mut InlineBoxes,
@@ -298,40 +326,22 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                 match (display.outside(), display.inside()) {
                     (DisplayOutside::None, DisplayInside::None) => {}
                     (DisplayOutside::None, DisplayInside::Contents) => {
-                        let properties = style.map(|s| {
-                            [
-                                parley::StyleProperty::WhiteSpaceCollapse(
-                                    stylo_to_parley::white_space_collapse(
-                                        s.clone_white_space_collapse(),
-                                    ),
-                                ),
-                                parley::StyleProperty::TextWrapMode(
-                                    stylo_to_parley::text_wrap_mode(s.clone_text_wrap_mode()),
-                                ),
-                                parley::StyleProperty::CollapsedSpace(
-                                    stylo_to_parley::collapsed_space(s.clone_text_transform()),
-                                ),
-                            ]
-                        });
-                        let properties = properties.into_iter().flatten();
-                        if QUIRKS {
-                            builder.push_contents_span(properties, text_transform);
-                        } else {
-                            builder.push_modified_span(properties, text_transform);
-                        }
                         build_inline_children::<QUIRKS>(builder, boxes, nodes, node, span, letter);
-                        builder.pop_span();
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow)
                         if !node.is_inline_box_element() =>
                     {
                         let edges = QUIRKS && style.is_some() && has_inline_edges(node, boxes);
                         if *tag_name == local_name!("br") {
+                            let in_contents = push_contents_style(builder, nodes, node, span);
                             // TODO: update span id for br spans
                             if QUIRKS {
                                 builder.push_quirks_line_break(node_id.as_u64());
                             } else {
                                 builder.push_line_break(node_id.as_u64());
+                            }
+                            if in_contents {
+                                builder.pop_span();
                             }
                         } else if QUIRKS && boxes.image_quirk && *tag_name == local_name!("wbr") {
                             // Keep the source boundary for §3.8, without inserting
@@ -424,6 +434,7 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                 };
             }
             NodeData::Text(data) => {
+                let in_contents = push_contents_style(builder, nodes, node, span);
                 if let Some((target, range, id)) = letter
                     && *target == node_id
                     && let Some(style) = nodes[*id].primary_styles()
@@ -439,6 +450,9 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                     );
                 } else {
                     builder.push_text(node_id.as_u64(), &data.content);
+                }
+                if in_contents {
+                    builder.pop_span();
                 }
             }
             NodeData::Comment { .. } => {

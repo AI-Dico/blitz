@@ -169,3 +169,124 @@ fn block_inside_contents_inside_inline_fills_width() {
         "block hoisted through display:contents into an inline must fill the container width"
     );
 }
+
+/// Where `#end` is in a `#box` that holds `inside`, and the size of the box.
+fn line_metrics(doctype: &str, css: &str, inside: &str) -> [f32; 4] {
+    let harness = blitz_test_harness::Harness::from_html(&format!(
+        "{doctype}<body style='font:16px sans-serif'><div id=box style='float:left;{css}'>{inside}\
+         <i id=end style='display:inline-block;width:5px;height:3px'></i></div>"
+    ));
+    let (of, end) = (harness.layout_rect("#box"), harness.layout_rect("#end"));
+    [of.width, of.height, end.x, end.y]
+}
+
+const INHERITED: [&str; 10] = [
+    "font-size:40px",
+    "line-height:70px",
+    "font-weight:bold",
+    "font-family:monospace",
+    "letter-spacing:3px",
+    "word-spacing:9px",
+    "white-space:pre",
+    "text-transform:uppercase",
+    "word-break:break-all",
+    "overflow-wrap:anywhere",
+];
+
+#[test]
+fn text_directly_in_contents_has_its_inherited_style() {
+    // CSS Display 3, 2.5: only box generation is affected, so the text looks as in a `span`.
+    // Block and flex containers wrap the text without the contents element around it.
+    let contexts = [
+        ("", "one @ two", "span"),
+        ("", "<u style='font-size:30px'>one @</u> two", "span"),
+        (
+            "",
+            "<u style='vertical-align:super;font-size:12px'>one @</u> two",
+            "span",
+        ),
+        ("", "<p style='margin:0'>p</p>one @ two", "span"),
+        ("display:flex", "@", "div"),
+        ("display:grid", "<b>one</b> @", "div"),
+        ("display:table;border-spacing:0", "@", "span"),
+    ];
+    for (doctype, contexts) in [("<!DOCTYPE html>", &contexts[..]), ("", &contexts[..1])] {
+        for &(display, inside, tag) in contexts {
+            for style in INHERITED {
+                // The last two show in a narrow box.
+                let narrow = style.starts_with("word-b") || style.starts_with("overflow");
+                let css = format!("{display};width:{}", if narrow { "60px" } else { "auto" });
+                let text = "words  in\nsupercalifragilistic";
+                let metrics =
+                    |element: &str| line_metrics(doctype, &css, &inside.replace('@', element));
+                let expected = metrics(&format!("<{tag} style='{style}'>{text}</{tag}>"));
+                let plain = metrics(&format!("<{tag}>{text}</{tag}>"));
+                assert!(expected != plain || inside != "one @ two", "{style}");
+                for contents in [
+                    format!("<div style='display:contents;{style}'>{text}</div>"),
+                    format!(
+                        "<div style='display:contents;{style}'><s style='display:contents'>{text}</s></div>"
+                    ),
+                    // Not inherited, and there is no box to align
+                    format!(
+                        "<div style='display:contents;vertical-align:9px;{style}'>{text}</div>"
+                    ),
+                ] {
+                    assert_eq!(
+                        metrics(&contents),
+                        expected,
+                        "{doctype} {css} {inside} {contents}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn boxes_in_contents_align_with_the_box_around_it() {
+    let standards = "<!DOCTYPE html>";
+    let inner = "<b style='font-size:10px;vertical-align:middle'>b</b>";
+    for doctype in [standards, ""] {
+        let contents = format!("x<s style='display:contents;font-size:40px'>a{inner}</s>");
+        let expected = format!("x<s style='font-size:40px'>a</s>{inner}");
+        assert_eq!(
+            line_metrics(doctype, "", &contents),
+            line_metrics(doctype, "", &expected),
+            "{doctype}"
+        );
+    }
+    // A forced break has the style of the element as well.
+    let contents = "x<br><s style='display:contents;font-size:40px'><br></s>";
+    let expected = "x<br><s style='font-size:40px'><br></s>";
+    let metrics = |inside| line_metrics(standards, "", inside);
+    assert_eq!(metrics(contents), metrics(expected));
+}
+
+#[test]
+fn changing_the_font_of_contents_reaches_its_text() {
+    for inside in ["", "<p>p</p>"] {
+        let page = |style: &str| {
+            format!(
+                "<div id=box style='float:left'>{inside}\
+                 <s id=c style='display:contents;{style}'>text</s></div>"
+            )
+        };
+        let size = |doc: &HtmlDocument| {
+            let id = doc.query_selector("#box").unwrap().unwrap();
+            let size = doc.get_node(id).unwrap().final_layout().size;
+            (size.width, size.height)
+        };
+        let mut doc = layout_doc(&page(""));
+        let old = size(&doc);
+        for style in ["font-size:40px", "font-size:40px;letter-spacing:3px", ""] {
+            let id = doc.query_selector("#c").unwrap().unwrap();
+            let name = blitz_dom::QualName::new(None, blitz_dom::ns!(), "style".into());
+            let value = format!("display:contents;{style}");
+            doc.mutate().set_attribute(id, name, &value);
+            doc.resolve_at_time_origin();
+            assert_eq!(size(&doc), size(&layout_doc(&page(style))), "{style}");
+            assert_eq!(size(&doc) == old, style.is_empty(), "{style}");
+        }
+    }
+}
