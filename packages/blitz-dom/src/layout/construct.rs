@@ -131,7 +131,23 @@ impl LayoutChildren {
     }
 
     fn create_anonymous_block(&mut self, container_node_id: NodeId, doc: &mut BaseDocument) {
-        use style::selector_parser::PseudoElement;
+        let node_id =
+            doc.create_anonymous_box(container_node_id, &PseudoElement::ServoAnonymousBox);
+        self.children.push(node_id);
+        self.anonymous_block_id = Some(node_id);
+        self.anonymous_blocks.push(node_id);
+    }
+}
+
+impl BaseDocument {
+    /// Create an anonymous box of the kind `pseudo` that inherits from `container_node_id`.
+    /// The caller records it in the `anonymous_blocks` of that node.
+    pub(crate) fn create_anonymous_box(
+        &mut self,
+        container_node_id: NodeId,
+        pseudo: &PseudoElement,
+    ) -> NodeId {
+        let doc = self;
 
         const NAME: QualName = QualName {
             prefix: None,
@@ -147,11 +163,9 @@ impl LayoutChildren {
         let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
         let read_guard = doc.guard.read();
         let guards = StylesheetGuards::same(&read_guard);
-        let style = doc.stylist.style_for_anonymous::<BlitzNode>(
-            &guards,
-            &PseudoElement::ServoAnonymousBox,
-            &parent_style,
-        );
+        let style = doc
+            .stylist
+            .style_for_anonymous::<BlitzNode>(&guards, pseudo, &parent_style);
         let mut stylo_element_data = StyloElementData {
             damage: ALL_DAMAGE,
             ..Default::default()
@@ -176,9 +190,7 @@ impl LayoutChildren {
             .layout_parent
             .set(Some(container_node_id));
 
-        self.children.push(node_id);
-        self.anonymous_block_id = Some(node_id);
-        self.anonymous_blocks.push(node_id);
+        node_id
     }
 }
 
@@ -481,6 +493,11 @@ impl BaseDocument {
             input.placeholder = None;
         }
         node.layout_parent.set(None);
+        // A flattened row or row group owns the anonymous cells around its children.
+        for anon in std::mem::take(&mut node.anonymous_blocks) {
+            self.deallocate_anonymous_block(anon);
+        }
+        let node = &mut self.nodes[id];
         if node.layout_children.get_mut().take().is_none() {
             return;
         }
@@ -494,9 +511,6 @@ impl BaseDocument {
         if let Some(el) = node.element_data_mut() {
             el.layout_data = None;
             el.transform = None;
-        }
-        for anon in std::mem::take(&mut node.anonymous_blocks) {
-            self.deallocate_anonymous_block(anon);
         }
     }
 }

@@ -7,13 +7,14 @@ use stylo_taffy::{CopyStyleGetters, WritingModeExt};
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
 use style::properties::style_structs::Border;
+use style::selector_parser::PseudoElement;
 use style::servo_arc::Arc as ServoArc;
 use style::typed_om::NumericBaseType;
 use style::values::computed::calc::CalcPercentageLeaf;
 use style::values::computed::length_percentage::{
     CalcLengthPercentage, CalcNode, ComputedLeaf, Unpacked as UnpackedLengthPercentage,
 };
-use style::values::computed::{Length, LengthPercentage};
+use style::values::computed::{Display, Length, LengthPercentage};
 use style::values::generics::Optional;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style::{
@@ -667,10 +668,23 @@ struct ColumnCursor {
     rowspans: Vec<u16>,
     /// The index of the first cell of the current row group
     group_start: usize,
+    /// The row that a cell goes into, if there is one
+    open_row: Option<RowKind>,
+    /// The anonymous cell that the next child goes into if it is not a table part
+    open_cell: Option<NodeId>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowKind {
+    Element,
+    /// Generated around children of a table or row group that belong in a row
+    Anonymous,
 }
 
 impl ColumnCursor {
-    fn start_row(&mut self) {
+    fn start_row(&mut self, kind: RowKind) {
+        self.open_row = Some(kind);
+        self.open_cell = None;
         self.col = 0;
         for remaining in self.rowspans.iter_mut() {
             *remaining = remaining.saturating_sub(1);
@@ -697,6 +711,12 @@ impl ColumnCursor {
         self.num_columns = self.num_columns.max(end);
     }
 
+    /// End the anonymous boxes around the children before a table part that is not a cell
+    fn close_run(&mut self) {
+        self.open_cell = None;
+        self.open_row.take_if(|kind| *kind == RowKind::Anonymous);
+    }
+
     /// End the current row group (which may be a run of rows without a group element).
     /// No cell spans rows past its end:
     /// <https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-ending-a-row-group>
@@ -713,6 +733,8 @@ impl ColumnCursor {
             }
         }
         self.group_start = cells.len();
+        self.open_row = None;
+        self.open_cell = None;
         self.rowspans.fill(0);
     }
 }
@@ -727,7 +749,8 @@ pub struct TableColumn {
 #[derive(Debug, Clone)]
 pub struct TableRow {
     // kind: TableItemKind,
-    pub node_id: NodeId,
+    /// The row's element, unless it is an anonymous row
+    pub node_id: Option<NodeId>,
     /// The row group (if any) that contains the row
     pub group: Option<NodeId>,
     /// The row's specified `height`, if it is a length
@@ -916,6 +939,8 @@ pub(crate) fn build_table_context(
     for order in 0..3 {
         for child_id in children.iter().copied() {
             if row_group_order(doc, child_id) != order {
+                // The rows on both sides of a header or footer are not in the same group.
+                cursor.end_row_group(&mut cells, &mut rows);
                 continue;
             }
             collect(
@@ -1278,6 +1303,59 @@ fn collect_columns(
     }
 }
 
+/// Whether a child of a table, row group or row belongs in an anonymous cell because it is not a
+/// table part. `open` says that the child before it is in such a cell.
+fn goes_in_anonymous_cell(doc: &BaseDocument, node: &Node, open: bool) -> bool {
+    let Some(display) = node.display_style() else {
+        // White space alone generates no cell, but is kept between the boxes in one
+        // (https://drafts.csswg.org/css-tables-3/#fixup-algorithm).
+        return matches!(node.data, crate::NodeData::Text(_))
+            && (open || !node.is_whitespace_node());
+    };
+    match display.inside() {
+        DisplayInside::None => false,
+        // Not looked through if it can go into the cell as a whole, so that its text keeps
+        // the style it inherits from the node.
+        DisplayInside::Contents => {
+            has_table_part(doc, node, false) && !contents_hold_internal_box(doc, node)
+        }
+        _ if node.is_out_of_flow() => open,
+        _ => !is_internal_table_box(display),
+    }
+}
+
+fn is_internal_table_box(display: Display) -> bool {
+    matches!(
+        display.outside(),
+        DisplayOutside::TableCaption | DisplayOutside::InternalTable
+    )
+}
+
+/// Whether a `display: contents` node adds rows, cells or other table parts to the table around it
+fn contents_hold_internal_box(doc: &BaseDocument, node: &Node) -> bool {
+    node.children.iter().any(|&id| {
+        let child = &doc.nodes[id];
+        child.display_style().is_some_and(|display| {
+            if display.inside() == DisplayInside::Contents {
+                contents_hold_internal_box(doc, child)
+            } else {
+                is_internal_table_box(display)
+            }
+        })
+    })
+}
+
+/// Create an anonymous cell around a child of a table, row group or row, which owns the cell.
+fn wrap_in_anonymous_cell(doc: &mut BaseDocument, child_id: NodeId) -> NodeId {
+    let parent = doc.nodes[child_id].parent.unwrap();
+    let cell = doc.create_anonymous_box(parent, &PseudoElement::ServoAnonymousTableCell);
+    doc.nodes[parent].anonymous_blocks.push(cell);
+    // The new box carries damage, so the pass that clears it must come by.
+    doc.nodes[parent].mark_damaged();
+    doc.nodes[cell].children.push(child_id);
+    cell
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_table_cells<const VERTICAL_ROWS: bool>(
     doc: &mut BaseDocument,
@@ -1295,9 +1373,20 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
     first_cell_border: &mut Option<ServoArc<Border>>,
     percent_columns: &mut Vec<(u16, f32, f32)>,
 ) {
+    // CSS 2.1 17.2.1: consecutive children that are not table parts share an anonymous cell.
+    let is_wrapped = goes_in_anonymous_cell(doc, &doc.nodes[node_id], cursor.open_cell.is_some());
+    let mut node_id = node_id;
+    if is_wrapped {
+        if let Some(cell) = cursor.open_cell {
+            doc.nodes[cell].children.push(node_id);
+            return;
+        }
+        node_id = wrap_in_anonymous_cell(doc, node_id);
+    }
+
     let node = &mut doc.nodes[node_id];
 
-    if !node.is_element() {
+    if !node.is_element() && !is_wrapped {
         return;
     }
 
@@ -1323,6 +1412,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
     }
 
     if display.outside() == DisplayOutside::TableCaption {
+        cursor.close_run();
         captions.push(node_id);
         return;
     }
@@ -1369,7 +1459,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
         DisplayInside::TableRow => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             *row += 1;
-            cursor.start_row();
+            cursor.start_row(RowKind::Element);
 
             let height = node.primary_styles().and_then(|style| {
                 let height = stylo_taffy::convert::dimension(if VERTICAL_ROWS {
@@ -1380,7 +1470,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
             });
             rows.push(TableRow {
-                node_id,
+                node_id: Some(node_id),
                 group: None,
                 height,
                 is_constrained: height.is_some(),
@@ -1407,9 +1497,22 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 );
             }
             doc.nodes[node_id].children = children;
+            cursor.open_row = None;
+            cursor.open_cell = None;
         }
         DisplayInside::TableCell => {
             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+            if cursor.open_row.is_none() {
+                *row += 1;
+                cursor.start_row(RowKind::Anonymous);
+                rows.push(TableRow {
+                    node_id: None,
+                    group: None,
+                    height: None,
+                    is_constrained: false,
+                });
+            }
+            cursor.open_cell = is_wrapped.then_some(node_id);
             let stylo_style = &node.primary_styles().unwrap();
             let colspan: u16 = node
                 .attr(local_name!("colspan"))
@@ -1434,7 +1537,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 style.border = taffy::Rect::ZERO.map(style_helpers::length);
             }
 
-            if first_cell_border.is_none() {
+            if first_cell_border.is_none() && !is_wrapped {
                 *first_cell_border = Some(stylo_style.clone_border());
             }
 
@@ -1553,22 +1656,9 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
 
             cursor.place(colspan, rowspan);
         }
-        DisplayInside::Flow
-        | DisplayInside::FlowRoot
-        | DisplayInside::Flex
-        | DisplayInside::Grid
-        | DisplayInside::GridLanes
-        | DisplayInside::Ruby
-        | DisplayInside::RubyBase
-        | DisplayInside::RubyBaseContainer
-        | DisplayInside::RubyText
-        | DisplayInside::RubyTextContainer
-        | DisplayInside::WebkitBox
-        | DisplayInside::TableColumnGroup
-        | DisplayInside::TableColumn
-        | DisplayInside::Table
-        | DisplayInside::Math
-        | DisplayInside::None => {
+        // Only columns are left, which `collect_columns` has handled.
+        _ => {
+            cursor.close_run();
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             // A previously laid-out subtree may now be ignored by the table.
             doc.iter_subtree_mut(node_id, |id, doc| doc.discard_layout_box(id));

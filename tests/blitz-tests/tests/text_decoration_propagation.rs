@@ -119,6 +119,38 @@ fn a_decoration_stops_at_boxes_out_of_the_flow() {
 }
 
 #[test]
+fn content_directly_in_a_table_is_painted_and_decorated() {
+    for display in ["table", "inline-table"] {
+        let cell =
+            "<div style='display: table-row'><div style='display: table-cell'>text</div></div>";
+        let table =
+            |inside: &str| format!("<div class=u style='display: {display}'>{inside}</div>");
+        assert_eq!(lines("<!doctype html>", &table(cell)).len(), 1);
+        for inside in [
+            "text",
+            "<div>text</div>",
+            "<span>text</span>",
+            "<div style='display: table-row'>text</div>",
+        ] {
+            same(&table(inside), &table(cell));
+            // An inline-table is an atomic inline: no decoration from around it.
+            let outer = |inside: &str| {
+                let line = "text-decoration: line-through solid red 2px";
+                format!("<div style='{line}'>{inside}</div>")
+            };
+            let count = if display == "table" { 2 } else { 1 };
+            let both = outer(&table(inside));
+            assert_eq!(lines("<!doctype html>", &both).len(), count, "{both}");
+        }
+    }
+    // The row decorates the cells in it, generated or not.
+    same(
+        "<div style='display: table'><div class=u style='display: table-row'>text</div></div>",
+        "<div class=u style='display: table'>text</div>",
+    );
+}
+
+#[test]
 fn a_decoration_stops_at_a_table_in_quirks_mode() {
     let table = "<div class=u><table><tr><td><div>text</div></table></div>";
     assert_eq!(lines("<!doctype html>", table).len(), 1);

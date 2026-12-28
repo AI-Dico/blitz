@@ -233,18 +233,25 @@ impl BaseDocument {
             return RestyleDamage::empty();
         }
 
-        // Cascade once from the owner, sharing the result across its anonymous boxes.
+        // Cascade once from the owner, sharing the result across its anonymous boxes. Those of
+        // a table, row group or row are cells, those of other containers blocks.
+        let is_cell = |id: &NodeId| {
+            let display = self.nodes.get(*id).and_then(|node| node.display_style());
+            display.is_some_and(|d| d.inside() == DisplayInside::TableCell)
+        };
+        let pseudo = if self.nodes[node_id].anonymous_blocks.iter().any(is_cell) {
+            PseudoElement::ServoAnonymousTableCell
+        } else {
+            PseudoElement::ServoAnonymousBox
+        };
         let style = {
             let Some(parent_style) = self.nodes[node_id].primary_styles() else {
                 return RestyleDamage::empty();
             };
             let read_guard = self.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            self.stylist.style_for_anonymous::<BlitzNode>(
-                &guards,
-                &PseudoElement::ServoAnonymousBox,
-                &parent_style,
-            )
+            self.stylist
+                .style_for_anonymous::<BlitzNode>(&guards, &pseudo, &parent_style)
         };
 
         // Inline roots also read non-inherited overflow properties from their owner.

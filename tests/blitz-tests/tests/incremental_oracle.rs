@@ -524,6 +524,54 @@ fn nested_subgrids() {
     });
 }
 
+/// The anonymous cells of a table belong to rows and row groups, which have no box
+#[test]
+fn anonymous_table_cells() {
+    let mut oracle = Oracle::new(
+        r#"<style>#row:hover { color: red; } #group:hover { font-size: 30px; }</style>
+        <div id="table" style="display:table;">
+            lead <b>bold</b>
+            <div id="group" style="display:table-row-group;">
+                <div id="row" style="display:table-row;">
+                    text
+                    <div id="cell" style="display:table-cell;">cell</div>
+                    <div id="block" style="width:30px; height:20px;"></div>
+                </div>
+                tail
+            </div>
+        </div>"#,
+    );
+    // A change of the table alone builds new cells in the row.
+    oracle.step("spacing", |doc| {
+        set_style(doc, "#table", "display:table; border-spacing:5px;")
+    });
+    oracle.step("nothing", |_| {});
+    let (x, y) = center(&oracle.inc, "#block");
+    oracle.step("hover on", |doc| {
+        assert!(doc.set_hover_to(x, y));
+    });
+    oracle.step("hover off", |doc| {
+        assert!(doc.set_hover_to(390.0, 390.0));
+    });
+    oracle.step("size in a cell", |doc| {
+        set_style(doc, "#block", "width:50px; height:70px;")
+    });
+    for display in [
+        "none",
+        "block",
+        "inline",
+        "table-cell",
+        "table-row",
+        "contents",
+    ] {
+        for target in ["#block", "#cell", "#row", "#group"] {
+            oracle.step(&format!("{target} display:{display}"), |doc| {
+                set_style(doc, target, &format!("display:{display};"))
+            });
+        }
+    }
+}
+
 /// Build a subtree containing inline text and a block: `<div id=..>hello <b>x</b><div style=height:6px></div> world</div>`
 fn build_subtree(doc: &mut HtmlDocument, subtree_id: &str) -> NodeId {
     let mut m = doc.mutate();

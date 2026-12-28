@@ -654,9 +654,15 @@ th {
     text-align: -moz-center-or-inherit;
 }
 
-:is(tr, tbody, thead, tfoot, table)>form:-moz-is-html {
+/* Not `:-moz-is-html`, which Servo's Stylo does not parse: the rule would be dropped */
+:is(tr, tbody, thead, tfoot, table)>form {
     /* Important: don't show these forms in HTML */
     display: none !important;
+}
+
+/* Table layout wraps the children of tables, row groups and rows that are not table parts */
+*|*::-servo-anonymous-table-cell {
+    display: table-cell;
 }
 
 table[bordercolor]>tbody,

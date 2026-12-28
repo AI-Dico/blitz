@@ -326,7 +326,10 @@ impl BaseDocument {
                 let mut collected = LayoutChildren::default();
                 let mut first_letter = collect_layout_children(doc, node_id, &mut collected);
                 let layout_children = collected.children;
-                doc.nodes[node_id].anonymous_blocks = collected.anonymous_blocks;
+                // A table already owns its anonymous cells.
+                doc.nodes[node_id]
+                    .anonymous_blocks
+                    .extend(collected.anonymous_blocks);
 
                 // Recurse into newly collected layout children
                 for child_id in layout_children.iter().copied() {

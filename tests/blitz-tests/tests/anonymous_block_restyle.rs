@@ -352,3 +352,45 @@ fn non_inherited_restyle_retains_anonymous_style_allocation() {
     let current = doc.get_node(before[0]).unwrap().primary_styles().unwrap();
     assert!(std::ptr::eq(&**current, &*old_style));
 }
+
+#[test]
+fn the_anonymous_cells_of_a_table_follow_the_part_they_are_in() {
+    // Rows and row groups have no box of their own, but the anonymous cells in them inherit
+    // from them.
+    for (table, group, row) in [
+        ("id=owner", "", ""),
+        ("", "id=owner", ""),
+        ("", "", "id=owner"),
+    ] {
+        let html = format!(
+            "<div class=table {table}><div class=group {group}><div class=row {row}>\
+             <div id=kid>text</div></div></div></div>"
+        );
+        let css = ".table { display: table } .group { display: table-row-group }
+                   .row { display: table-row }";
+        for (change, moves) in [
+            ("color: red", false),
+            ("color: red; text-align: right", false),
+            ("color: red; font-size: 32px", true),
+        ] {
+            let mut doc = make_doc(&format!("{css} #owner:hover {{ {change} }}"), &html, true);
+            let kid = id(&doc, "#kid");
+            let cell_of = |doc: &HtmlDocument| {
+                let cell = doc.get_node(kid).unwrap().layout_parent.get().unwrap();
+                assert!(doc.get_node(cell).unwrap().is_anonymous());
+                cell
+            };
+            let before = cell_of(&doc);
+            let height = |doc: &HtmlDocument| doc.get_node(kid).unwrap().final_layout().size.height;
+            let old_height = height(&doc);
+            assert_eq!(color(&doc, before), [0, 0, 0]);
+            hover(&mut doc, "#kid");
+            doc.resolve_at_time_origin();
+            let after = cell_of(&doc);
+            assert_eq!(color(&doc, after), [255, 0, 0], "{html} {change}");
+            // Only a change that needs new boxes makes a new cell.
+            assert_eq!(after != before, moves, "{html} {change}");
+            assert_eq!(height(&doc) > old_height, moves, "{html} {change}");
+        }
+    }
+}
