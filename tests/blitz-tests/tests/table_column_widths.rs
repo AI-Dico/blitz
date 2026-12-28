@@ -446,3 +446,73 @@ fn a_cell_without_a_width_keeps_the_minimum_of_its_column() {
     let table = "<table><col style='min-width:80px'><tr><td id=a><td id=b></table>";
     assert_close(&widths(table, &["a", "b"]), &[80., 0.]);
 }
+
+#[test]
+fn a_fixed_table_with_a_column_without_a_width_is_as_wide_as_the_others() {
+    // CSS 2.1 17.5.2.1; css-tables/tentative/table-width-redistribution-fixed
+    for (table, columns, expected) in [
+        ("width:100px", ["width:150px", ""], [150., 0.]),
+        // Percentages above 100% are scaled down, and fixed widths come before them.
+        ("width:100px", ["width:150%", ""], [100., 0.]),
+        ("width:100px", ["width:50%", ""], [50., 50.]),
+        ("width:100px", ["", "width:50%;padding:0 6px"], [38., 62.]),
+        (
+            "width:300px;max-width:90px",
+            ["width:100px", ""],
+            [100., 0.],
+        ),
+        (
+            "width:60px;min-width:300px",
+            ["width:100px", ""],
+            [100., 200.],
+        ),
+        ("width:300px", ["", ""], [150., 150.]),
+    ] {
+        assert_close(&fixed(table, columns), &expected);
+    }
+    for (width, columns, expected) in [
+        (100, ["width:60%", "width:60px", ""], [40., 60., 0.]),
+        (100, ["width:50%", "width:30px", ""], [50., 30., 20.]),
+        (100, ["width:150%", "width:50%", ""], [75., 25., 0.]),
+        // A width of 0 is a width as well.
+        (100, ["width:0", "", ""], [0., 50., 50.]),
+    ] {
+        assert_close(&fixed(&format!("width:{width}px"), columns), &expected);
+    }
+    // "Colspan distribution": the cells of the first row alone give the columns their widths.
+    let rows = "<tr><td id=a><td id=b style='width:50px'>\
+                <tr><td id=c colspan=2 style='width:200px'><div style='width:200px'></div>";
+    let table = "<table id=t style='table-layout:fixed;width:1px;border-spacing:8px'>";
+    let actual = widths(&format!("{table}{rows}</table>"), &["a", "b", "c", "t"]);
+    assert_close(&actual, &[0., 50., 58., 74.]);
+    // A column that the first row does not reach has no width.
+    let rows = "<tr><td style='width:150px'><tr><td id=a><td id=b>";
+    let table = format!("<table id=t style='table-layout:fixed;width:100px'>{rows}</table>");
+    assert_close(&widths(&table, &["t", "a", "b"]), &[150., 150., 0.]);
+    // The table's box makes room, also in a box that is as wide as the table.
+    for page in [
+        "<table id=t style='table-layout:fixed;width:100px'>",
+        "<div style='float:left' id=around><table id=t style='table-layout:fixed;width:100px'>",
+    ] {
+        let page = format!("{page}<tr><td style='width:150px'></td><td></td></tr></table>");
+        assert_close(&widths(&page, &["t"]), &[150.]);
+    }
+}
+
+#[test]
+fn content_counts_for_a_fixed_table_without_a_definite_width() {
+    // There is no width to share, so that a column without one is as wide as its content.
+    let page = |width: &str| {
+        format!(
+            "<div style='float:left'><table id=t style='table-layout:fixed;width:{width}'>\
+             <tr><td id=a style='width:100px'></td><td id=b>{}</td></tr></table></div>",
+            boxes(1, 40)
+        )
+    };
+    for width in ["100%", "max-content"] {
+        assert_close(&widths(&page(width), &["t", "a", "b"]), &[140., 100., 40.]);
+    }
+    // Percentages are not content: the table is as wide as makes the other column its share.
+    let columns = ["width:50%", "width:100px"];
+    assert_close(&fixed("width:max-content", columns), &[100., 100.]);
+}

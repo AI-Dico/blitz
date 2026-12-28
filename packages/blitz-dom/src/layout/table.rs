@@ -66,11 +66,13 @@ impl TableTreeWrapper<'_, '_> {
     /// not its min-content width, so a nested table of fixed-width cells still
     /// shrinks to fit its container.
     ///
-    /// A fixed-layout table whose columns all have a width is as wide as they are at least, and
-    /// they share its spare width (CSS 2.1 17.5.2.1). Its cells are not measured.
+    /// A fixed-layout table is at least as wide as the columns that have a width. Its spare
+    /// width goes to the others or, if there are none, to all (CSS 2.1 17.5.2.1). Its cells are
+    /// not measured.
     ///
-    /// Returns `None` (keeping Taffy's sizing) for other fixed-layout tables or for
-    /// `<col>` sizes other than auto and lengths.
+    /// Returns `None` (keeping Taffy's sizing) for fixed-layout tables with `calc()` columns, or
+    /// without a definite width if the content of a column counts for it, and for `<col>` sizes
+    /// other than auto and lengths.
     pub(crate) fn auto_layout_style(
         &mut self,
         inputs: taffy::LayoutInput,
@@ -177,6 +179,9 @@ impl TableTreeWrapper<'_, '_> {
                 .maybe_resolve(parent_width, resolve_calc_value);
             border_box_width(width).map(limit)
         });
+        if self.ctx.is_fixed && specified.is_none() && columns.contains(&ColumnWidth::Auto) {
+            return None;
+        }
 
         // Min- and max-content widths of the columns, from the cells that span
         // one column; then widened for the cells that span several.
@@ -608,8 +613,8 @@ pub struct TableContext {
     pub border_collapse: BorderCollapse,
     /// Whether the table uses the fixed table layout algorithm
     pub is_fixed: bool,
-    /// The columns of a fixed-layout table if all of them have a width, with the padding and
-    /// border that come on top of a percentage
+    /// The columns of a fixed-layout table, with the padding and border that come on top of a
+    /// percentage, unless one of them has a `calc()` width
     fixed_columns: Option<Vec<(ColumnWidth, f32)>>,
     /// Backing storage for `calc()` track sizes synthesised by the table layout code.
     /// Taffy stores calc values as raw pointers, so these must outlive the `style`.
@@ -1103,6 +1108,9 @@ pub(crate) fn build_table_context(
                         let cell = percent_columns.iter().find(|cell| cell.0 as usize == index);
                         let extra = cell.map_or(0.0, |&(_, _, extra)| extra);
                         (ColumnWidth::Percent(width.value()), extra)
+                    }
+                    taffy::CompactLength::AUTO_TAG | taffy::CompactLength::FR_TAG => {
+                        (ColumnWidth::Auto, 0.0)
                     }
                     _ => return None,
                 })
