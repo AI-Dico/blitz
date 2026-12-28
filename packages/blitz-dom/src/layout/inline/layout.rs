@@ -439,6 +439,93 @@ impl LayoutPassState<'_> {
         StyleFlags::empty()
     }
 
+    fn has_percentage_margin(&self, box_id: u64) -> bool {
+        let margin = self
+            .child_layout_style(&self.nodes[NodeId::from_u64(box_id)])
+            .margin();
+        [margin.left, margin.right, margin.top, margin.bottom]
+            .iter()
+            .any(|side| side.into_raw().uses_percentage())
+    }
+
+    /// Lay out an atomic inline and set the space it takes on its line. `margin_basis` is what
+    /// its percentage margins are fractions of.
+    fn measure_inline_box(
+        &mut self,
+        ibox: &mut parley::InlineBox,
+        margin_basis: Option<f32>,
+        child_inputs: LayoutInput,
+        scale: f32,
+    ) {
+        let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
+        let margin = style
+            .margin()
+            .resolve_or_zero(margin_basis, resolve_calc_value);
+
+        // `baseline-source: auto` selects the last baseline for inline-blocks and the first
+        // for other atomic inlines. A block-axis scroll-container inline-block (except buttons)
+        // instead uses its bottom margin edge, but only with `auto` (css-align-3 §9.1).
+        // `overflow: clip` is not a scroll container. Exported scroll-container baselines
+        // are clamped to the border box.
+        // A layout-contained box is treated as having no baseline (css-contain-1 §3.3).
+        let overflow = style.overflow();
+        let box_style = style.style.get_box();
+        let is_flow = matches!(
+            style.effective_display().inside(),
+            DisplayInside::Flow | DisplayInside::FlowRoot
+        );
+        let baseline_source = box_style.slow_clone_baseline_source();
+        let uses_last_baseline = match baseline_source {
+            BaselineSource::Auto => is_flow,
+            BaselineSource::First => false,
+            BaselineSource::Last => true,
+        };
+        let is_scroll_container = !matches!(overflow.y, Overflow::Visible | Overflow::Clip);
+        let is_block_axis_scroll_container = is_flow
+            && is_scroll_container
+            && !style
+                .flags
+                .intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
+        let contain_layout = box_style.slow_clone_contain().contains(Contain::LAYOUT);
+        let exports_baseline = !(contain_layout
+            || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
+        let box_inputs = inline_box_inputs(style.size().width, margin, child_inputs);
+        drop(style);
+
+        let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
+        ibox.width = (margin.left + margin.right + output.size.width) * scale;
+        ibox.baseline = if exports_baseline {
+            let baseline = if uses_last_baseline {
+                output.baselines.last.or(output.baselines.first)
+            } else {
+                output.baselines.first.or(output.baselines.last)
+            };
+            baseline.map(|baseline| {
+                let baseline = if is_scroll_container {
+                    baseline.clamp(0.0, output.size.height)
+                } else {
+                    baseline
+                };
+                (margin.top + baseline) * scale
+            })
+        } else {
+            None
+        };
+        // Vertical margins adjust the space the box reserves in the line. A box with a
+        // baseline splits that space into ascent (`margin.top + baseline`) and descent
+        // (`margin.bottom + height - baseline`), either of which may be negative. A box
+        // without a baseline sits on the baseline and cannot reserve negative space.
+        // Kept finite: huge author lengths can sum to infinity, which is taller than
+        // the line breaker's `f32::MAX` height limit, and it then yields
+        // `MaxHeightExceeded` for this box forever without advancing.
+        let margin_box_height = margin.top + margin.bottom + output.size.height;
+        ibox.height = if ibox.baseline.is_some() {
+            (margin_box_height * scale).min(f32::MAX)
+        } else {
+            (margin_box_height.max(0.0) * scale).min(f32::MAX)
+        };
+    }
+
     fn compute_inline_layout_inner<const QUIRKS: bool>(
         &mut self,
         node_id: NodeId,
@@ -642,75 +729,16 @@ impl LayoutPassState<'_> {
             } else {
                 SmallVec::new()
             };
+        // Percentage margins count as zero in intrinsic widths (css-sizing-3 §5.2.1).
         for index in 0..inline_box_count {
             inline_layout.layout.edit_inline_box(index, |ibox| {
-                let style = self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
-                let margin = style
-                    .margin()
-                    .resolve_or_zero(inputs.parent_size, resolve_calc_value);
-
-                // `baseline-source: auto` selects the last baseline for inline-blocks and the first
-                // for other atomic inlines. A block-axis scroll-container inline-block (except buttons)
-                // instead uses its bottom margin edge, but only with `auto` (css-align-3 §9.1).
-                // `overflow: clip` is not a scroll container. Exported scroll-container baselines
-                // are clamped to the border box.
-                // A layout-contained box is treated as having no baseline (css-contain-1 §3.3).
-                let overflow = style.overflow();
-                let box_style = style.style.get_box();
-                let is_flow = matches!(
-                    style.effective_display().inside(),
-                    DisplayInside::Flow | DisplayInside::FlowRoot
-                );
-                let baseline_source = box_style.slow_clone_baseline_source();
-                let uses_last_baseline = match baseline_source {
-                    BaselineSource::Auto => is_flow,
-                    BaselineSource::First => false,
-                    BaselineSource::Last => true,
-                };
-                let is_scroll_container = !matches!(overflow.y, Overflow::Visible | Overflow::Clip);
-                let is_block_axis_scroll_container = is_flow
-                    && is_scroll_container
-                    && !style
-                        .flags
-                        .intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
-                let contain_layout = box_style.slow_clone_contain().contains(Contain::LAYOUT);
-                let exports_baseline = !(contain_layout
-                    || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
-                let box_inputs = inline_box_inputs(style.size().width, margin, child_inputs);
-                drop(style);
-
-                let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
-                ibox.width = (margin.left + margin.right + output.size.width) * scale;
-                ibox.baseline = if exports_baseline {
-                    let baseline = if uses_last_baseline {
-                        output.baselines.last.or(output.baselines.first)
-                    } else {
-                        output.baselines.first.or(output.baselines.last)
-                    };
-                    baseline.map(|baseline| {
-                        let baseline = if is_scroll_container {
-                            baseline.clamp(0.0, output.size.height)
-                        } else {
-                            baseline
-                        };
-                        (margin.top + baseline) * scale
-                    })
-                } else {
-                    None
-                };
-                // Vertical margins adjust the space the box reserves in the line. A box with a
-                // baseline splits that space into ascent (`margin.top + baseline`) and descent
-                // (`margin.bottom + height - baseline`), either of which may be negative. A box
-                // without a baseline sits on the baseline and cannot reserve negative space.
-                // Kept finite: huge author lengths can sum to infinity, which is taller than
-                // the line breaker's `f32::MAX` height limit, and it then yields
-                // `MaxHeightExceeded` for this box forever without advancing.
-                let margin_box_height = margin.top + margin.bottom + output.size.height;
-                ibox.height = if ibox.baseline.is_some() {
-                    (margin_box_height * scale).min(f32::MAX)
-                } else {
-                    (margin_box_height.max(0.0) * scale).min(f32::MAX)
-                };
+                let mut box_inputs = child_inputs;
+                if self.has_percentage_margin(ibox.id) {
+                    // Only the width matters until the box is measured again below
+                    box_inputs.run_mode = RunMode::ComputeSize;
+                    box_inputs.axis = RequestedAxis::Horizontal;
+                }
+                self.measure_inline_box(ibox, None, box_inputs, scale)
             });
         }
 
@@ -764,7 +792,7 @@ impl LayoutPassState<'_> {
                                     style.size().width,
                                     style
                                         .margin()
-                                        .resolve_or_zero(inputs.parent_size, resolve_calc_value),
+                                        .resolve_or_zero(None::<f32>, resolve_calc_value),
                                 )
                             };
 
@@ -801,7 +829,7 @@ impl LayoutPassState<'_> {
                                     style.size().width,
                                     style
                                         .margin()
-                                        .resolve_or_zero(inputs.parent_size, resolve_calc_value),
+                                        .resolve_or_zero(None::<f32>, resolve_calc_value),
                                 )
                             };
 
@@ -899,6 +927,16 @@ impl LayoutPassState<'_> {
                 .maybe_max(container_pb.sum_axes().map(Some));
 
             return LayoutOutput::from_outer_size(clamped_size);
+        }
+
+        // Percentage margins on all four sides resolve against the content width (CSS2 §8.3)
+        let margin_basis = Some(width.max(0.0));
+        for index in 0..inline_box_count {
+            inline_layout.layout.edit_inline_box(index, |ibox| {
+                if self.has_percentage_margin(ibox.id) {
+                    self.measure_inline_box(ibox, margin_basis, child_inputs, scale);
+                }
+            });
         }
 
         // §3.3 depends on *used* padding. Only a percentage or calc can
@@ -1091,7 +1129,7 @@ impl LayoutPassState<'_> {
                                 style.size().width,
                                 style
                                     .margin()
-                                    .resolve_or_zero(inputs.parent_size, resolve_calc_value),
+                                    .resolve_or_zero(margin_basis, resolve_calc_value),
                             )
                         };
 
@@ -1318,7 +1356,7 @@ impl LayoutPassState<'_> {
                             .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
                         let margin = style
                             .margin()
-                            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                            .resolve_or_zero(margin_basis, resolve_calc_value);
 
                         let position = style.position();
 
@@ -1409,7 +1447,7 @@ impl LayoutPassState<'_> {
                         .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
                     let margin = style
                         .margin()
-                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                        .resolve_or_zero(margin_basis, resolve_calc_value);
                     drop(style);
                     let layout = self.nodes[inline_box.node_id].unrounded_layout_mut();
                     layout.padding = padding;
