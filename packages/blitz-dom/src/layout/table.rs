@@ -803,6 +803,28 @@ pub struct TableRow {
     pub is_constrained: bool,
 }
 
+/// The space between the columns and between the rows: the `border-spacing`, or the borders of the
+/// cells if they collapse
+fn cell_gaps(
+    border_collapse: BorderCollapse,
+    border_spacing: taffy::Size<f32>,
+    first_cell_border: Option<&Border>,
+) -> taffy::Size<f32> {
+    match (border_collapse, first_cell_border) {
+        (BorderCollapse::Separate, _) => border_spacing,
+        (BorderCollapse::Collapse, None) => taffy::Size::ZERO,
+        (BorderCollapse::Collapse, Some(border)) => taffy::Size {
+            width: side_width(border.border_left_width.0, border.border_left_style).max(
+                side_width(border.border_right_width.0, border.border_right_style),
+            ),
+            height: side_width(border.border_top_width.0, border.border_top_style).max(side_width(
+                border.border_bottom_width.0,
+                border.border_bottom_style,
+            )),
+        },
+    }
+}
+
 /// The used width of one border side: border widths are not adjusted for
 /// border-style in computed styles, so a border with `none`/`hidden` style
 /// must be treated as zero-width.
@@ -935,6 +957,10 @@ pub(crate) fn build_table_context(
 
     let border_collapse = stylo_styles.clone_border_collapse();
     let border_spacing = stylo_styles.clone_border_spacing().0;
+    let border_spacing = taffy::Size {
+        width: border_spacing.width.px(),
+        height: border_spacing.height.px(),
+    };
 
     drop(stylo_styles);
 
@@ -985,6 +1011,7 @@ pub(crate) fn build_table_context(
                 wm,
                 is_fixed,
                 border_collapse,
+                border_spacing,
                 &mut row,
                 &mut cursor,
                 &mut cells,
@@ -1098,7 +1125,7 @@ pub(crate) fn build_table_context(
         // (from which only the outer border-spacing has been removed via padding). Fold
         // the inner border-spacing into the percentage using `calc(N% - N * spacing)`.
         let spacing_x = match border_collapse {
-            BorderCollapse::Separate => border_spacing.width.px(),
+            BorderCollapse::Separate => border_spacing.width,
             BorderCollapse::Collapse => 0.0,
         };
         let inner_spacing = spacing_x * num_columns.saturating_sub(1) as f32;
@@ -1150,40 +1177,23 @@ pub(crate) fn build_table_context(
         })
         .collect();
 
-    style.gap = match border_collapse {
-        BorderCollapse::Separate => {
-            // In the separated borders model, `border-spacing` also applies between
-            // the table border and the outermost cells, in addition to between cells.
-            let spacing_x = border_spacing.width.px();
-            let spacing_y = border_spacing.height.px();
-            let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
-            style.padding = taffy::Rect {
-                left: style_helpers::length(padding.left + spacing_x),
-                right: style_helpers::length(padding.right + spacing_x),
-                top: style_helpers::length(padding.top + spacing_y),
-                bottom: style_helpers::length(padding.bottom + spacing_y),
-            };
-            taffy::Size {
-                width: style_helpers::length(spacing_x),
-                height: style_helpers::length(spacing_y),
-            }
-        }
-        BorderCollapse::Collapse => first_cell_border
-            .as_ref()
-            .map(|border| {
-                let x = side_width(border.border_left_width.0, border.border_left_style).max(
-                    side_width(border.border_right_width.0, border.border_right_style),
-                );
-                let y = side_width(border.border_top_width.0, border.border_top_style).max(
-                    side_width(border.border_bottom_width.0, border.border_bottom_style),
-                );
-                taffy::Size {
-                    width: style_helpers::length(x),
-                    height: style_helpers::length(y),
-                }
-            })
-            .unwrap_or(taffy::Size::ZERO.map(style_helpers::length)),
-    };
+    let gaps = cell_gaps(
+        border_collapse,
+        border_spacing,
+        first_cell_border.as_deref(),
+    );
+    style.gap = gaps.map(style_helpers::length);
+    if border_collapse == BorderCollapse::Separate {
+        // In the separated borders model, `border-spacing` also applies between
+        // the table border and the outermost cells, in addition to between cells.
+        let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+        style.padding = taffy::Rect {
+            left: style_helpers::length(padding.left + gaps.width),
+            right: style_helpers::length(padding.right + gaps.width),
+            top: style_helpers::length(padding.top + gaps.height),
+            bottom: style_helpers::length(padding.bottom + gaps.height),
+        };
+    }
 
     if border_collapse == BorderCollapse::Collapse {
         // A table with collapsed borders has no padding (CSS 2.1 17.6.2)
@@ -1428,6 +1438,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
     wm: WritingMode,
     is_fixed: bool,
     border_collapse: BorderCollapse,
+    border_spacing: taffy::Size<f32>,
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
@@ -1502,6 +1513,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                     wm,
                     is_fixed,
                     border_collapse,
+                    border_spacing,
                     row,
                     cursor,
                     cells,
@@ -1550,6 +1562,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                     wm,
                     is_fixed,
                     border_collapse,
+                    border_spacing,
                     row,
                     cursor,
                     cells,
@@ -1613,56 +1626,54 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 style.min_size.width = style_helpers::length(0.0);
             }
 
-            // Column widths from `<col>` elements take precedence over cell widths
-            let col_needs_width =
-                (col as usize) >= columns.len() || columns[col as usize].max.is_auto();
             // In the automatic layout, the width of a spanning cell is for all of its columns
             // together (see `auto_layout_style`)
-            if *row == 1 && col_needs_width && (is_fixed || colspan == 1) {
-                let column: TrackSizingFunction = match style.size.width.tag() {
-                    taffy::CompactLength::LENGTH_TAG => {
-                        let len = style.size.width.value();
+            if *row == 1 && (is_fixed || colspan == 1) {
+                let span = colspan as f32;
+                let extra = match style.box_sizing {
+                    taffy::BoxSizing::ContentBox => {
                         let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
                         let border = style.border.resolve_or_zero(None, resolve_calc_value);
-                        match style.box_sizing {
-                            taffy::BoxSizing::ContentBox => style_helpers::length(
-                                len + padding.left + padding.right + border.left + border.right,
-                            ),
-                            taffy::BoxSizing::BorderBox => style_helpers::length(len),
-                        }
+                        padding.left + padding.right + border.left + border.right
                     }
-                    taffy::CompactLength::PERCENT_TAG => {
-                        if is_fixed {
-                            let extra = match style.box_sizing {
-                                taffy::BoxSizing::ContentBox => {
-                                    let padding =
-                                        style.padding.resolve_or_zero(None, resolve_calc_value);
-                                    let border =
-                                        style.border.resolve_or_zero(None, resolve_calc_value);
-                                    padding.left + padding.right + border.left + border.right
-                                }
-                                taffy::BoxSizing::BorderBox => 0.0,
-                            };
-                            // Resolved in `build_table_context` once the column count is known
-                            percent_columns.push((col, style.size.width.value(), extra));
-                            style_helpers::percent(style.size.width.value())
-                        } else {
-                            style_helpers::auto()
-                        }
+                    taffy::BoxSizing::BorderBox => 0.0,
+                };
+                // The width is divided over the columns, less the spacing between them.
+                let column: TrackSizingFunction = match style.size.width.tag() {
+                    taffy::CompactLength::LENGTH_TAG => {
+                        let border = first_cell_border.as_deref();
+                        let gap = cell_gaps(border_collapse, border_spacing, border).width;
+                        let width = style.size.width.value() + extra - gap * (span - 1.0);
+                        style_helpers::length((width / span).max(0.0))
                     }
-                    taffy::CompactLength::AUTO_TAG => style_helpers::auto(),
+                    taffy::CompactLength::PERCENT_TAG if is_fixed => {
+                        style_helpers::percent(style.size.width.value() / span)
+                    }
+                    taffy::CompactLength::PERCENT_TAG | taffy::CompactLength::AUTO_TAG => {
+                        style_helpers::auto()
+                    }
+                    _ if colspan > 1 => style_helpers::auto(),
                     // Dimension values are always length, percentage, auto or calc(),
                     // so any other tag is a calc() value. Pass it through so that
                     // Taffy resolves it against the table's inner width.
                     _ => style.size.width.into(),
                 };
-                if (col as usize) < columns.len() {
-                    if !column.max.is_auto() {
-                        columns[col as usize] = column;
+                let end = col.saturating_add(colspan) as usize;
+                if columns.len() < end {
+                    columns.resize(end, style_helpers::auto());
+                }
+                for (index, size) in columns.iter_mut().enumerate().take(end).skip(col as usize) {
+                    // Column widths from `<col>` elements take precedence over cell widths
+                    if !size.max.is_auto() || column.max.is_auto() {
+                        continue;
                     }
-                } else {
-                    columns.resize(col as usize, style_helpers::auto());
-                    columns.push(column);
+                    *size = column;
+                    if column.max.into_raw().tag() == taffy::CompactLength::PERCENT_TAG {
+                        // The padding only comes on top of a percentage for a single column.
+                        // Resolved in `build_table_context` once the column count is known.
+                        let extra = if colspan == 1 { extra } else { 0.0 };
+                        percent_columns.push((index as u16, column.max.into_raw().value(), extra));
+                    }
                 }
             }
 

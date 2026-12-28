@@ -335,3 +335,114 @@ fn fixed_columns_with_percentages() {
         assert_close(&fixed(&format!("width:{width}px"), cells), &expected);
     }
 }
+
+#[test]
+fn a_first_row_cell_of_a_fixed_table_gives_its_width_to_all_of_its_columns() {
+    // CSS 2.1 17.5.2.1; css-tables/tentative/table-width-redistribution-fixed and
+    // -fixed-padding, "Colspan header cells"
+    let cells = |padding: u32, first: &[&str]| {
+        let ids = ["a", "b", "c", "d", "e"];
+        let row = ids.map(|id| format!("<td id={id} style='padding:0'></td>"));
+        let first = first.iter().map(|cell| {
+            let (span, css) = cell.split_once(' ').unwrap_or((cell, ""));
+            format!("<td colspan={span} style='padding:{padding}px;{css}'></td>")
+        });
+        let first: String = first.collect();
+        format!("<tr>{first}</tr><tr>{}</tr>", row.concat())
+    };
+    let columns = |table: &str, rows: &str| {
+        let table = format!("<table style='table-layout:fixed;{table}'>{rows}</table>");
+        widths(&table, &["a", "b", "c", "d"])
+    };
+    let spaced = |width: u32| format!("border-spacing:8px;width:{width}px");
+
+    for (table, padding, first, expected) in [
+        (
+            "width:600px",
+            0,
+            &["2 width:100px", "2 width:200px", "1 width:0"][..],
+            [100., 100., 200., 200.],
+        ),
+        // The spacing between the columns is a part of the width, and the padding comes on top.
+        (
+            &spaced(648),
+            0,
+            &["2 width:108px", "2 width:208px", "1 width:0"],
+            [100., 100., 200., 200.],
+        ),
+        (
+            &spaced(348),
+            6,
+            &["2 width:96px", "2 width:196px", "1 width:0"],
+            [50., 50., 100., 100.],
+        ),
+        // A width that has no room for more than the spacing
+        (
+            &spaced(148),
+            0,
+            &["2 width:4px", "2 width:108px", "1 width:0"],
+            [0., 0., 50., 50.],
+        ),
+        // The padding does not come on top of a percentage that is divided.
+        (
+            &spaced(448),
+            0,
+            &["2 width:40%", "2 width:20%", "1 width:40%"],
+            [80., 80., 40., 40.],
+        ),
+        (
+            &spaced(448),
+            6,
+            &[
+                "2 width:40%",
+                "2 width:20%",
+                "1 width:40%;box-sizing:border-box",
+            ],
+            [80., 80., 40., 40.],
+        ),
+        // Cells after the spanning ones, and spans without a width of their own
+        (
+            "width:300px",
+            0,
+            &["3 width:90px", "1 width:60px", "1 width:150px"],
+            [30., 30., 30., 60.],
+        ),
+        (
+            "width:300px",
+            0,
+            &["2", "1 width:60px", "2 width:120px"],
+            [60., 60., 60., 60.],
+        ),
+        (
+            "width:500px",
+            0,
+            &["2 width:calc(10px + 10%)", "3"],
+            [100.; 4],
+        ),
+    ] {
+        let mut actual = columns(table, &cells(padding, first));
+        actual.truncate(4);
+        assert_close(&actual, &expected);
+    }
+    // A column with a calc() width is left to the grid, and the rest is as before.
+    let rows = cells(0, &["2 width:4px", "1 width:calc(10px + 10%)", "2"]);
+    assert_close(&columns(&spaced(156), &rows), &[0., 0., 24., 42.]);
+    // Only the first row counts.
+    let rows = "<tr><td id=a><td id=b><tr><td style='width:10px'><td>";
+    let table = format!("<table style='table-layout:fixed;width:300px'>{rows}</table>");
+    assert_close(&widths(&table, &["a", "b"]), &[150.; 2]);
+    // The widths of `<col>` elements win.
+    let rows = format!("<col width=50>{}", cells(0, &["2 width:200px", "3"]));
+    assert_close(&columns("width:450px", &rows), &[50., 100., 100., 100.]);
+    // Collapsed borders are between the columns like spacing.
+    let rows = cells(0, &["2 width:104px", "2 width:204px", "1 width:10px"]);
+    let rows = rows.replace("padding:0px", "border:4px solid;padding:0px");
+    let table = "border-collapse:collapse;width:334px";
+    assert_close(&columns(table, &rows), &[50., 50., 100., 100.]);
+}
+
+#[test]
+fn a_cell_without_a_width_keeps_the_minimum_of_its_column() {
+    let table = "<table><col style='min-width:80px'><tr><td id=a><td id=b></table>";
+    assert_close(&widths(table, &["a", "b"]), &[80., 0.]);
+}
