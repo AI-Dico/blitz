@@ -321,7 +321,7 @@ fn decoration_size(
 }
 
 /// Draws a single decoration line of the given `text-decoration-style` spanning
-/// `[x0, x0 + width]`. `baseline` is the line's baseline and `offset` positions the line
+/// `[x0, x1]`. `baseline` is the line's baseline and `offset` positions the line
 /// relative to it (`y = baseline - offset + size / 2`, growing downward). Geometry is built
 /// explicitly (rather than relying on backend dash support) so it renders consistently
 /// across renderers.
@@ -334,20 +334,16 @@ fn draw_decoration_line<S: PaintScene>(
     transform: Affine,
     scale: f64,
     x0: f64,
-    width: f64,
+    x1: f64,
     baseline: f32,
     offset: f32,
     size: f32,
     brush: &anyrender::Paint,
     double_dir: f64,
     deco_style: TextDecorationStyle,
-    inset_start: f64,
-    inset_end: f64,
 ) {
-    // Inset the line from the box's start/end edges (assumes LTR: start is the left edge).
-    // Negative insets extend the line past the text.
-    let x = x0 + inset_start;
-    let w = width - inset_start - inset_end;
+    let x = x0;
+    let w = x1 - x0;
     if w <= 0.0 {
         return;
     }
@@ -489,6 +485,8 @@ fn draw_decoration_line<S: PaintScene>(
 }
 
 /// Paint the decorations accumulated for one line, one line per decorating box.
+/// `atomic_inlines` is where the images, inline blocks and so on of the line start and end, in
+/// visual order.
 ///
 /// When `shadow` is set, the decorations are drawn as that text shadow: offset, in the
 /// shadow colour and clipped to the given rect (the extent of the shadowed runs), since a
@@ -499,6 +497,7 @@ pub(crate) fn flush_line_decorations(
     transform: Affine,
     options: TextPaintOptions,
     deco_boxes: &[LineDecoration],
+    atomic_inlines: &[(f64, f64)],
     win_ascent_ratios: &mut WinAscentCache,
     line_baseline: f32,
     shadow: Option<(&ResolvedTextShadow, Rect)>,
@@ -568,6 +567,32 @@ pub(crate) fn flush_line_decorations(
             }
             GenericTextDecorationInset::Auto => (0.0, 0.0),
         };
+        // Inset the line from the box's start/end edges (assumes LTR: start is the left edge).
+        // Negative insets extend the line past the text.
+        let (start, end) = (acc.min_x + inset_start, acc.max_x - inset_end);
+        // Only text is decorated, so the line leaves out the atomic inlines within the box.
+        let mut draw_line = |offset, size, double_dir| {
+            let mut x0 = start;
+            let gaps = atomic_inlines
+                .iter()
+                .filter(|(x0, x1)| *x0 >= acc.min_x && *x1 <= acc.max_x);
+            for &(gap_x0, gap_x1) in gaps.chain([&(end, end)]) {
+                draw_decoration_line(
+                    scene,
+                    transform,
+                    scale,
+                    x0,
+                    gap_x0.min(end),
+                    geom.baseline,
+                    offset,
+                    size,
+                    &brush,
+                    double_dir,
+                    deco.style,
+                );
+                x0 = x0.max(gap_x1);
+            }
+        };
 
         if deco.line.contains(TextDecorationLine::UNDERLINE) {
             let size = decoration_size(
@@ -602,21 +627,7 @@ pub(crate) fn flush_line_decorations(
             let offset = base_offset - extra_underline_offset as f32;
 
             // A `double` underline extends downward, away from the text.
-            draw_decoration_line(
-                scene,
-                transform,
-                scale,
-                acc.min_x,
-                width,
-                geom.baseline,
-                offset,
-                size,
-                &brush,
-                1.0,
-                deco.style,
-                inset_start,
-                inset_end,
-            );
+            draw_line(offset, size, 1.0);
         }
         if deco.line.contains(TextDecorationLine::OVERLINE) {
             // Fonts don't provide a dedicated overline metric, so reuse the underline
@@ -638,21 +649,7 @@ pub(crate) fn flush_line_decorations(
             let offset = ascent + size;
 
             // A `double` overline extends upward, away from the text.
-            draw_decoration_line(
-                scene,
-                transform,
-                scale,
-                acc.min_x,
-                width,
-                geom.baseline,
-                offset,
-                size,
-                &brush,
-                -1.0,
-                deco.style,
-                inset_start,
-                inset_end,
-            );
+            draw_line(offset, size, -1.0);
         }
         if deco.line.contains(TextDecorationLine::LINE_THROUGH) {
             let size = decoration_size(
@@ -670,21 +667,7 @@ pub(crate) fn flush_line_decorations(
                 win_ascent(win_ascent_ratios, &geom.font, geom.font_size).unwrap_or(geom.ascent);
             let offset = ascent / 3.0 + size / 2.0;
 
-            draw_decoration_line(
-                scene,
-                transform,
-                scale,
-                acc.min_x,
-                width,
-                geom.baseline,
-                offset,
-                size,
-                &brush,
-                1.0,
-                deco.style,
-                inset_start,
-                inset_end,
-            );
+            draw_line(offset, size, 1.0);
         }
         if clip.is_some() {
             scene.pop_layer();
@@ -706,6 +689,7 @@ pub(crate) fn draw_line_text_shadows(
     line: &Line<'_, TextBrush>,
     run_records: &[RunRecord],
     deco_boxes: &[LineDecoration],
+    atomic_inlines: &[(f64, f64)],
     win_ascent_ratios: &mut WinAscentCache,
     transform: Affine,
     options: TextPaintOptions,
@@ -797,6 +781,7 @@ pub(crate) fn draw_line_text_shadows(
                     transform,
                     options,
                     deco_boxes,
+                    atomic_inlines,
                     win_ascent_ratios,
                     line_baseline,
                     Some((shadow, deco_clip)),

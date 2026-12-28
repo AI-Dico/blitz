@@ -244,3 +244,68 @@ fn a_blank_of_no_break_spaces_is_decorated() {
     assert!(width("<div class=u>&nbsp;&nbsp;&nbsp;</div>") > 10);
     assert!(width("<div class=u style='white-space: pre'>   </div>") > 10);
 }
+
+#[test]
+fn atomic_inlines_are_not_decorated() {
+    // Browsers decorate the text of the box, piece by piece.
+    for atom in [
+        "<span style='display: inline-block; width: 50px'></span>",
+        "<span style='display: inline-block; width: 40px; margin: 0 5px'></span>",
+        "<svg width=50 height=5></svg>",
+        "<svg width=20 height=5></svg><svg width=30 height=5></svg>",
+    ] {
+        for style in [
+            "",
+            // The decoration of the shadow leaves it out too.
+            "text-shadow: 0 9px red",
+        ] {
+            same(
+                &format!(
+                    "<div style='{style}'><span class=u>one{atom}two {atom} three</span></div>"
+                ),
+                &format!(
+                    "<div style='{style}'><span class=u>one</span>{atom}<span class=u>two </span>\
+                     {atom}<span class=u> three</span></div>"
+                ),
+            );
+        }
+        // An inset is taken from the ends of the box, not from those of each piece, and the
+        // line may extend over a neighbor.
+        let inset = "text-decoration-inset";
+        same(
+            &format!("<span class=u style='{inset}: 5px'>one{atom}two</span>"),
+            &format!(
+                "<span class=u style='{inset}: 5px 0'>one</span>{atom}\
+                 <span class=u style='{inset}: 0 5px'>two</span>"
+            ),
+        );
+        same(
+            &format!("{atom}<span class=u style='{inset}: -10px'>one</span>{atom}"),
+            &format!(
+                "<div style='margin-left: 50px'>\
+                 <span class=u style='{inset}: -10px'>one</span></div>"
+            ),
+        );
+        // Up to the second box.
+        same(
+            &format!("<span class=u style='{inset}: 100px 0'>one{atom}i{atom}two</span>"),
+            &format!("one{atom}i{atom}<span class=u>two</span>"),
+        );
+        same(
+            &format!("<span class=u style='{inset}: 0 100px'>one{atom}i{atom}two</span>"),
+            &format!("<span class=u>one</span>{atom}i{atom}two"),
+        );
+    }
+    // Nothing is left out for a box that takes no room, so the pattern goes on.
+    for box_ in [
+        "display: inline-block",
+        "float: right",
+        "position: absolute",
+    ] {
+        let style = "text-decoration-style: dashed";
+        same(
+            &format!("<span class=u style='{style}'>one<b style='{box_}'></b>two</span>"),
+            &format!("<span class=u style='{style}'>onetwo</span>"),
+        );
+    }
+}

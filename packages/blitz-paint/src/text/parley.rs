@@ -120,6 +120,7 @@ pub(crate) struct DrawTextContext {
     path_scratch: Vec<NodeId>,
     ancestors: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
+    atomic_inlines: Vec<(f64, f64)>,
     run_records: Vec<RunRecord>,
     win_ascent_ratios: WinAscentCache,
 }
@@ -340,6 +341,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         path_scratch,
         ancestors,
         deco_boxes,
+        atomic_inlines,
         run_records,
         win_ascent_ratios,
     } = context;
@@ -387,6 +389,8 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         // draws one decoration per box rather than one stepped segment per differently-sized
         // run. Clearing preserves the allocation for the next line and inline context.
         deco_boxes.clear();
+        // Where the atomic inlines of this line start and end.
+        atomic_inlines.clear();
         let mut decoration_start = 0;
         run_records.clear();
         let mut line_has_shadows = false;
@@ -399,8 +403,15 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         // needed to paint it) and accumulate decorations. Painting is deferred so text
         // shadows can be drawn beneath *all* of the line's text and decorations.
         for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-                continue;
+            let glyph_run = match item {
+                PositionedLayoutItem::GlyphRun(glyph_run) => glyph_run,
+                PositionedLayoutItem::InlineBox(inline_box) => {
+                    if inline_box.width > 0.0 {
+                        let x = inline_box.x as f64;
+                        atomic_inlines.push((x, x + inline_box.width as f64));
+                    }
+                    continue;
+                }
             };
             let run = glyph_run.run();
             let font = run.font();
@@ -612,6 +623,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 &line,
                 run_records,
                 deco_boxes,
+                atomic_inlines,
                 win_ascent_ratios,
                 transform,
                 options,
@@ -636,6 +648,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             transform,
             options,
             deco_boxes,
+            atomic_inlines,
             win_ascent_ratios,
             line.metrics().baseline,
             None,
@@ -646,6 +659,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 transform,
                 options,
                 std::slice::from_ref(&composing),
+                &[],
                 win_ascent_ratios,
                 line.metrics().baseline,
                 None,
