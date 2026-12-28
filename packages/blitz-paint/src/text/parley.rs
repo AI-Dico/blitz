@@ -442,7 +442,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         // Pass 1: resolve styles for every glyph run on the line (recording the values
         // needed to paint it) and accumulate decorations. Painting is deferred so text
         // shadows can be drawn beneath *all* of the line's text and decorations.
-        for item in line.items() {
+        for (item_index, item) in line.items().enumerate() {
             let glyph_run = match item {
                 PositionedLayoutItem::GlyphRun(glyph_run) => glyph_run,
                 PositionedLayoutItem::InlineBox(inline_box) => {
@@ -584,6 +584,14 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 if entry.decoration.is_none() {
                     continue;
                 }
+                // The items of a run are in visual order as well.
+                let item_index = item_index as isize;
+                let logical_index = if run.is_rtl() {
+                    -item_index
+                } else {
+                    item_index
+                };
+                let text_order = (run.text_range().start, logical_index);
                 let idx =
                     match deco_boxes.iter().skip(decoration_start).position(|d| {
                         d.node_id == entry.node_id && d.sticky_offset == sticky_offset
@@ -601,6 +609,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                                 around_line: depth < around_line,
                                 starts: ends.is_none_or(|(first, _)| line_index <= first),
                                 ends: ends.is_none_or(|(_, last)| line_index >= last),
+                                text_order,
                                 sticky_offset,
                                 deco,
                                 blank,
@@ -613,6 +622,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                         }
                     };
                 let acc = &mut deco_boxes[idx];
+                acc.text_order = acc.text_order.min(text_order);
                 // Browsers draw a blank (`Name: <u>&nbsp;&nbsp;</u>`) at the end of a line, so
                 // no-break spaces count as long as the box has nothing else on the line.
                 if blank && !acc.blank {
@@ -652,6 +662,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                     around_line: run_node_id == container,
                     starts: true,
                     ends: true,
+                    text_order: Default::default(),
                     sticky_offset,
                     deco: ResolvedDecoration::composition_underline(fill_color),
                     blank: false,
@@ -665,6 +676,10 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 acc.first.get_or_insert(geometry);
             }
         }
+
+        // They are painted in tree order, which for bidirectional text is not the order of their
+        // runs on the line. Those around the same run come outermost first already.
+        deco_boxes.sort_by_key(|acc| acc.text_order);
 
         // Pass 2: text shadows, beneath all of the line's text and decorations.
         if line_has_shadows {

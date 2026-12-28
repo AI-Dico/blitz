@@ -302,6 +302,8 @@ pub(crate) struct LineDecoration {
     /// Only known for a decoration with an inset.
     pub(crate) starts: bool,
     pub(crate) ends: bool,
+    /// Where the first run of the box is in logical order, to sort the boxes of a line.
+    pub(crate) text_order: (usize, isize),
     pub(crate) deco: ResolvedDecoration,
     /// Whether the box has only no-break spaces from an end of the line so far.
     pub(crate) blank: bool,
@@ -549,7 +551,7 @@ pub(crate) fn flush_line_decorations(
         ),
         None => (transform, brush_override),
     };
-    // The boxes come outermost first, so the decoration of the innermost one ends up on top:
+    // The boxes come in tree order, so the decoration of the innermost one ends up on top:
     // <https://drafts.csswg.org/css2/#painting-order>.
     for acc in deco_boxes {
         let kinds = acc.deco.line & kinds;

@@ -372,6 +372,44 @@ fn decorations_are_painted_by_kind_across_the_boxes_of_a_line() {
 }
 
 #[test]
+fn the_decorations_of_siblings_are_painted_in_tree_order() {
+    // Also where the first one is on the right, in one shaped run of text or in two.
+    for (dir, one, two) in [
+        ("ltr", "one", "two"),
+        ("rtl", "שלום", "עולם"),
+        ("rtl", "one", "עולם"),
+    ] {
+        for size in [20, 24] {
+            let page = |first: &str, second: &str| {
+                let u = |color: &str, style: &str, text: &str| {
+                    format!(
+                        "<span style='text-decoration: underline solid {color} 4px; \
+                         text-underline-offset: 3px; text-decoration-inset: -6px; {style}'>\
+                         {text}</span>"
+                    )
+                };
+                format!(
+                    "<div dir={dir} style='width: fit-content; padding: 20px'>{}{}</div>",
+                    u(first, "", one),
+                    u(second, &format!("font-size: {size}px"), two)
+                )
+            };
+            same(&page("blue", "red"), &page("transparent", "red"));
+            let red = |second| lines("<!doctype html>", &page("red", second))[0].2;
+            assert_eq!(red("blue") + 12, red("transparent"), "{dir} {size}px");
+        }
+        // The outer box starts on the right of the inner one.
+        let nested = |color: &str| {
+            let inner =
+                format!("<b style='text-decoration: underline solid {color} 2px'>{two}</b>");
+            let body = format!("<div dir={dir}><span class=u>{one}{inner}{one}</span></div>");
+            lines("<!doctype html>", &body)[0].2
+        };
+        assert!(nested("blue") + 10 < nested("transparent"), "{dir}");
+    }
+}
+
+#[test]
 fn an_automatic_inset_separates_neighbors() {
     // WPT css/css-text-decor/text-decoration-inset-auto.html. 1/12.5em, or 1px.
     for (size, inset) in [(25, 2), (50, 4), (5, 1)] {
