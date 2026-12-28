@@ -182,3 +182,48 @@ fn an_item_is_aligned_with_its_caption() {
     // 57px in the middle of 100px, below the caption, in whole pixels
     assert_eq!([rect.y, rect.height], [29., 50.]);
 }
+
+#[test]
+fn a_table_without_cells_has_no_spacing() {
+    // css-tables/tentative/table-minmax "Empty table sizes", baseline-table, element-sizing
+    let sizes = |css: &str, inside: &str| {
+        let [width, height, after] = table(&format!("border-spacing:10px;{css}"), inside);
+        assert_eq!(height, after);
+        [width, height]
+    };
+    for inside in [
+        "",
+        "<tbody></tbody>",
+        "<thead></thead><tbody></tbody>",
+        "<tbody><tr></tr></tbody>",
+        "<tr></tr><tr></tr>",
+        "<col><tr></tr>",
+    ] {
+        assert_eq!(sizes("", inside), [0.; 2], "{inside}");
+        assert_eq!(sizes("padding:10px", inside), [20.; 2], "{inside}");
+        assert_eq!(
+            sizes("width:50px;height:60px", inside),
+            [50., 60.],
+            "{inside}"
+        );
+    }
+    // There is spacing around rows with a height of their own, but none beside them.
+    let rows = "<tr style='height:20px'></tr><tr></tr>";
+    assert_eq!(sizes("", rows), [0., 50.]);
+    // Empty cells are cells, and columns with a width are columns.
+    assert_eq!(sizes("", "<tr><td></td></tr>"), [20.; 2]);
+    assert_eq!(sizes("", "<col width=30><tr></tr>"), [50., 20.]);
+    assert_eq!(sizes("", "<col width=30><tbody></tbody>"), [50., 0.]);
+
+    // The spacing goes when the last row does.
+    let mut harness = Harness::from_html(
+        "<!DOCTYPE html><style>td { padding: 0 }</style>\
+         <table id=t style='border-spacing:10px'><tbody id=b><tr><td></td></tr></tbody></table>",
+    );
+    assert_eq!(harness.layout_rect("#t").height, 20.);
+    let body = harness.node("#b");
+    harness.base_mut().mutate().set_inner_html(body, "");
+    harness.pump();
+    assert_eq!(harness.layout_rect("#t").height, 0.);
+    assert_eq!(harness.layout_rect("#t").width, 0.);
+}

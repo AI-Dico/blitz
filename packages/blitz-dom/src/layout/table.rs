@@ -1185,6 +1185,17 @@ pub(crate) fn build_table_context(
         })
         .collect();
 
+    // Without columns there is nothing to space out in the rows, and they are empty then unless
+    // they have a height.
+    let has_rows = num_columns > 0 && !rows.is_empty() || rows.iter().any(|r| r.height.is_some());
+    let border_spacing = taffy::Size {
+        width: if num_columns > 0 {
+            border_spacing.width
+        } else {
+            0.0
+        },
+        height: if has_rows { border_spacing.height } else { 0.0 },
+    };
     let gaps = cell_gaps(
         border_collapse,
         border_spacing,
