@@ -570,10 +570,10 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 (run_x0, run_x1) = (x0 as f64, x1 as f64);
             }
 
-            let mut decorated = &stack[..];
             let (mut deco_x0, mut deco_x1) = (run_x0, run_x1);
-            // Whether the run has only spaces that decorations skip.
-            let mut blank = false;
+            // Whether the run has only spaces from an end of the line, and whether decorations skip
+            // them.
+            let (mut blank, mut skipped) = (false, false);
             if stack.iter().any(|entry| entry.decoration.is_some())
                 && let Some((x0, x1)) =
                     *extent.get_or_insert_with(|| extent_without_end_spaces(&line, text))
@@ -583,16 +583,16 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 blank = run_x1.min(x1) - run_x0.max(x0) < EPSILON;
                 if !blank {
                     (deco_x0, deco_x1) = (run_x0.max(x0), run_x1.min(x1));
-                } else if !positioned_clusters(&line).any(|(x0, x1, range)| {
-                    x0 > run_x0 - EPSILON
-                        && x1 < run_x1 + EPSILON
-                        && text.get(range).is_some_and(|text| text.contains('\u{a0}'))
-                }) {
-                    decorated = &[];
+                } else {
+                    skipped = !positioned_clusters(&line).any(|(x0, x1, range)| {
+                        x0 > run_x0 - EPSILON
+                            && x1 < run_x1 + EPSILON
+                            && text.get(range).is_some_and(|text| text.contains('\u{a0}'))
+                    });
                 }
             }
 
-            for (depth, entry) in decorated.iter().enumerate() {
+            for (depth, entry) in stack.iter().enumerate() {
                 if entry.decoration.is_none() {
                     continue;
                 }
@@ -635,6 +635,19 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                     };
                 let acc = &mut deco_boxes[idx];
                 acc.text_order = acc.text_order.min(text_order);
+                // A run whose innermost node is the box itself is the box's own text, so
+                // its font is the one Firefox positions and sizes the decoration with. A box
+                // around the line has no text of its own there; its container's stands in.
+                // Spaces that are not decorated do as well when there is nothing else.
+                if (entry.node_id == run_node_id
+                    || (depth < around_line && run_node_id == container))
+                    && (!blank || acc.own.is_none())
+                {
+                    acc.own = Some(geometry.clone());
+                }
+                if skipped {
+                    continue;
+                }
                 // Browsers draw a blank (`Name: <u>&nbsp;&nbsp;</u>`) at the end of a line, so
                 // no-break spaces count as long as the box has nothing else on the line.
                 if blank && !acc.blank {
@@ -643,27 +656,17 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 if !blank && acc.blank {
                     acc.blank = false;
                     (acc.min_x, acc.max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-                    (acc.own, acc.first) = (None, None);
+                    acc.first = None;
                 }
                 acc.min_x = acc.min_x.min(deco_x0);
                 acc.max_x = acc.max_x.max(deco_x1);
                 // A box around the line decorates the root inline box, whatever is raised in it.
-                let geometry = || {
+                if acc.first.is_none() {
                     let mut geometry = geometry.clone();
                     if acc.around_line && run_node_id != container {
                         geometry.resize(root_font_size);
                     }
-                    geometry
-                };
-                if acc.first.is_none() {
-                    acc.first = Some(geometry());
-                }
-                // A run whose innermost node is the box itself is the box's own text, so
-                // its font is the one Firefox positions and sizes the decoration with. A box
-                // around the line has no text of its own there; its container's stands in.
-                if entry.node_id == run_node_id || (depth < around_line && run_node_id == container)
-                {
-                    acc.own = Some(geometry());
+                    acc.first = Some(geometry);
                 }
             }
 

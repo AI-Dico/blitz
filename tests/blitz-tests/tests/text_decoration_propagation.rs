@@ -166,6 +166,49 @@ fn a_decoration_from_outside_has_the_size_of_the_block() {
 }
 
 #[test]
+fn a_box_with_only_spaces_of_its_own_keeps_its_size_and_baseline() {
+    // <https://drafts.csswg.org/css-text-decor-4/#line-decoration-uniformity>
+    let page = |before: &str, after: &str| {
+        let body = format!(
+            "<span class=u style='white-space: pre; font-size: 40px; line-height: 60px; \
+             text-decoration-thickness: 10%; text-underline-offset: 0px'>{before}\
+             <sup style='font-size: 20px; vertical-align: 15px'>text</sup>{after}</span>"
+        );
+        match lines("<!doctype html>", &body)[..] {
+            [line] => line,
+            ref lines => panic!("{lines:?}: {body}"),
+        }
+    };
+    let (start, rows, _) = page("text", "");
+    assert_eq!(rows, 4);
+    let (.., width) = page("", "");
+    for (before, after) in [
+        ("", " "),
+        (" ", ""),
+        ("&nbsp;", ""),
+        ("", "&nbsp;"),
+        (" ", " "),
+    ] {
+        let line = page(before, after);
+        assert_eq!((line.0, line.1), (start, rows), "{before:?} {after:?}");
+        // The spaces themselves are not decorated.
+        assert!(line.2.abs_diff(width) <= 1, "{before:?} {after:?}");
+    }
+    assert_eq!(page(" text", ""), page(" text", " "));
+    // A space from another font does not stand in for the text.
+    let page = |body: &str| format!("<div style='padding: 20px'>{body}</div>");
+    for (body, reference) in [
+        ("&#x3000;text", "&#x3000;<span class=o>text</span>"),
+        ("text&#x3000;", "<span class=o>text</span>&#x3000;"),
+    ] {
+        same(
+            &page(&format!("<span class=o>{body}</span>")),
+            &page(reference),
+        );
+    }
+}
+
+#[test]
 fn markers_are_not_decorated_from_outside() {
     same(
         "<div class=u><ul style='margin: 0'><li>text</ul></div>",
@@ -335,6 +378,10 @@ fn an_inner_decoration_is_painted_over_an_outer_one() {
     ] {
         assert_eq!(lines("<!doctype html>", &body), [], "{body}");
     }
+    // Also when it starts with a space that is not decorated.
+    let space = "<b style='text-decoration: underline solid blue 2px'>&nbsp;<i>text</i></b>";
+    let body = format!("<div class=u>{space}</div>");
+    assert_eq!(lines("<!doctype html>", &body), []);
     // The rest of the outer one shows.
     same(
         &format!("<div class=u>one {inner} two</div>"),
