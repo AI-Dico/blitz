@@ -103,6 +103,32 @@ fn solid_text_decorations_end_at_a_device_pixel() {
 }
 
 #[test]
+fn the_shadow_of_a_decoration_has_no_seam() {
+    // Each letter casts the part of the line that is under it.
+    let letters = "<b style='text-shadow:0 0 #000'>X</b>".repeat(6);
+    for style in ["", "margin-left:10.4px", "transform:translateX(10.4px)"] {
+        let html = format!(
+            "<body style='margin:0;background:#fff'><div style='font:22px/40px sans-serif;\
+             color:transparent;text-decoration:underline solid transparent 4px;\
+             text-underline-offset:7px;{style}'>{letters}"
+        );
+        let (rgba, w, _) = render_html(&html, 200, 40, 1.0);
+        let row = &rgba[36 * w as usize * 4..][..w as usize * 4];
+        let count = |test: fn(u8) -> bool| row.chunks_exact(4).filter(|p| test(p[0])).count();
+        assert!(count(|r| r == 0) > 80, "{style}");
+        assert_eq!(count(|r| r > 0 && r < 255), 0, "{style}");
+    }
+    // A turned line has no pixel columns to end at, but keeps its shadow.
+    let html = "<body style='margin:0;background:#fff'><div style='font:22px/40px sans-serif;\
+                width:100px;margin:30px;transform:rotate(90deg);color:transparent;\
+                text-decoration:underline solid transparent 4px'>\
+                X<b style='text-shadow:0 0 #000'>&nbsp;&nbsp;&nbsp;&nbsp;</b>X";
+    let (rgba, ..) = render_html(html, 200, 100, 1.0);
+    let black = rgba.chunks_exact(4).filter(|p| p[0] < 50).count();
+    assert!(black > 50, "{black}");
+}
+
+#[test]
 fn double_text_decoration_snaps_at_fractional_scale() {
     let html = r#"<html><body style="margin:0;background:#fff;font:20px/40px sans-serif">
         <div style="color:transparent;text-decoration:underline double #000 1px;text-underline-offset:2.3px">MMMMMMMM</div>

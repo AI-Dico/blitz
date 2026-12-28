@@ -320,6 +320,21 @@ fn decoration_size(
     .max(1.0) as f32
 }
 
+fn is_axis_aligned(transform: Affine) -> bool {
+    let [a, b, c, d, ..] = transform.as_coeffs();
+    b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0
+}
+
+/// `x` at the nearest edge of a device pixel, unless the transform turns the line. Parts of a
+/// line that meet between two pixels must not show a seam there.
+fn snap_x(transform: Affine, x: f64) -> f64 {
+    if !is_axis_aligned(transform) {
+        return x;
+    }
+    let [a, _, _, _, e, _] = transform.as_coeffs();
+    ((a * x + e).round() - e) / a
+}
+
 /// Draws a single decoration line of the given `text-decoration-style` spanning
 /// `[x0, x1]`. `baseline` is the line's baseline and `offset` positions the line
 /// relative to it (`y = baseline - offset + size / 2`, growing downward). Geometry is built
@@ -351,15 +366,14 @@ fn draw_decoration_line<S: PaintScene>(
     let size = size as f64;
     let y = y_top + size / 2.0;
 
-    let [a, b, c, d, e, f] = transform.as_coeffs();
-    let axis_aligned = b == 0.0 && c == 0.0 && a != 0.0 && d != 0.0;
+    let [_, _, _, d, _, f] = transform.as_coeffs();
+    let axis_aligned = is_axis_aligned(transform);
     let draw_solid_line = |scene: &mut S, line_y_top: f64| {
         if axis_aligned {
             let snapped_device_y = (d * line_y_top + f).round();
             let snapped_y = (snapped_device_y - f) / d;
-            // Lines that meet between two pixels must not show a seam there.
-            let snap_x = |x: f64| ((a * x + e).round() - e) / a;
-            let rect = Rect::new(snap_x(x), snapped_y, snap_x(x + w), snapped_y + size);
+            let (x0, x1) = (snap_x(transform, x), snap_x(transform, x + w));
+            let rect = Rect::new(x0, snapped_y, x1, snapped_y + size);
             scene.fill(
                 Fill::NonZero,
                 transform,
@@ -548,7 +562,9 @@ pub(crate) fn flush_line_decorations(
         }
         let clip = shadow_clip.filter(|clip| acc.min_x < clip.x0 || acc.max_x > clip.x1);
         if let Some(clip) = &clip {
-            scene.push_clip_layer(Fill::NonZero, transform, clip);
+            let (x0, x1) = (snap_x(transform, clip.x0), snap_x(transform, clip.x1));
+            let clip = Rect::new(x0, clip.y0, x1, clip.y1);
+            scene.push_clip_layer(Fill::NonZero, transform, &clip);
         }
         let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
 
