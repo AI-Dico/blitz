@@ -309,3 +309,21 @@ fn atomic_inlines_are_not_decorated() {
         );
     }
 }
+
+#[test]
+fn an_inner_decoration_is_painted_over_an_outer_one() {
+    // WPT css/css-text-decor/text-shadow/decorations-multiple-zorder.html
+    let inner = "<b style='text-decoration: underline solid blue 2px'>text</b>";
+    for body in [
+        format!("<div class=u>{inner}</div>"),
+        format!("<div class=u><div>{inner}</div></div>"),
+        format!("<div><span class=u>{inner}</span></div>"),
+    ] {
+        assert_eq!(lines("<!doctype html>", &body), [], "{body}");
+    }
+    // The rest of the outer one shows.
+    same(
+        &format!("<div class=u>one {inner} two</div>"),
+        "<div><span class=u>one </span><b>text</b><span class=u> two</span></div>",
+    );
+}

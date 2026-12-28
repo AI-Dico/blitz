@@ -514,9 +514,9 @@ pub(crate) fn flush_line_decorations(
         ),
         None => (transform, brush_override),
     };
-    // Draw innermost boxes first so ancestors' decorations paint on top, matching the
-    // per-run drawing order this replaced (`stack.iter().rev()`).
-    for acc in deco_boxes.iter().rev() {
+    // The boxes come outermost first, so the decoration of the innermost one ends up on top:
+    // <https://drafts.csswg.org/css2/#painting-order>.
+    for acc in deco_boxes {
         let transform = transform * Affine::translate(acc.sticky_offset);
         let shadow_clip = shadow.map(|(_, clip)| clip);
         if let Some(clip) = shadow_clip
