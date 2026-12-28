@@ -42,6 +42,7 @@ mod fixed_position_client_rect;
 mod flex_br;
 mod flex_grid_order;
 mod float_layout_cache;
+mod float_line_wrap;
 mod focus_redraw;
 mod focus_within;
 mod focusability_updates;

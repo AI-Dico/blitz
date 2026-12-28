@@ -175,6 +175,8 @@ struct InlineBoxMetrics {
 #[cfg(feature = "floats")]
 struct PendingFloat {
     node_id: NodeId,
+    /// The index of the float within the floats of the inline content
+    index: usize,
     output: LayoutOutput,
     margin: taffy::Rect<f32>,
     direction: taffy::FloatDirection,
@@ -247,6 +249,7 @@ impl LayoutPassState<'_> {
     ) {
         let PendingFloat {
             node_id,
+            index: _,
             mut output,
             margin,
             direction,
@@ -1077,6 +1080,20 @@ impl LayoutPassState<'_> {
                         line_bottoms[line_count_so_far % 2] = line_break_data.line_y_end;
                         line_count_so_far += 1;
 
+                        // The line can end at an opportunity before a queued float, which the
+                        // breaker then yields again. Look ahead for the first float to come, in
+                        // a line without a limit so that nothing wraps before a repeated one.
+                        if !pending_floats.is_empty() && !breaker.is_done() {
+                            let next_line_state = breaker.state().clone();
+                            let state = breaker.state_mut();
+                            state.set_layout_max_advance(f32::INFINITY);
+                            state.set_line_max_advance(f32::INFINITY);
+                            if let Some(YieldData::FloatedBox(next)) = breaker.break_next() {
+                                pending_floats.retain(|float| float.index < next.index);
+                            }
+                            breaker.revert_to(next_line_state);
+                        }
+
                         let state = breaker.state_mut();
 
                         if !pending_floats.is_empty() {
@@ -1140,6 +1157,7 @@ impl LayoutPassState<'_> {
                         let float_width = output.size.width + margin.left + margin.right;
                         let float = PendingFloat {
                             node_id,
+                            index: box_break_data.index,
                             output,
                             margin,
                             direction,
