@@ -343,6 +343,25 @@ fn atomic_inlines_are_not_decorated() {
                  <span class=u style='{inset}: -10px'>one</span></div>"
             ),
         );
+        // It does not extend under what is in the box itself.
+        for (open, close) in [
+            ("<span class=u style='INSET'>", "</span>"),
+            ("<span class=u style='INSET'><span>", "</span></span>"),
+            ("<div class=u style='INSET'>", "</div>"),
+            ("<div class=u style='INSET'><div>", "</div></div>"),
+        ] {
+            let open = open.replace("INSET", &format!("{inset}: -10px"));
+            same(
+                &format!("<div>{open}{atom}one{atom}{close}</div>"),
+                &format!("<div>{atom}<span class=u>one</span>{atom}</div>"),
+            );
+        }
+        // Text in two directions can have a neighbor of the box between its parts.
+        let width = |atom: &str| {
+            let body = format!("<span class=u>one שלום</span>{atom}עולם");
+            lines("<!doctype html>", &body)[0].2
+        };
+        assert!(width(atom).abs_diff(width("")) <= 2, "{atom}");
         // Up to the second box.
         same(
             &format!("<span class=u style='{inset}: 100px 0'>one{atom}i{atom}two</span>"),

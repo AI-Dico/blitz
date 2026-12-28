@@ -316,6 +316,22 @@ pub(crate) struct LineDecoration {
     pub(crate) first: Option<DecorationRunGeometry>,
 }
 
+/// An image, inline block and so on, and where its margin box starts and ends on the line.
+pub(crate) struct AtomicInline {
+    pub(crate) node_id: NodeId,
+    pub(crate) min_x: f64,
+    pub(crate) max_x: f64,
+}
+
+impl AtomicInline {
+    fn is_in(&self, doc: &BaseDocument, box_id: NodeId) -> bool {
+        std::iter::successors(doc.get_node(self.node_id), |node| {
+            doc.get_node(node.parent?)
+        })
+        .any(|node| node.id == box_id)
+    }
+}
+
 /// Resolve the CSS `text-decoration-thickness` to a device-pixel size.
 ///
 /// - Percentages are resolved against the font size,
@@ -521,8 +537,7 @@ fn draw_decoration_line<S: PaintScene>(
 
 /// Paint the decorations of the given `kinds` accumulated for one line, one line per decorating
 /// box and kind.
-/// `atomic_inlines` is where the images, inline blocks and so on of the line start and end, in
-/// visual order.
+/// `atomic_inlines` has those of the line in visual order.
 ///
 /// When `shadow` is set, the decorations are drawn as that text shadow: offset, in the
 /// shadow colour and clipped to the given rect (the extent of the shadowed runs), since a
@@ -530,11 +545,12 @@ fn draw_decoration_line<S: PaintScene>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn flush_line_decorations(
     scene: &mut impl PaintScene,
+    doc: &BaseDocument,
     transform: Affine,
     options: TextPaintOptions,
     deco_boxes: &[LineDecoration],
     kinds: TextDecorationLine,
-    atomic_inlines: &[(f64, f64)],
+    atomic_inlines: &[AtomicInline],
     win_ascent_ratios: &mut WinAscentCache,
     line_baseline: f32,
     shadow: Option<(&ResolvedTextShadow, Rect)>,
@@ -625,18 +641,24 @@ pub(crate) fn flush_line_decorations(
         };
         // Negative insets extend the line past the text.
         let (x0, x1) = (acc.min_x + left, acc.max_x - right);
-        // Only text is decorated, so the line leaves out the atomic inlines within the box.
+        // Only text is decorated, so the line leaves out the atomic inlines within the box, also
+        // those next to its text that a negative inset gets to.
         let mut draw_line = |offset, size, double_dir| {
-            let mut x0 = x0;
+            let mut start = x0;
             let gaps = atomic_inlines
                 .iter()
-                .filter(|(x0, x1)| *x0 >= acc.min_x && *x1 <= acc.max_x);
-            for &(gap_x0, gap_x1) in gaps.chain([&(x1, x1)]) {
+                .filter(|atom| atom.min_x < x1 && atom.max_x > x0)
+                .filter(|atom| {
+                    (atom.min_x >= acc.min_x && atom.max_x <= acc.max_x)
+                        || atom.is_in(doc, acc.node_id)
+                })
+                .map(|atom| (atom.min_x, atom.max_x));
+            for (gap_x0, gap_x1) in gaps.chain([(x1, x1)]) {
                 draw_decoration_line(
                     scene,
                     transform,
                     scale,
-                    x0,
+                    start,
                     gap_x0.min(x1),
                     geom.baseline,
                     offset,
@@ -645,7 +667,7 @@ pub(crate) fn flush_line_decorations(
                     double_dir,
                     deco.style,
                 );
-                x0 = x0.max(gap_x1);
+                start = start.max(gap_x1);
             }
         };
 
@@ -741,10 +763,11 @@ pub(crate) fn flush_line_decorations(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_line_text_shadows(
     scene: &mut impl PaintScene,
+    doc: &BaseDocument,
     line: &Line<'_, TextBrush>,
     run_records: &[RunRecord],
     deco_boxes: &[LineDecoration],
-    atomic_inlines: &[(f64, f64)],
+    atomic_inlines: &[AtomicInline],
     win_ascent_ratios: &mut WinAscentCache,
     transform: Affine,
     options: TextPaintOptions,
@@ -834,6 +857,7 @@ pub(crate) fn draw_line_text_shadows(
                 // In one color, so the order of the kinds does not show.
                 flush_line_decorations(
                     scene,
+                    doc,
                     transform,
                     options,
                     deco_boxes,

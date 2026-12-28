@@ -12,7 +12,7 @@ use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::color::{Color, ToColorColor as _};
 use crate::text_decorations::{
-    DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
+    AtomicInline, DecorationRunGeometry, DecorationStackEntry, LineDecoration, ResolvedDecoration,
     ResolvedTextShadow, WinAscentCache, draw_line_text_shadows, flush_line_decorations,
     resolve_decoration_entry,
 };
@@ -122,7 +122,7 @@ pub(crate) struct DrawTextContext {
     path_scratch: Vec<NodeId>,
     ancestors: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
-    atomic_inlines: Vec<(f64, f64)>,
+    atomic_inlines: Vec<AtomicInline>,
     box_ends: HashMap<NodeId, (usize, usize)>,
     run_records: Vec<RunRecord>,
     win_ascent_ratios: WinAscentCache,
@@ -441,7 +441,6 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         // draws one decoration per box rather than one stepped segment per differently-sized
         // run. Clearing preserves the allocation for the next line and inline context.
         deco_boxes.clear();
-        // Where the atomic inlines of this line start and end.
         atomic_inlines.clear();
         let mut decoration_start = 0;
         run_records.clear();
@@ -460,7 +459,11 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 PositionedLayoutItem::InlineBox(inline_box) => {
                     if inline_box.width > 0.0 {
                         let x = inline_box.x as f64;
-                        atomic_inlines.push((x, x + inline_box.width as f64));
+                        atomic_inlines.push(AtomicInline {
+                            node_id: NodeId::from_u64(inline_box.id),
+                            min_x: x,
+                            max_x: x + inline_box.width as f64,
+                        });
                     }
                     continue;
                 }
@@ -700,6 +703,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         if line_has_shadows {
             draw_line_text_shadows(
                 scene,
+                doc,
                 &line,
                 run_records,
                 deco_boxes,
@@ -715,6 +719,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         for kind in [TextDecorationLine::UNDERLINE, TextDecorationLine::OVERLINE] {
             flush_line_decorations(
                 scene,
+                doc,
                 transform,
                 options,
                 deco_boxes,
@@ -741,6 +746,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         // Pass 5: line-throughs, on top of the glyphs.
         flush_line_decorations(
             scene,
+            doc,
             transform,
             options,
             deco_boxes,
@@ -753,6 +759,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         if let Some(composing) = composing {
             flush_line_decorations(
                 scene,
+                doc,
                 transform,
                 options,
                 std::slice::from_ref(&composing),
