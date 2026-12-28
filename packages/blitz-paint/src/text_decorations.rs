@@ -517,7 +517,8 @@ fn draw_decoration_line<S: PaintScene>(
     }
 }
 
-/// Paint the decorations accumulated for one line, one line per decorating box.
+/// Paint the decorations of the given `kinds` accumulated for one line, one line per decorating
+/// box and kind.
 /// `atomic_inlines` is where the images, inline blocks and so on of the line start and end, in
 /// visual order.
 ///
@@ -530,6 +531,7 @@ pub(crate) fn flush_line_decorations(
     transform: Affine,
     options: TextPaintOptions,
     deco_boxes: &[LineDecoration],
+    kinds: TextDecorationLine,
     atomic_inlines: &[(f64, f64)],
     win_ascent_ratios: &mut WinAscentCache,
     line_baseline: f32,
@@ -550,6 +552,10 @@ pub(crate) fn flush_line_decorations(
     // The boxes come outermost first, so the decoration of the innermost one ends up on top:
     // <https://drafts.csswg.org/css2/#painting-order>.
     for acc in deco_boxes {
+        let kinds = acc.deco.line & kinds;
+        if kinds.is_empty() {
+            continue;
+        }
         let transform = transform * Affine::translate(acc.sticky_offset);
         let shadow_clip = shadow.map(|(_, clip)| clip);
         if let Some(clip) = shadow_clip
@@ -641,7 +647,7 @@ pub(crate) fn flush_line_decorations(
             }
         };
 
-        if deco.line.contains(TextDecorationLine::UNDERLINE) {
+        if kinds.contains(TextDecorationLine::UNDERLINE) {
             let size = decoration_size(
                 &deco.thickness,
                 geom.underline_size,
@@ -676,7 +682,7 @@ pub(crate) fn flush_line_decorations(
             // A `double` underline extends downward, away from the text.
             draw_line(offset, size, 1.0);
         }
-        if deco.line.contains(TextDecorationLine::OVERLINE) {
+        if kinds.contains(TextDecorationLine::OVERLINE) {
             // Fonts don't provide a dedicated overline metric, so reuse the underline
             // thickness. The line sits at the top of the "em box": its lower edge rests on
             // the ascent so it clears the glyphs, and it extends upward from there.
@@ -698,7 +704,7 @@ pub(crate) fn flush_line_decorations(
             // A `double` overline extends upward, away from the text.
             draw_line(offset, size, -1.0);
         }
-        if deco.line.contains(TextDecorationLine::LINE_THROUGH) {
+        if kinds.contains(TextDecorationLine::LINE_THROUGH) {
             let size = decoration_size(
                 &deco.thickness,
                 geom.strikethrough_size,
@@ -823,11 +829,13 @@ pub(crate) fn draw_line_text_shadows(
                 );
             }
             if has_decorations {
+                // In one color, so the order of the kinds does not show.
                 flush_line_decorations(
                     scene,
                     transform,
                     options,
                     deco_boxes,
+                    TextDecorationLine::all(),
                     atomic_inlines,
                     win_ascent_ratios,
                     line_baseline,

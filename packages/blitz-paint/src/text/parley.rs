@@ -6,6 +6,7 @@ use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
 use std::sync::Arc;
+use style::values::computed::TextDecorationLine;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 
 use crate::color::{Color, ToColorColor as _};
@@ -679,7 +680,23 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             );
         }
 
-        // Pass 3: the glyphs themselves.
+        // Pass 3: underlines, then overlines, beneath the glyphs of the whole line:
+        // <https://drafts.csswg.org/css-text-decor-4/#painting-order>.
+        for kind in [TextDecorationLine::UNDERLINE, TextDecorationLine::OVERLINE] {
+            flush_line_decorations(
+                scene,
+                transform,
+                options,
+                deco_boxes,
+                kind,
+                atomic_inlines,
+                win_ascent_ratios,
+                line.metrics().baseline,
+                None,
+            );
+        }
+
+        // Pass 4: the glyphs themselves.
         for (glyph_run, record) in glyph_runs(&line).zip(run_records.iter()) {
             draw_glyph_run(
                 scene,
@@ -691,12 +708,13 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             );
         }
 
-        // Pass 4: decorations, on top of the glyphs.
+        // Pass 5: line-throughs, on top of the glyphs.
         flush_line_decorations(
             scene,
             transform,
             options,
             deco_boxes,
+            TextDecorationLine::LINE_THROUGH,
             atomic_inlines,
             win_ascent_ratios,
             line.metrics().baseline,
@@ -708,6 +726,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 transform,
                 options,
                 std::slice::from_ref(&composing),
+                TextDecorationLine::UNDERLINE,
                 &[],
                 win_ascent_ratios,
                 line.metrics().baseline,

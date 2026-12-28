@@ -329,6 +329,49 @@ fn an_inner_decoration_is_painted_over_an_outer_one() {
 }
 
 #[test]
+fn decorations_are_painted_by_kind_across_the_boxes_of_a_line() {
+    // Underlines, overlines, the text and line-throughs, from bottom to top:
+    // <https://drafts.csswg.org/css-text-decor-4/#painting-order>.
+    let page = |body: &str| format!("<div style='padding: 60px'>{body}</div>");
+    let red = "<span style='color: red'>text</span>";
+    let line = |kind: &str, content: &str| {
+        format!("<span style='text-decoration: {kind} solid red 4px'>{content}</span>")
+    };
+    // Lines as high as the text next to them, which they reach over.
+    let under = "underline solid blue 60px; text-underline-offset: -40px";
+    let over = "overline solid blue 60px";
+    let around = |style: &str| format!("<b style='vertical-align: -20px; {style}'>text</b>");
+    let next = |style: &str| around(&format!("{style}; text-decoration-inset: -60px"));
+    for (body, cover) in [
+        (line("line-through", &around("COVER")), under),
+        (line("overline", &around("COVER")), under),
+        (format!("{red}{}", next("COVER")), under),
+        (format!("{red}{}", next("COVER")), over),
+        (line("line-through", "text") + &next("COVER"), under),
+        (line("line-through", "text") + &next("COVER"), over),
+    ] {
+        let covered = body.replace("COVER", &format!("text-decoration: {cover}"));
+        same(&page(&covered), &page(&body.replace("COVER", "")));
+    }
+    let long = "text-decoration: line-through solid red 4px; text-decoration-inset: 0 -60px";
+    let long = format!("<span style='{long}'>text</span>");
+    same(
+        &page(&format!("{long}<b style='color: blue'>text</b>")),
+        &page(&format!("{long}<b>text</b>")),
+    );
+    // The text casts the shadow of each kind.
+    for kind in ["underline", "overline", "line-through"] {
+        let shadow = "2px; text-shadow: 0 0 red'>&nbsp;&nbsp;&nbsp;</div>";
+        let body = page(&format!("<div style='text-decoration: {kind} {shadow}"));
+        assert_eq!(lines("<!doctype html>", &body).len(), 1, "{kind}");
+    }
+    // What is on top does cover the rest.
+    let raised = line("underline", "text").replace("4px", "4px; text-underline-offset: -12px");
+    let covered = raised + &next(&format!("text-decoration: {over}"));
+    assert_eq!(lines("<!doctype html>", &page(&covered)), [], "{covered}");
+}
+
+#[test]
 fn an_automatic_inset_separates_neighbors() {
     // WPT css/css-text-decor/text-decoration-inset-auto.html. 1/12.5em, or 1px.
     for (size, inset) in [(25, 2), (50, 4), (5, 1)] {
