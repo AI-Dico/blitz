@@ -26,7 +26,12 @@ struct SerializeOpts {
     skip_root_transform: bool,
     /// Leave the root background to CSS box painting rather than usvg
     skip_root_background: bool,
+    /// Turn off the `text-decoration` of elements with `display: contents`: they have no box to
+    /// propagate it from, which usvg does not know
+    skip_boxless_decoration: bool,
 }
+
+const NO_DECORATION: &str = "text-decoration:none!important";
 
 impl SerializeOpts {
     const fn html(style: OutputStyle) -> Self {
@@ -36,6 +41,7 @@ impl SerializeOpts {
             xml_namespaces: false,
             skip_root_transform: false,
             skip_root_background: false,
+            skip_boxless_decoration: false,
         }
     }
 }
@@ -167,6 +173,7 @@ impl Node {
             xml_namespaces: true,
             skip_root_transform: true,
             skip_root_background: true,
+            skip_boxless_decoration: true,
         };
         self.write_outer_html_in_style(&mut output, opts, 0);
         output
@@ -246,6 +253,12 @@ impl Node {
                     }
                 }
 
+                let skip_decoration = opts.skip_boxless_decoration
+                    && nesting > 0
+                    && self
+                        .primary_styles()
+                        .is_some_and(|style| style.clone_display().is_contents());
+
                 let mut declared_prefixes = Vec::new();
                 for attr in data.attrs() {
                     if opts.skip_root_transform
@@ -264,6 +277,11 @@ impl Node {
                         write_attr_name(&attr.name, writer);
                     }
                     writer.push_str("=\"");
+                    if skip_decoration && attr.name.expanded() == nsname!("style") {
+                        // usvg keeps the first of two important declarations.
+                        writer.push_str(NO_DECORATION);
+                        writer.push(';');
+                    }
                     #[allow(clippy::unnecessary_unwrap)] // Convert to if-let chain once stabilised
                     if current_color.is_some() && attr.value.contains("currentColor") {
                         let value = attr
@@ -289,6 +307,11 @@ impl Node {
                     && data.attr(local_name!("style")).is_none()
                 {
                     writer.push_str(" style=\"background-color:initial!important\"");
+                }
+                if skip_decoration && data.attr(local_name!("style")).is_none() {
+                    writer.push_str(" style=\"");
+                    writer.push_str(NO_DECORATION);
+                    writer.push('"');
                 }
                 if !has_children {
                     writer.push_str(" /");

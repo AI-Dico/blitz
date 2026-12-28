@@ -420,3 +420,41 @@ fn an_inset_starts_on_the_right_in_a_right_to_left_box() {
     assert_eq!(width(&page("-10px 0px", "rtl")), whole);
     assert_eq!(width(&page("0px -10px", "rtl")), cut);
 }
+
+#[test]
+fn an_svg_element_without_a_box_sets_no_decoration() {
+    // WPT css/css-text-decor/text-decoration-propagation-display-contents.html
+    let svg = |content: &str| {
+        lines(
+            "<!doctype html>",
+            &format!(
+                "<style>.none {{ display: contents }}</style>\
+                 <svg width=300 height=100 fill=red font-size=60>{content}</svg>"
+            ),
+        )
+    };
+    let text = |tspan: &str| svg(&format!("<text y=60><tspan {tspan}>one</tspan></text>"));
+    let plain = text("");
+    assert!(!plain.is_empty());
+    assert_ne!(text("style='text-decoration: underline'"), plain);
+    for tspan in [
+        "style='text-decoration: underline; display: contents'",
+        "style='display: contents; text-decoration: underline !important'",
+        "style='display: contents' text-decoration=underline",
+        "class=none text-decoration=underline",
+    ] {
+        assert_eq!(text(tspan), plain, "{tspan}");
+    }
+    // What is around it and in it keeps its own.
+    for text in [
+        "<text y=60 text-decoration=underline><tspan class=none>one</tspan></text>",
+        "<text y=60><tspan class=none><tspan text-decoration=underline>one</tspan></tspan></text>",
+    ] {
+        assert_ne!(svg(text), plain, "{text}");
+    }
+    assert_eq!(
+        svg("<defs><text id=a y=60>one</text></defs>\
+             <use class=none text-decoration=underline href='#a' />"),
+        plain
+    );
+}

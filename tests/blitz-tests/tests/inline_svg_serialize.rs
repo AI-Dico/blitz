@@ -74,3 +74,19 @@ fn outer_html_does_not_resolve_current_color() {
     let html = doc.get_node(svg_id).unwrap().outer_html();
     assert!(html.contains(r#"fill="currentColor""#), "{html}");
 }
+
+#[test]
+fn outer_html_keeps_the_style_of_an_svg_element_without_a_box() {
+    let svg = r#"<svg id="icon"><text style="display: contents">a</text></svg>"#;
+    let doc = load(svg);
+    let svg_id = doc.query_selector("#icon").unwrap().unwrap();
+    assert_eq!(doc.get_node(svg_id).unwrap().outer_html(), svg);
+}
+
+#[test]
+fn a_root_svg_without_a_box_has_one_style_attribute() {
+    let doc = load("<style>svg { display: contents }</style><svg id=icon></svg>");
+    let svg_id = doc.query_selector("#icon").unwrap().unwrap();
+    let source = doc.get_node(svg_id).unwrap().svg_source();
+    assert_eq!(source.matches(" style=").count(), 1, "{source}");
+}
