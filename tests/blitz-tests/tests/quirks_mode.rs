@@ -1925,6 +1925,78 @@ fn vertical_line_edges_and_cell_height() {
 }
 
 #[test]
+fn cell_height_is_a_minimum() {
+    // CSS 2.1 §17.5.3 includes “the minimum height (MIN) required by the cells”.
+    let page = |size, content| {
+        format!(
+            "<table style='border-spacing:0'><tr><td style='height:30px;padding:5px;box-sizing:{size};vertical-align:bottom'><div style='height:{content}'></div></td></tr></table>"
+        )
+    };
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        for size in ["content-box", "border-box"] {
+            let mut doc = load(&page(size, "50%"), mode);
+            let floor = if mode == Quirks || size == "border-box" {
+                30.
+            } else {
+                40.
+            };
+            assert_eq!(height(&doc, "td"), floor);
+            assert_eq!(height(&doc, "div"), (floor - 10.) / 2.);
+            assert_eq!(
+                doc.get_node(id(&doc, "div"))
+                    .unwrap()
+                    .final_layout()
+                    .location
+                    .y,
+                floor / 2.
+            );
+            attr(&mut doc, "div", "style", "height:80px");
+            let fresh = load(&page(size, "80px"), mode);
+            for tag in ["td", "table"] {
+                assert_eq!(height(&doc, tag), height(&fresh, tag));
+                assert_eq!(height(&doc, tag), 90., "{mode:?} {size} {tag}");
+            }
+        }
+    }
+}
+
+#[test]
+fn cell_floor_in_spanning_and_collapsed_rows() {
+    for mode in [Quirks, LimitedQuirks, NoQuirks] {
+        let tall = load(
+            "<table style='height:100px;border-spacing:0'><tr><td style='height:30px;padding:0;vertical-align:middle'><div style='height:10px'></div></td></tr></table>",
+            mode,
+        );
+        assert_eq!(height(&tall, "td"), 100.);
+        assert_eq!(
+            tall.get_node(id(&tall, "div"))
+                .unwrap()
+                .final_layout()
+                .location
+                .y,
+            45.
+        );
+        for (table, span) in [("", 2), ("height:50px", 1), ("border-collapse:collapse", 1)] {
+            let page = |h| {
+                format!(
+                    "<style>table{{border-spacing:0;{table}}}td{{padding:0;border:2px solid}}</style>\
+                <table><tr><td rowspan={span} style='height:{h}'><div style='height:80px'></div></td><td></td></tr><tr><td></td></tr></table>"
+                )
+            };
+            let auto = load(&page("auto"), mode);
+            let doc = load(&page("30px"), mode);
+            for tag in ["td", "table"] {
+                assert_eq!(
+                    height(&doc, tag),
+                    height(&auto, tag),
+                    "{mode:?} {table} {span} {tag}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn auto_cell_height_with_limits() {
     // §3.13: “elements that have a computed value of the display property of table-cell”.
     for container in ["block", "table"] {
@@ -1949,7 +2021,11 @@ fn auto_cell_height_with_limits() {
             );
             assert_eq!(
                 height(&doc, "div"),
-                if css.starts_with("min") { 100. } else { 30. },
+                match (container, css) {
+                    (_, "min-height:100px") => 100.,
+                    ("table", "height:30px") => 90.,
+                    _ => 30.,
+                },
                 "{container} {css}"
             );
         }

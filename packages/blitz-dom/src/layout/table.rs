@@ -618,6 +618,8 @@ pub struct TableCell {
     pub colspan: u16,
     /// The cell's specified width (border-box lengths and percentages)
     pub width: ColumnWidth,
+    /// Definite height in the cell's box-sizing units, before adding edges.
+    height: Option<f32>,
     /// The width of the cell's own left and right borders, which its content is measured
     /// with even if the table collapses them
     border_width: f32,
@@ -1480,8 +1482,14 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 start: style_helpers::line(*row as i16),
                 end: style_helpers::span(rowspan),
             };
-            if rowspan == 1 && style.size.height.tag() == taffy::CompactLength::LENGTH_TAG {
-                if let Some(row) = rows.last_mut() {
+            // CSS 2.1 §17.5.3: a cell height is a floor on the row, not a
+            // definite grid item size. Let the cell stretch to the final track.
+            let height = style.size.height.maybe_resolve(None, resolve_calc_value);
+            if height.is_some() {
+                style.size.height = style_helpers::auto();
+                if rowspan == 1
+                    && let Some(row) = rows.last_mut()
+                {
                     row.is_constrained = true;
                 }
             }
@@ -1510,6 +1518,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 column: col,
                 colspan: colspan.max(1),
                 width,
+                height,
                 border_width,
                 style,
             });
@@ -1797,6 +1806,43 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
     ) -> taffy::LayoutOutput {
         let cell = &self.ctx.cells[usize::from(node_id)];
         let node_id = crate::taffy_node_id(cell.node_id);
+        if let Some(height) = cell.height
+            && inputs.run_mode == RunMode::ComputeSize
+            && inputs.axis != RequestedAxis::Horizontal
+            && inputs.known_dimensions.height.is_none()
+        {
+            // Measure MIN without applying the DOM style's preferred height.
+            // This also covers cells whose contribution spans several rows.
+            let mut output = self.doc.compute_child_layout(
+                node_id,
+                LayoutInput {
+                    sizing_mode: taffy::SizingMode::ContentSize,
+                    ..inputs
+                },
+            );
+            let s = &cell.style;
+            let parent = inputs.parent_size;
+            let padding = s.padding.resolve_or_zero(parent.width, resolve_calc_value);
+            let border = s.border.resolve_or_zero(parent.width, resolve_calc_value);
+            let edges = (padding + border).sum_axes().height;
+            let adjustment = if s.box_sizing == taffy::BoxSizing::ContentBox {
+                edges
+            } else {
+                0.
+            };
+            let resolve =
+                |d: taffy::LengthPercentageAuto| d.maybe_resolve(parent.height, resolve_calc_value);
+            let min = resolve(s.min_size.height).unwrap_or(0.);
+            let max = resolve(s.max_size.height).unwrap_or(f32::INFINITY);
+            output.size.height = output
+                .size
+                .height
+                .max(height + adjustment)
+                .min(max + adjustment)
+                .max(min + adjustment)
+                .max(edges);
+            return output;
+        }
         self.doc.compute_child_layout(node_id, inputs)
     }
 }
