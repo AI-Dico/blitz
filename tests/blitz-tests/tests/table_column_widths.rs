@@ -165,3 +165,85 @@ fn other_columns_widen_the_table_into_the_percentage_left() {
     );
     assert_close(&widths, &[40.0, 40.0]);
 }
+
+#[test]
+fn a_table_as_wide_as_its_content_does_not_fill_its_container() {
+    // `min-content` and `max-content` do not depend on the 300px offered. The first
+    // table is the reference of css/css-flexbox/table-as-item-percent-width-cell-001.html;
+    // in the last ones each column holds its max-content width (60px) at its share.
+    let table = |width: &str, share: u32, count: usize| {
+        let cell = |id: &str| {
+            format!(
+                "<td id={id} style='width:{share}%'>{}</td>",
+                boxes(count, 30)
+            )
+        };
+        format!(
+            "<div style='width:300px'><table style='width:{width}'><tr>{}{}</tr></table></div>",
+            cell("a"),
+            cell("b")
+        )
+    };
+    assert_close(
+        &widths(&table("min-content", 100, 1), &["a", "b"]),
+        &[30.0, 30.0],
+    );
+    assert_close(
+        &widths(&table("min-content", 25, 2), &["a", "b"]),
+        &[30.0, 30.0],
+    );
+    assert_close(
+        &widths(&table("max-content", 25, 2), &["a", "b"]),
+        &[120.0, 120.0],
+    );
+    // 60 / 0.15 in total: wider than the container.
+    assert_close(
+        &widths(&table("max-content", 15, 2), &["a", "b"]),
+        &[200.0, 200.0],
+    );
+    // `fit-content` is what `auto` is.
+    assert_close(
+        &widths(&table("fit-content", 15, 2), &["a", "b"]),
+        &[150.0, 150.0],
+    );
+}
+
+#[test]
+fn a_flex_container_measures_a_table_past_its_width_keyword() {
+    // Min- and max-content widths 30 and 60. A flex container asks for the content's size
+    // for a `flex-basis` of its own and for the automatic minimum size.
+    let table = |container: u32, style: &str| {
+        format!(
+            "<div style='display:flex;width:{container}px'><table style='{style}'>\
+             <tr><td id=a>{}</td></tr></table></div>",
+            boxes(2, 30)
+        )
+    };
+    let basis = "width:min-content;flex:0 0 max-content;min-width:0";
+    assert_close(&widths(&table(300, basis), &["a"]), &[60.0]);
+    let basis = "width:max-content;flex:0 0 min-content";
+    assert_close(&widths(&table(300, basis), &["a"]), &[30.0]);
+    assert_close(
+        &widths(&table(40, "width:max-content;flex:0 1 auto"), &["a"]),
+        &[40.0],
+    );
+    assert_close(
+        &widths(&table(20, "width:max-content;flex:0 1 auto"), &["a"]),
+        &[30.0],
+    );
+    assert_close(&widths(&table(300, "width:min-content"), &["a"]), &[30.0]);
+    assert_close(&widths(&table(300, "width:max-content"), &["a"]), &[60.0]);
+}
+
+#[test]
+fn a_caption_widens_a_table_as_wide_as_its_content() {
+    for width in ["auto", "min-content", "max-content", "fit-content"] {
+        let table = format!(
+            "<table id=t style='width:{width}'><caption style='font-size:0'>{}</caption>\
+             <tr><td>{}</td></tr></table>",
+            boxes(1, 90),
+            boxes(1, 30)
+        );
+        assert_close(&widths(&table, &["t"]), &[90.0]);
+    }
+}

@@ -77,11 +77,20 @@ impl TableTreeWrapper<'_, '_> {
         // specified length is as wide as its columns' min- or max-content
         // widths in the table algorithm. Taffy's would differ: a column with a
         // fixed width would not shrink below it.
-        let (available_width, intrinsic) =
-            match (inputs.available_space.width, inputs.known_dimensions.width) {
-                (_, Some(width)) | (taffy::AvailableSpace::Definite(width), None) => (width, None),
-                (space, None) => (0.0, Some(space)),
-            };
+        // `width: min-content` and `max-content` ask for those widths in any space, except
+        // where a flex container measures the content (its `flex-basis`, its minimum size).
+        let space = match style.size.width.tag() {
+            _ if inputs.sizing_mode == taffy::SizingMode::ContentSize => {
+                inputs.available_space.width
+            }
+            taffy::CompactLength::MIN_CONTENT_TAG => taffy::AvailableSpace::MinContent,
+            taffy::CompactLength::MAX_CONTENT_TAG => taffy::AvailableSpace::MaxContent,
+            _ => inputs.available_space.width,
+        };
+        let (available_width, intrinsic) = match (space, inputs.known_dimensions.width) {
+            (_, Some(width)) | (taffy::AvailableSpace::Definite(width), None) => (width, None),
+            (space, None) => (0.0, Some(space)),
+        };
         let has_length_width = style.size.width.tag() == taffy::CompactLength::LENGTH_TAG;
         let tracks = style.grid_template_columns.as_track_list()?;
         let n = tracks.len();
@@ -1453,7 +1462,13 @@ impl TableTreeWrapper<'_, '_> {
                 )
                 .size
                 .width;
-            if self.ctx.style.size.width.is_auto() {
+            if matches!(
+                self.ctx.style.size.width.tag(),
+                taffy::CompactLength::AUTO_TAG
+                    | taffy::CompactLength::MIN_CONTENT_TAG
+                    | taffy::CompactLength::MAX_CONTENT_TAG
+                    | taffy::CompactLength::FIT_CONTENT_KEYWORD_TAG
+            ) {
                 for &caption in &self.ctx.captions {
                     let margin = self
                         .doc
