@@ -40,6 +40,8 @@ pub struct TableTreeWrapper<'a, 'doc> {
     pub(crate) doc: &'a mut LayoutPassState<'doc>,
     pub(crate) ctx: Arc<TableContext>,
     pub(super) grid_offset: f32,
+    /// See [`LayoutPassState::parent_measures_table`]
+    pub(super) is_measured_by_parent: bool,
     /// The table's style with column widths from the automatic table layout
     /// algorithm, when they could be computed (see [`Self::auto_layout_style`]).
     pub(crate) style_override: Option<taffy::Style<Atom>>,
@@ -1723,21 +1725,30 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
 
 impl TableTreeWrapper<'_, '_> {
     /// Lay out the grid, with the columns sized by [`Self::auto_layout_style`] for these inputs.
-    fn layout_grid(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> LayoutOutput {
+    fn layout_grid(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
         self.style_override = None;
         self.style_override = self.auto_layout_style(inputs);
-        self.make_room_for_rows(id, inputs);
+        // A flex container leaves out the size that it knows, but not this one. The automatic
+        // minimum size is the height of the rows alone.
+        if self.is_measured_by_parent && inputs.available_space.height != AvailableSpace::MinContent
+        {
+            inputs.sizing_mode = taffy::SizingMode::InherentSize;
+        }
+        self.make_room_for_rows(id, &mut inputs);
         compute_grid_layout(self, id, inputs)
     }
 
     /// Raise the minimum height of the table to the height of its rows: its `height` and
-    /// `max-height` never make it shorter than them (CSS 2.1 17.5.3).
-    fn make_room_for_rows(&mut self, id: taffy::NodeId, inputs: LayoutInput) {
+    /// `max-height` never make it shorter than them (CSS 2.1 17.5.3), nor does a height that
+    /// the parent gives it.
+    fn make_room_for_rows(&mut self, id: taffy::NodeId, inputs: &mut LayoutInput) {
         let style = self.style_override.as_ref().unwrap_or(&self.ctx.style);
-        let is_auto = style.size.height.is_auto() && style.max_size.height.is_auto();
+        let is_auto = style.size.height.is_auto()
+            && style.max_size.height.is_auto()
+            && inputs.known_dimensions.height.is_none();
         let only_width =
             inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal;
-        if is_auto || only_width || inputs.known_dimensions.height.is_some() {
+        if is_auto || only_width {
             return;
         }
         let mut style = style.clone();
@@ -1745,12 +1756,18 @@ impl TableTreeWrapper<'_, '_> {
         content.size.height = style_helpers::auto();
         content.max_size.height = style_helpers::auto();
         self.style_override = Some(content);
-        let measure = LayoutInput {
+        let mut measure = LayoutInput {
             run_mode: RunMode::ComputeSize,
             axis: RequestedAxis::Vertical,
-            ..inputs
+            ..*inputs
         };
+        measure.known_dimensions.height = None;
         let mut rows = compute_grid_layout(self, id, measure).size.height;
+        if let Some(height) = &mut inputs.known_dimensions.height {
+            *height = height.max(rows);
+            self.style_override = Some(style);
+            return;
+        }
         let parent_size = inputs.parent_size;
         if style.box_sizing == taffy::BoxSizing::ContentBox {
             let padding = style

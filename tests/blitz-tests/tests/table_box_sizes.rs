@@ -89,3 +89,96 @@ fn a_table_grows_with_its_rows_in_other_containers() {
 }
 
 const CAPTION: &str = "<div style='height:7px'></div>";
+
+/// The top and the height of `#t`, the height of the container, and the top of the item after the
+/// table. The rows are 50px high.
+fn item(container: &str, css: &str) -> [f32; 4] {
+    let harness = Harness::from_html(&format!(
+        "<!DOCTYPE html><style>td {{ padding: 0 }}</style><body style='margin:0'>\
+         <div id=container style='{container}'>\
+         <table id=t style='border-spacing:0;box-sizing:border-box;{css}'>\
+         <tr><td><div style='width:20px;height:50px'></div></table>\
+         <div id=after style='width:9px;height:7px;flex-shrink:0'></div></div>"
+    ));
+    let table = harness.layout_rect("#t");
+    let height = harness.layout_rect("#container").height;
+    [
+        table.y,
+        table.height,
+        height,
+        harness.layout_rect("#after").y,
+    ]
+}
+
+#[test]
+fn a_table_as_an_item_is_never_shorter_than_its_rows() {
+    // CSS 2.1 17.5.3, for the height that a flex or grid container gives a table as well
+    let column = "display:flex;flex-direction:column";
+    for (container, css, expected) in [
+        ("display:flex", "height:10px", [0., 50., 50., 0.]),
+        ("display:flex", "height:10px;flex:1", [0., 50., 50., 0.]),
+        (
+            "display:flex",
+            "height:10px;padding:5px;box-sizing:content-box",
+            [0., 60., 60., 0.],
+        ),
+        ("display:grid", "height:10px", [0., 50., 57., 50.]),
+        (column, "height:10px", [0., 50., 57., 50.]),
+        (column, "height:10px;flex:1", [0., 50., 57., 50.]),
+        (
+            "display:flex;height:100px;align-items:center",
+            "height:10px",
+            [25., 50., 100., 47.],
+        ),
+        // A height that leaves room for the rows is kept.
+        ("display:flex", "height:80px", [0., 80., 80., 0.]),
+        ("display:grid", "height:80px", [0., 80., 87., 80.]),
+        (column, "height:80px", [0., 80., 87., 80.]),
+        (column, "height:80px;max-height:60px", [0., 60., 67., 60.]),
+        // It can shrink down to the rows, and does not count for `flex-basis: content`.
+        (
+            "display:flex;flex-direction:column;height:77px",
+            "height:80px",
+            [0., 70., 77., 70.],
+        ),
+        (
+            "display:flex;flex-direction:column;height:20px",
+            "height:80px",
+            [0., 50., 20., 50.],
+        ),
+        (
+            column,
+            "height:80px;flex-basis:content",
+            [0., 50., 57., 50.],
+        ),
+        // The container sets the height.
+        ("display:flex;height:30px", "", [0., 50., 30., 0.]),
+        ("display:flex;height:80px", "", [0., 80., 80., 0.]),
+        ("display:flex;height:80px", "height:10%", [0., 50., 80., 0.]),
+        (
+            "display:flex;flex-direction:column;height:200px",
+            "height:10%",
+            [0., 50., 200., 50.],
+        ),
+        (column, "height:10%", [0., 50., 57., 50.]),
+        (
+            "display:flex;position:relative",
+            "position:absolute;inset:0;height:80px",
+            [0., 80., 7., 0.],
+        ),
+    ] {
+        assert_eq!(item(container, css), expected, "{container} / {css}");
+    }
+}
+
+#[test]
+fn an_item_is_aligned_with_its_caption() {
+    let harness = Harness::from_html(&format!(
+        "<!DOCTYPE html><body style='margin:0'>\
+         <div style='display:flex;height:100px;align-items:center'>\
+         <table id=t style='border-spacing:0;height:50%'><caption>{CAPTION}</caption><tr><td></table>"
+    ));
+    let rect = harness.layout_rect("#t");
+    // 57px in the middle of 100px, below the caption, in whole pixels
+    assert_eq!([rect.y, rect.height], [29., 50.]);
+}

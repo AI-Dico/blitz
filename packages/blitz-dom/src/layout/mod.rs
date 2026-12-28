@@ -22,10 +22,11 @@ use stylo_taffy::CopyStyleGetters;
 use stylo_taffy::TaffyStyloStyle;
 use taffy::{
     AxisStaticEdge, AxisStaticPosition, BlockContext, CalcHandle, CoreStyle as _,
-    DetailedLayoutInfo, FlexDirection, LayoutContainingBlock, LayoutPartialTree, MaybeMath as _,
-    NodeId, OofCandidate, ResolveOrZero, RoundTree, RunMode, TraversePartialTree, TraverseTree,
-    compute_block_layout, compute_cached_layout, compute_flexbox_layout, compute_grid_lanes_layout,
-    compute_grid_layout, compute_leaf_layout, compute_oof_layout, prelude::*,
+    DetailedLayoutInfo, FlexDirection, FlexboxContainerStyle as _, FlexboxItemStyle as _,
+    LayoutContainingBlock, LayoutPartialTree, MaybeMath as _, NodeId, OofCandidate, ResolveOrZero,
+    RoundTree, RunMode, TraversePartialTree, TraverseTree, compute_block_layout,
+    compute_cached_layout, compute_flexbox_layout, compute_grid_lanes_layout, compute_grid_layout,
+    compute_leaf_layout, compute_oof_layout, prelude::*,
 };
 
 pub(crate) mod construct;
@@ -313,11 +314,29 @@ impl LayoutPassState<'_> {
             if table.collapsed {
                 style.flags.insert(stylo_taffy::StyleFlags::COLLAPSED_TABLE);
                 style.set_quirks_min_height(0.);
-            } else if !table.captions.is_empty() {
+            } else if !table.captions.is_empty() || self.parent_measures_table(node) {
                 style.flags.insert(stylo_taffy::StyleFlags::TABLE_WRAPPER);
             }
         }
         style
+    }
+
+    /// Whether `table` is an item of a flex or grid container that would take the height of its
+    /// style as its height, even if the rows need more.
+    pub(super) fn parent_measures_table(&self, table: &Node) -> bool {
+        let Some(parent) = table.layout_parent.get().map(|id| &self.nodes[id]) else {
+            return false;
+        };
+        match parent.taffy_display() {
+            Display::Grid => true,
+            // In a column the height only counts if the flex basis is `auto`.
+            Display::Flex => {
+                let direction = parent.layout_style().flex_direction();
+                matches!(direction, FlexDirection::Row | FlexDirection::RowReverse)
+                    || table.layout_style().flex_basis().is_auto()
+            }
+            _ => false,
+        }
     }
 
     fn dispatch_child_layout(
@@ -632,10 +651,13 @@ impl LayoutPassState<'_> {
                     };
                     let context = Arc::clone(context);
 
+                    let is_measured_by_parent =
+                        self.parent_measures_table(&self.nodes[dom_node_id(node_id)]);
                     let mut table_wrapper = TableTreeWrapper {
                         doc: self,
                         ctx: context,
                         grid_offset: 0.,
+                        is_measured_by_parent,
                         style_override: None,
                     };
                     let mut output = table_wrapper.layout(node_id, inputs);

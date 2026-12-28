@@ -36,7 +36,8 @@ bitflags! {
         const IS_BUTTON = 1 << 3;
         /// Whether the node is a button-type input whose label always uses block layout
         const IS_BUTTON_INPUT = 1 << 4;
-        /// The parent is sizing a table wrapper that also contains captions.
+        /// The parent has to measure the table: its wrapper also contains captions, or the
+        /// specified height is only a minimum.
         const TABLE_WRAPPER = 1 << 5;
         /// An empty table collapsed under Quirks §3.10.
         const COLLAPSED_TABLE = 1 << 6;
