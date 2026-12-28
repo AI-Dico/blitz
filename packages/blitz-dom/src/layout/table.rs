@@ -1073,6 +1073,8 @@ pub(crate) fn build_table_context(
     };
 
     if border_collapse == BorderCollapse::Collapse {
+        // A table with collapsed borders has no padding (CSS 2.1 17.6.2)
+        style.padding = taffy::Rect::ZERO.map(style_helpers::length);
         style.border = taffy::Rect {
             left: style.gap.width,
             right: style.gap.width,

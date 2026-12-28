@@ -137,6 +137,7 @@ mod svg_attr_sizing;
 mod svg_background_size;
 mod svg_host_parser;
 mod svg_text_fonts;
+mod table_box_sizes;
 mod table_caption;
 mod table_column_widths;
 mod table_property_invalidation;

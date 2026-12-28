@@ -4,6 +4,7 @@ use crate::writing_mode::WritingModeExt;
 use bitflags::bitflags;
 use convert::stylo;
 use std::ops::Deref;
+use style::computed_values::border_collapse::T as BorderCollapse;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use style::values::CustomIdent;
@@ -357,6 +358,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
+        // In the collapsing borders model a table has no padding (CSS 2.1 17.6.2)
+        if convert::is_table(self.effective_display())
+            && self.style.clone_border_collapse() == BorderCollapse::Collapse
+        {
+            return taffy::Rect::ZERO.map(taffy::style_helpers::length);
+        }
         let padding_styles = self.style.get_padding();
         if let Some(basis) = self.percent_basis() {
             let resolve = |value: &stylo::LengthPercentage| {
