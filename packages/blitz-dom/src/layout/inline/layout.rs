@@ -1029,10 +1029,14 @@ impl LayoutPassState<'_> {
 
         // Percentage margins on all four sides resolve against the content width (CSS2 §8.3)
         let margin_basis = Some(width.max(0.0));
+        // The box then has to fit into what they leave of that width. All other boxes have been
+        // measured in the space that is available to the container.
+        let mut percentage_margin_inputs = child_inputs;
+        percentage_margin_inputs.available_space.width = AvailableSpace::Definite(width.max(0.0));
         for index in 0..inline_box_count {
             inline_layout.layout.edit_inline_box(index, |ibox| {
                 if self.has_percentage_margin(ibox.id) {
-                    self.measure_inline_box(ibox, margin_basis, child_inputs, scale);
+                    self.measure_inline_box(ibox, margin_basis, percentage_margin_inputs, scale);
                 }
             });
         }
@@ -1253,9 +1257,14 @@ impl LayoutPassState<'_> {
                             )
                         };
 
+                        let box_inputs = if self.has_percentage_margin(box_break_data.id) {
+                            percentage_margin_inputs
+                        } else {
+                            child_inputs
+                        };
                         let output = self.compute_child_layout(
                             crate::taffy_node_id(node_id),
-                            float_box_inputs(size_style, margin, child_inputs),
+                            float_box_inputs(size_style, margin, box_inputs),
                         );
                         let float_width = output.size.width + margin.left + margin.right;
                         let float = PendingFloat {
@@ -1488,8 +1497,12 @@ impl LayoutPassState<'_> {
                             container_content_size.map(Some),
                             container_direction,
                         );
-                        let box_inputs =
-                            inline_box_inputs(style.size().width, margin, child_inputs);
+                        let box_inputs = if self.has_percentage_margin(ibox.id) {
+                            percentage_margin_inputs
+                        } else {
+                            child_inputs
+                        };
+                        let box_inputs = inline_box_inputs(style.size().width, margin, box_inputs);
                         drop(style);
 
                         // Re-measure the box to get its border-box size (this hits the layout

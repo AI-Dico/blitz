@@ -73,10 +73,36 @@ fn intrinsic_width_is_the_basis_once_it_is_known() {
 
 #[test]
 fn nested_shrink_to_fit_boxes_are_laid_out_in_reasonable_time() {
-    // Two full layouts of a box per level would take 2^30 of them for the innermost one
+    // Two full layouts of a box per level would take 2^50 of them for the innermost one, or 2^25
+    // if they only happen in every other level
     for style in ["", "float:left;"] {
-        let open = format!(r#"<i style="{style}width:auto;height:auto;margin-right:1%"><i></i>"#);
-        let html = format!("{}<i id=\"box\"></i>{}", open.repeat(30), "</i>".repeat(30));
-        assert_eq!(harness(&html).layout_rect("#box").width, 20.0);
+        for (width, margin) in [("auto", "0"), ("auto", "1%"), ("min-content", "1%")] {
+            let open = [width, "auto"].map(|width| {
+                format!(
+                    r#"<i style="{style}width:{width};height:auto;margin-right:{margin}"><i></i>"#
+                )
+            });
+            let open = open.concat().repeat(25);
+            let html = format!("{open}<i id=\"box\"></i>{}", "</i>".repeat(50));
+            assert_eq!(harness(&html).layout_rect("#box").width, 20.0);
+        }
+    }
+}
+
+#[test]
+fn box_with_percentage_margin_fits_into_the_final_width() {
+    // The intrinsic width is 100px. With a margin of 20px, 80px are left for the inner box.
+    for style in ["", "float:left;"] {
+        for width in ["auto", "max-content"] {
+            let content = r#"<i style="width:50px"></i><i style="width:50px"></i>"#;
+            let harness = harness(&format!(
+                r#"<div style="width:400px"><i id="outer" style="width:{width};height:auto"><b></b>
+                    <i id="inner" style="{style}width:auto;height:auto;margin-left:20%">{content}</i>
+                </i></div>"#
+            ));
+            assert_eq!(harness.layout_rect("#outer").width, 100.0);
+            let inner = harness.layout_rect("#inner");
+            assert_eq!((inner.x, inner.width, inner.height), (20.0, 80.0, 40.0));
+        }
     }
 }
