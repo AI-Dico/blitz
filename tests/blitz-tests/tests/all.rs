@@ -8,6 +8,7 @@ mod accessibility_roles;
 mod animations;
 mod anonymous_block_cache_invalidation;
 mod anonymous_block_leak;
+mod anonymous_block_out_of_flow;
 mod anonymous_block_percentage_height;
 mod anonymous_block_restyle;
 mod anonymous_block_transform;

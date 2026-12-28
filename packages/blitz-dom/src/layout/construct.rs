@@ -88,21 +88,18 @@ impl LayoutChildren {
         self.children.extend_from_slice(slice);
     }
 
+    /// Whether an anonymous block is open that holds more than whitespace.
+    fn has_open_anon_block(&self, doc: &BaseDocument) -> bool {
+        self.anonymous_block_id.is_some_and(|id| {
+            let mut children = doc.nodes[id].children.iter();
+            children.any(|child| !doc.nodes[*child].is_collapsible_whitespace_node())
+        })
+    }
+
     fn maybe_push_anon_block(&mut self, doc: &mut BaseDocument) {
-        fn block_is_only_whitespace(doc: &BaseDocument, node_id: NodeId) -> bool {
-            for child_id in doc.nodes[node_id].children.iter().copied() {
-                let child = &doc.nodes[child_id];
-                if !child.is_collapsible_whitespace_node() {
-                    return false;
-                }
-            }
-
-            true
-        }
-
         // If anonymous block node only contains whitespace then delete it
         if let Some(anon_id) = self.anonymous_block_id {
-            if block_is_only_whitespace(doc, anon_id) {
+            if !self.has_open_anon_block(doc) {
                 // Remove by identity, not pop(): hoisted display:contents
                 // children may have been pushed after the anon block.
                 if let Some(pos) = self.children.iter().rposition(|id| *id == anon_id) {
@@ -220,9 +217,14 @@ struct WrapContext {
 }
 
 /// The wrap rules take the child, its outer display, and whether an anonymous
-/// block is open (the previous child was wrapped).
-fn block_item_needs_wrap(child: &Node, display_outside: DisplayOutside, _open: bool) -> bool {
-    child.data.kind() == NodeKind::Text || display_outside == DisplayOutside::Inline
+/// block with content is open (the previous child was wrapped).
+///
+/// Boxes that are out of flow and elements without a box do not end the line of
+/// the inline content before them, so they go into its anonymous block.
+fn block_item_needs_wrap(child: &Node, display_outside: DisplayOutside, open: bool) -> bool {
+    child.data.kind() == NodeKind::Text
+        || display_outside == DisplayOutside::Inline
+        || (open && (display_outside == DisplayOutside::None || !in_flow(child)))
 }
 
 /// Used for flex/grid containers, and for flow containers whose in-flow
@@ -258,7 +260,7 @@ fn push_hoisted_child(
         } else {
             child_display.outside()
         };
-        if (wrap_ctx.needs_wrap)(child, display_outside, out.anonymous_block_id.is_some()) {
+        if (wrap_ctx.needs_wrap)(child, display_outside, out.has_open_anon_block(doc)) {
             out.push_wrapped(wrap_ctx.container_node_id, child_id, doc);
             return;
         }
@@ -1150,7 +1152,7 @@ fn collect_complex_layout_children(
         else if needs_wrap(
             &doc.nodes[child_id],
             display_outside,
-            out.anonymous_block_id.is_some(),
+            out.has_open_anon_block(doc),
         ) {
             out.push_wrapped(container_node_id, child_id, doc);
         }

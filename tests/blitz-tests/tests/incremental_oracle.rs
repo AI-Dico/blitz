@@ -811,6 +811,54 @@ fn floats_and_clean_blocks() {
     assert_eq!(x(&oracle, "#inline"), 0.0);
 }
 
+/// Boxes which are out of flow or hidden move in and out of the anonymous block
+/// of the inline content before them.
+#[test]
+fn out_of_flow_boxes_after_inline_content() {
+    let mut oracle = Oracle::new(
+        r#"<body style="margin: 0; font-size: 0; line-height: 0;"><div style="width: 200px;">
+            <div style="height: 10px;"></div>
+            <b style="display: inline-block; width: 40px; height: 20px;"></b>
+            <div id="between" style="height: 10px;"></div>
+            <div id="box" style="float: left; width: 40px; height: 20px;"></div>
+            <b id="last" style="display: inline-block; width: 40px; height: 20px;"></b>
+        </div></body>"#,
+    );
+    let position = |oracle: &Oracle, selector| {
+        let (x, y, ..) = layout_of(&oracle.inc, id(&oracle.inc, selector)).unwrap();
+        (x, y)
+    };
+    assert_eq!(position(&oracle, "#box"), (0.0, 40.0));
+
+    oracle.step("hide the block between", |doc| {
+        set_style(doc, "#between", "display: none;")
+    });
+    assert_eq!(position(&oracle, "#box"), (0.0, 0.0));
+    assert_eq!(position(&oracle, "#last"), (80.0, 0.0));
+
+    oracle.step("position the float", |doc| {
+        set_style(
+            doc,
+            "#box",
+            "position: absolute; width: 40px; height: 20px;",
+        )
+    });
+    assert_eq!(position(&oracle, "#last"), (40.0, 0.0));
+
+    oracle.step("put the box in flow", |doc| {
+        set_style(doc, "#box", "width: 40px; height: 20px;")
+    });
+    oracle.step("float the box", |doc| {
+        set_style(doc, "#box", "float: left; width: 40px; height: 20px;")
+    });
+    assert_eq!(position(&oracle, "#last"), (80.0, 0.0));
+
+    oracle.step("show the block between", |doc| {
+        set_style(doc, "#between", "height: 10px;")
+    });
+    assert_eq!(position(&oracle, "#box"), (0.0, 40.0));
+}
+
 /// Resolving in non-incremental mode must leave no damage behind (the clear
 /// pass runs in both modes), including when nothing changed between resolves.
 #[test]
