@@ -129,6 +129,21 @@ fn the_shadow_of_a_decoration_has_no_seam() {
 }
 
 #[test]
+fn an_automatic_inset_is_in_css_pixels() {
+    let black = |inset: &str| {
+        let html = format!(
+            "<body style='margin:0;background:#fff'><span style='font:25px/40px sans-serif;\
+             color:transparent;text-decoration:underline solid #000 1px;\
+             text-decoration-inset:{inset}'>XXXX"
+        );
+        let (rgba, ..) = render_html(&html, 200, 40, 2.0);
+        rgba.chunks_exact(4).filter(|p| p[0] == 0).count()
+    };
+    // 2px at each end of a line that is two rows thick.
+    assert_eq!(black("auto") + 2 * (2 * 2) * 2, black("0px"));
+}
+
+#[test]
 fn double_text_decoration_snaps_at_fractional_scale() {
     let html = r#"<html><body style="margin:0;background:#fff;font:20px/40px sans-serif">
         <div style="color:transparent;text-decoration:underline double #000 1px;text-underline-offset:2.3px">MMMMMMMM</div>

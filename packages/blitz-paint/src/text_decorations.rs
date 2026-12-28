@@ -102,7 +102,7 @@ impl ResolvedDecoration {
             underline_offset: None,
             underline_under: false,
             underline_from_font: false,
-            inset: GenericTextDecorationInset::Auto,
+            inset: GenericTextDecorationInset::get_initial_value(),
         }
     }
 }
@@ -570,7 +570,7 @@ pub(crate) fn flush_line_decorations(
 
         // `text-decoration-inset` shortens (or, when negative, extends) the line from the
         // inline-start/end edges. Percentages resolve against the decoration line length
-        // (the box's total advance on this line); `auto` is no inset.
+        // (the box's total advance on this line).
         let (inset_start, inset_end) = match &deco.inset {
             GenericTextDecorationInset::LengthPercentage { start, end } => {
                 // The extent is in device pixels; convert to CSS pixels so the resolved
@@ -581,7 +581,11 @@ pub(crate) fn flush_line_decorations(
                     end.resolve(line_length).px() as f64 * scale,
                 )
             }
-            GenericTextDecorationInset::Auto => (0.0, 0.0),
+            // Enough to tell neighbors apart, as much as Stylo takes to animate `auto`.
+            GenericTextDecorationInset::Auto => {
+                let inset = (geom.css_font_size / 12.5).max(1.0) * scale;
+                (inset, inset)
+            }
         };
         // Inset the line from the box's start/end edges (assumes LTR: start is the left edge).
         // Negative insets extend the line past the text.

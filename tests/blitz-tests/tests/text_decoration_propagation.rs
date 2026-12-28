@@ -327,3 +327,20 @@ fn an_inner_decoration_is_painted_over_an_outer_one() {
         "<div><span class=u>one </span><b>text</b><span class=u> two</span></div>",
     );
 }
+
+#[test]
+fn an_automatic_inset_separates_neighbors() {
+    // WPT css/css-text-decor/text-decoration-inset-auto.html. 1/12.5em, or 1px.
+    for (size, inset) in [(25, 2), (50, 4), (5, 1)] {
+        let text = "text".repeat(100 / size);
+        let page = |inset: &str| {
+            format!(
+                "<div style='font-size: {size}px'>\
+                 <span class=u style='text-decoration-inset: {inset}'>{text}</span></div>"
+            )
+        };
+        same(&page("auto"), &page(&format!("{inset}px")));
+        let width = |inset: &str| lines("<!doctype html>", &page(inset))[0].2;
+        assert_eq!(width("auto") + 2 * inset, width("0px"));
+    }
+}

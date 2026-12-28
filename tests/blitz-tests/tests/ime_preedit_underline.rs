@@ -35,7 +35,12 @@ fn composing_text_is_underlined_until_committed() {
 
     // Spaces have no ink, so the only thing painted in the text's colour is the underline.
     harness.ime(BlitzImeEvent::Preedit("    ".into(), Some((4, 4))));
-    assert!(red_pixels(&mut harness) > 0);
+    let four = red_pixels(&mut harness);
+    assert!(four > 0);
+    // It is as long as the text, up to a column of its 4px.
+    harness.ime(BlitzImeEvent::Preedit("        ".into(), Some((8, 8))));
+    let eight = red_pixels(&mut harness);
+    assert!(eight.abs_diff(2 * four) <= 4, "{four} {eight}");
 
     harness.ime(BlitzImeEvent::Commit("    ".into()));
     assert_eq!(red_pixels(&mut harness), 0);
