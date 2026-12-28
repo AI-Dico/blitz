@@ -1581,7 +1581,48 @@ impl TableTreeWrapper<'_, '_> {
     fn layout_grid(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> LayoutOutput {
         self.style_override = None;
         self.style_override = self.auto_layout_style(inputs);
+        self.make_room_for_rows(id, inputs);
         compute_grid_layout(self, id, inputs)
+    }
+
+    /// Raise the minimum height of the table to the height of its rows: its `height` and
+    /// `max-height` never make it shorter than them (CSS 2.1 17.5.3).
+    fn make_room_for_rows(&mut self, id: taffy::NodeId, inputs: LayoutInput) {
+        let style = self.style_override.as_ref().unwrap_or(&self.ctx.style);
+        let is_auto = style.size.height.is_auto() && style.max_size.height.is_auto();
+        let only_width =
+            inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal;
+        if is_auto || only_width || inputs.known_dimensions.height.is_some() {
+            return;
+        }
+        let mut style = style.clone();
+        let mut content = style.clone();
+        content.size.height = style_helpers::auto();
+        content.max_size.height = style_helpers::auto();
+        self.style_override = Some(content);
+        let measure = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            axis: RequestedAxis::Vertical,
+            ..inputs
+        };
+        let mut rows = compute_grid_layout(self, id, measure).size.height;
+        let parent_size = inputs.parent_size;
+        if style.box_sizing == taffy::BoxSizing::ContentBox {
+            let padding = style
+                .padding
+                .resolve_or_zero(parent_size.width, resolve_calc_value);
+            let border = style
+                .border
+                .resolve_or_zero(parent_size.width, resolve_calc_value);
+            rows -= (padding + border).sum_axes().height;
+        }
+        let min = style
+            .min_size
+            .height
+            .maybe_resolve(parent_size.height, resolve_calc_value)
+            .unwrap_or(0.0);
+        style.min_size.height = style_helpers::length(min.max(rows));
+        self.style_override = Some(style);
     }
 
     fn wrapper_width(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> f32 {
