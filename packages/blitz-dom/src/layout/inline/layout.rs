@@ -9,7 +9,7 @@ use style::values::{
 use stylo_taffy::CopyStyleGetters;
 use taffy::{
     AvailableSpace, AxisStaticPosition, BlockContainerStyle, BlockContext, BlockFormattingContext,
-    BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle as _, Direction, LayoutInput,
+    BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle, Direction, LayoutInput,
     LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _, OofCandidate,
     OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
     ResolveOrZero as _, RunMode, Size, SizingMode,
@@ -102,17 +102,95 @@ fn subtract_margins(mut child_inputs: LayoutInput, margin: taffy::Rect<f32>) -> 
     child_inputs
 }
 
+/// The offset of a relatively positioned box from its place in the flow (CSS2 §9.4.3). It is zero
+/// for static and sticky boxes, as their insets read as `auto`. Percentages are of
+/// `container_size`, the content box of the containing block, and are `auto` if that is unknown.
+fn relative_offset(
+    style: &impl CoreStyle,
+    container_size: Size<Option<f32>>,
+    container_direction: Direction,
+) -> Point<f32> {
+    let inset = style.inset();
+    let left = inset
+        .left
+        .maybe_resolve(container_size.width, resolve_calc_value);
+    let right = inset
+        .right
+        .maybe_resolve(container_size.width, resolve_calc_value)
+        .map(|x| -x);
+    let top = inset
+        .top
+        .maybe_resolve(container_size.height, resolve_calc_value);
+    let bottom = inset
+        .bottom
+        .maybe_resolve(container_size.height, resolve_calc_value)
+        .map(|y| -y);
+    let x = if container_direction == Direction::Rtl {
+        right.or(left)
+    } else {
+        left.or(right)
+    };
+    Point {
+        x: x.unwrap_or(0.0),
+        y: top.or(bottom).unwrap_or(0.0),
+    }
+}
+
+/// The scrollable overflow that a float adds to that of its container: its border box and the
+/// overflow which it does not clip or contain, relative to the border box of the container
+/// (css-overflow-3 §2.2). Taffy does the same for the floats of block layout.
+#[cfg(feature = "floats")]
+fn float_overflow_contribution(
+    layout: &taffy::Layout,
+    overflow: Point<Overflow>,
+    contain: taffy::Contain,
+) -> taffy::Rect<f32> {
+    let content = layout.scrollable_overflow_rect.rect();
+    let mut rect = taffy::Rect {
+        left: 0.0,
+        right: layout.size.width,
+        top: 0.0,
+        bottom: layout.size.height,
+    };
+    // `visible` computes to `auto` if the other axis scrolls
+    if !contain.contains_scrollable_overflow() {
+        if overflow.x == Overflow::Visible {
+            rect.left = rect.left.min(layout.border.left + content.left);
+            rect.right = rect.right.max(layout.border.left + content.right);
+        }
+        if overflow.y == Overflow::Visible {
+            rect.top = rect.top.min(layout.border.top + content.top);
+            rect.bottom = rect.bottom.max(layout.border.top + content.bottom);
+        }
+    }
+    if rect.right <= 0.0 || rect.bottom <= 0.0 {
+        return taffy::Rect::zero();
+    }
+    taffy::Rect {
+        left: rect.left + layout.location.x,
+        right: rect.right + layout.location.x,
+        top: rect.top + layout.location.y,
+        bottom: rect.bottom + layout.location.y,
+    }
+}
+
 /// Layout inputs for a float in an inline formatting context, from `child_inputs`, those of the
 /// pass: sized in the containing block's inline room less its margins, with any sizing keyword on
-/// its `width` style resolved, and as tall as it needs.
+/// its size style resolved, and otherwise as tall as it needs.
 #[cfg(feature = "floats")]
 fn float_box_inputs(
-    width_style: taffy::Dimension,
+    size_style: Size<taffy::Dimension>,
     margin: taffy::Rect<f32>,
     child_inputs: LayoutInput,
 ) -> LayoutInput {
-    let mut inputs = inline_box_inputs(width_style, margin, child_inputs);
+    let mut inputs = inline_box_inputs(size_style.width, margin, child_inputs);
     inputs.available_space.height = AvailableSpace::MaxContent;
+    if size_style.height.is_stretch() {
+        inputs.known_dimensions.height = child_inputs
+            .parent_size
+            .height
+            .map(|height| (height - margin.vertical_axis_sum()).max(0.0));
+    }
     inputs
 }
 
@@ -181,6 +259,8 @@ struct PendingFloat {
     margin: taffy::Rect<f32>,
     direction: taffy::FloatDirection,
     clear: Clear,
+    /// How far `position: relative` moves the float once it is placed
+    offset: Point<f32>,
 }
 
 /// Tolerance (in CSS px) for content fitting into a slot
@@ -254,6 +334,7 @@ impl LayoutPassState<'_> {
             margin,
             direction,
             clear,
+            offset,
         } = float;
 
         // Note: `pos` is content-box relative
@@ -268,11 +349,12 @@ impl LayoutPassState<'_> {
 
         if perform_layout {
             let location = taffy::Point {
-                x: pos.x + margin.left + container_pb.left,
-                y: pos.y + margin.top + container_pb.top,
+                x: pos.x + margin.left + container_pb.left + offset.x,
+                y: pos.y + margin.top + container_pb.top + offset.y,
             };
             let layout = self.nodes[node_id].unrounded_layout_mut();
             layout.size = output.size;
+            layout.scrollable_overflow_rect = output.scrollable_overflow_rect;
             layout.location = location;
             layout.margin = margin;
 
@@ -788,11 +870,11 @@ impl LayoutPassState<'_> {
                     AvailableSpace::MinContent => {
                         let mut width: f32 = 0.0;
                         for ibox in inline_layout.layout.floated_boxes() {
-                            let (width_style, margin) = {
+                            let (size_style, margin) = {
                                 let style =
                                     self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
                                 (
-                                    style.size().width,
+                                    style.size(),
                                     style
                                         .margin()
                                         .resolve_or_zero(None::<f32>, resolve_calc_value),
@@ -801,7 +883,7 @@ impl LayoutPassState<'_> {
 
                             let output = self.compute_child_layout(
                                 taffy::NodeId::from(ibox.id),
-                                float_box_inputs(width_style, margin, child_inputs),
+                                float_box_inputs(size_style, margin, child_inputs),
                             );
                             width = width.max(output.size.width + margin.left + margin.right);
                         }
@@ -823,13 +905,13 @@ impl LayoutPassState<'_> {
                         let mut right_band: f32 = 0.0;
                         let mut width: f32 = 0.0;
                         for ibox in inline_layout.layout.floated_boxes() {
-                            let (float, clear, width_style, margin) = {
+                            let (float, clear, size_style, margin) = {
                                 let style =
                                     self.child_layout_style(&self.nodes[NodeId::from_u64(ibox.id)]);
                                 (
                                     style.float(),
                                     style.clear(),
-                                    style.size().width,
+                                    style.size(),
                                     style
                                         .margin()
                                         .resolve_or_zero(None::<f32>, resolve_calc_value),
@@ -845,7 +927,7 @@ impl LayoutPassState<'_> {
 
                             let output = self.compute_child_layout(
                                 taffy::NodeId::from(ibox.id),
-                                float_box_inputs(width_style, margin, child_inputs),
+                                float_box_inputs(size_style, margin, child_inputs),
                             );
                             let box_width = output.size.width + margin.left + margin.right;
 
@@ -931,6 +1013,8 @@ impl LayoutPassState<'_> {
 
             return LayoutOutput::from_outer_size(clamped_size);
         }
+
+        let container_direction = self.nodes[node_id].layout_style().direction();
 
         // Percentage margins on all four sides resolve against the content width (CSS2 §8.3)
         let margin_basis = Some(width.max(0.0));
@@ -1133,7 +1217,7 @@ impl LayoutPassState<'_> {
                         let state = breaker.state_mut();
                         let node_id = NodeId::from_u64(box_break_data.id);
 
-                        let (direction, clear, width_style, margin) = {
+                        let (direction, clear, size_style, margin, offset) = {
                             let style = self.child_layout_style(&self.nodes[node_id]);
                             let direction = match style.float() {
                                 Float::Left => taffy::FloatDirection::Left,
@@ -1143,16 +1227,24 @@ impl LayoutPassState<'_> {
                             (
                                 direction,
                                 style.clear(),
-                                style.size().width,
+                                style.size(),
                                 style
                                     .margin()
                                     .resolve_or_zero(margin_basis, resolve_calc_value),
+                                relative_offset(
+                                    &style,
+                                    Size {
+                                        width: margin_basis,
+                                        height: child_inputs.parent_size.height,
+                                    },
+                                    container_direction,
+                                ),
                             )
                         };
 
                         let output = self.compute_child_layout(
                             crate::taffy_node_id(node_id),
-                            float_box_inputs(width_style, margin, child_inputs),
+                            float_box_inputs(size_style, margin, child_inputs),
                         );
                         let float_width = output.size.width + margin.left + margin.right;
                         let float = PendingFloat {
@@ -1162,6 +1254,7 @@ impl LayoutPassState<'_> {
                             margin,
                             direction,
                             clear,
+                            offset,
                         };
 
                         // A float that doesn't fit beside the content already on the line is
@@ -1331,8 +1424,6 @@ impl LayoutPassState<'_> {
         }
         .maybe_max(container_pb.sum_axes().map(Some));
 
-        let container_direction = self.nodes[node_id].layout_style().direction();
-
         // `align-content` aligns the line boxes (as a single unit) within the content box in
         // the block axis. Floats are positioned relative to the formatting context and are not
         // moved. The offset is stored on the text layout for painting and hit-testing.
@@ -1358,6 +1449,8 @@ impl LayoutPassState<'_> {
         } else {
             StyleFlags::empty()
         };
+        #[cfg(feature = "floats")]
+        let mut float_overflows: SmallVec<[taffy::Rect<f32>; 4]> = SmallVec::new();
         if perform_layout {
             let has_inline_boxes = inline_layout.layout.inline_boxes().len() > 0;
             let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
@@ -1368,34 +1461,22 @@ impl LayoutPassState<'_> {
                         let style = self.child_layout_style(node);
                         let padding = style
                             .padding()
-                            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                            .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                         let border = style
                             .border()
-                            .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                            .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                         let margin = style
                             .margin()
                             .resolve_or_zero(margin_basis, resolve_calc_value);
 
-                        let position = style.position();
-
                         // Resolve relative inset offsets against the containing block
                         // (the content box of the inline container).
                         let container_content_size = final_size - content_box_inset.sum_axes();
-                        let inset_style = style.inset();
-                        let inset = taffy::Rect {
-                            left: inset_style
-                                .left
-                                .maybe_resolve(container_content_size.width, resolve_calc_value),
-                            right: inset_style
-                                .right
-                                .maybe_resolve(container_content_size.width, resolve_calc_value),
-                            top: inset_style
-                                .top
-                                .maybe_resolve(container_content_size.height, resolve_calc_value),
-                            bottom: inset_style
-                                .bottom
-                                .maybe_resolve(container_content_size.height, resolve_calc_value),
-                        };
+                        let inset_offset = relative_offset(
+                            &style,
+                            container_content_size.map(Some),
+                            container_direction,
+                        );
                         let box_inputs =
                             inline_box_inputs(style.size().width, margin, child_inputs);
                         drop(style);
@@ -1407,20 +1488,6 @@ impl LayoutPassState<'_> {
                             self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                         let size = output.size;
                         let node = &mut self.nodes[NodeId::from_u64(ibox.id)];
-
-                        let is_relative = position == taffy::Position::Relative;
-                        let inset_offset = if is_relative {
-                            taffy::Point {
-                                x: if container_direction == Direction::Rtl {
-                                    inset.right.map(|x| -x).or(inset.left).unwrap_or(0.0)
-                                } else {
-                                    inset.left.or(inset.right.map(|x| -x)).unwrap_or(0.0)
-                                },
-                                y: inset.top.or(inset.bottom.map(|x| -x)).unwrap_or(0.0),
-                            }
-                        } else {
-                            taffy::Point::ZERO
-                        };
 
                         let layout = node.unrounded_layout_mut();
                         layout.size = size;
@@ -1459,18 +1526,22 @@ impl LayoutPassState<'_> {
                 if inline_box.kind == InlineLayoutBoxKind::Floated {
                     let padding = style
                         .padding()
-                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                        .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                     let border = style
                         .border()
-                        .resolve_or_zero(child_inputs.parent_size, resolve_calc_value);
+                        .resolve_or_zero(child_inputs.parent_size.width, resolve_calc_value);
                     let margin = style
                         .margin()
                         .resolve_or_zero(margin_basis, resolve_calc_value);
+                    #[cfg(feature = "floats")]
+                    let (overflow, contain) = (style.overflow(), style.contain());
                     drop(style);
                     let layout = self.nodes[inline_box.node_id].unrounded_layout_mut();
                     layout.padding = padding;
                     layout.border = border;
                     layout.margin = margin;
+                    #[cfg(feature = "floats")]
+                    float_overflows.push(float_overflow_contribution(layout, overflow, contain));
                     continue;
                 }
 
@@ -1629,6 +1700,25 @@ impl LayoutPassState<'_> {
                 if is_rtl {
                     rect.left = (client_width - rect.right).min(0.0);
                     rect.right = client_width.max(0.0);
+                }
+                #[cfg(feature = "floats")]
+                for float in &float_overflows {
+                    let float = taffy::Rect {
+                        left: float.left - border.left,
+                        right: float.right - border.left,
+                        top: float.top - border.top,
+                        bottom: float.bottom - border.top,
+                    };
+                    // A scroll container cannot scroll to a box ahead of its scroll origin
+                    let is_reachable = float.bottom > 0.0
+                        && if is_rtl {
+                            float.left < client_width
+                        } else {
+                            float.right > 0.0
+                        };
+                    if is_reachable || !is_scroll_container {
+                        rect = rect.union(float);
+                    }
                 }
                 if is_scroll_container {
                     rect.left = if is_rtl { rect.left } else { 0.0 };

@@ -71,6 +71,7 @@ mod incremental_oracle;
 mod inline_bfc_padding;
 mod inline_box_baseline;
 mod inline_box_scrollable_overflow;
+mod inline_float_layout;
 mod inline_fragment_rects;
 mod inline_percent_margin;
 mod inline_svg_restyle;
