@@ -5,6 +5,7 @@ use blitz_dom::{BaseDocument, Node, NodeId};
 use kurbo::{Affine, Rect};
 use parley::{Affinity, Cursor, GlyphRun, Layout, Line, PositionedLayoutItem, Selection};
 use peniko::Fill;
+use std::collections::HashMap;
 use std::sync::Arc;
 use style::values::computed::TextDecorationLine;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
@@ -122,7 +123,7 @@ pub(crate) struct DrawTextContext {
     ancestors: Vec<NodeId>,
     deco_boxes: Vec<LineDecoration>,
     atomic_inlines: Vec<(f64, f64)>,
-    box_ends: Vec<(NodeId, Option<(usize, usize)>)>,
+    box_ends: HashMap<NodeId, (usize, usize)>,
     run_records: Vec<RunRecord>,
     win_ascent_ratios: WinAscentCache,
 }
@@ -276,31 +277,37 @@ fn extent_without_end_spaces(line: &Line<'_, TextBrush>, text: &str) -> Option<(
         .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
 }
 
-/// The first and the last line on which a decorating box has text to decorate, or `None`
-/// when there is none.
-fn lines_with_text_of_box<'a>(
+/// Finds the first and the last line on which each box has text to decorate. A box without any
+/// has no entry.
+fn collect_ends_of_boxes<'a>(
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     text: &str,
     doc: &BaseDocument,
-    box_id: NodeId,
-) -> Option<(usize, usize)> {
-    let in_box = |id| {
-        std::iter::successors(doc.get_node(id), |node| doc.get_node(node.parent?))
-            .any(|node| node.id == box_id)
-    };
-    let mut indices = lines
-        .enumerate()
-        .filter(|(_, line)| {
-            line.runs().flat_map(|run| run.clusters()).any(|cluster| {
-                let blank = |c: char| c.is_whitespace() || c == INLINE_BOX_CHAR;
-                text.get(cluster.text_range())
-                    .is_none_or(|text| !text.chars().all(blank))
-                    && in_box(cluster.style().brush.id)
-            })
-        })
-        .map(|(index, _)| index);
-    let first = indices.next()?;
-    Some((first, indices.last().unwrap_or(first)))
+    ends: &mut HashMap<NodeId, (usize, usize)>,
+) {
+    let blank = |c: char| c.is_whitespace() || c == INLINE_BOX_CHAR;
+    for (index, line) in lines.enumerate() {
+        let mut previous = None;
+        for cluster in line.runs().flat_map(|run| run.clusters()) {
+            let id = cluster.style().brush.id;
+            if previous == Some(id)
+                || text
+                    .get(cluster.text_range())
+                    .is_some_and(|text| text.chars().all(blank))
+            {
+                continue;
+            }
+            previous = Some(id);
+            // What is around a box that this line already has was seen with it.
+            let mut walk = doc.get_node(id);
+            while let Some(node) = walk
+                && ends.get(&node.id).is_none_or(|(_, last)| *last < index)
+            {
+                ends.entry(node.id).or_insert((index, index)).1 = index;
+                walk = node.parent.and_then(|id| doc.get_node(id));
+            }
+        }
+    }
 }
 
 /// Paints the text of `lines`. `text` is what the lines were made from, or empty for a marker or
@@ -401,13 +408,13 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
         collect_decorating_ancestors::<QUIRKS>(doc, container, ancestors);
     }
 
+    let mut has_box_ends = false;
     let mut ends_of_box = |id| {
-        if let Some((_, ends)) = box_ends.iter().find(|(box_id, _)| *box_id == id) {
-            return *ends;
+        if !has_box_ends {
+            collect_ends_of_boxes(lines.clone(), text, doc, box_ends);
+            has_box_ends = true;
         }
-        let ends = lines_with_text_of_box(lines.clone(), text, doc, id);
-        box_ends.push((id, ends));
-        ends
+        box_ends.get(&id).copied()
     };
 
     // Persistent stack mirroring the ancestor path (decorating ancestors -> inline root ->
@@ -599,7 +606,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                         Some(idx) => decoration_start + idx,
                         None => {
                             let deco = entry.decoration.clone().unwrap();
-                            // Only boxes with an inset pay for looking at the other lines.
+                            // Only text with an inset pays for looking at the other lines, once.
                             let ends = deco
                                 .is_inset_at_ends_of_box()
                                 .then(|| ends_of_box(entry.node_id))

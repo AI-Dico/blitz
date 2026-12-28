@@ -483,6 +483,28 @@ fn an_inset_is_taken_from_the_ends_of_a_box_not_from_those_of_each_line() {
 }
 
 #[test]
+fn many_boxes_with_an_inset_take_one_look_at_the_lines() {
+    // As in text_overflow.rs, only the repaint and the fastest sample.
+    let paint = |count| {
+        let link = "<a class=u style='text-decoration-inset: 1px'>text</a><br>";
+        let body = format!("{STYLE}<div>{}</div>", link.repeat(count));
+        let mut doc = HtmlDocument::from_html(&body, DocumentConfig::default());
+        doc.resolve_at_time_origin();
+        (0..10)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let mut scene = anyrender::NullScenePainter::new();
+                blitz_paint::paint_scene(&mut scene, &mut *doc, 1.0, WIDTH, HEIGHT, 0, 0);
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let (small, large) = (paint(250), paint(2000));
+    assert!(large < small * 32, "8x links: {small:?} -> {large:?}");
+}
+
+#[test]
 fn an_inset_starts_on_the_right_in_a_right_to_left_box() {
     // The page cuts off what goes over its left edge.
     let page = |inset: &str, dir: &str| {
