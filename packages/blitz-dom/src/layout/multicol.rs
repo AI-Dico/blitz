@@ -12,10 +12,10 @@
 #[cfg(feature = "floats")]
 use taffy::BlockItemStyle as _;
 use taffy::{
-    BlockContainerStyle, BoxGenerationMode, BoxSizing, CoreStyle as _, Direction,
+    Baselines, BlockContainerStyle, BoxGenerationMode, BoxSizing, CoreStyle as _, Direction,
     LayoutBlockContainer, LayoutInput, LayoutOutput, MaybeMath as _, MaybeResolve as _, Overflow,
-    Point, RequestedAxis, ResolveOrZero as _, RunMode, ScrollableOverflow, SizingMode,
-    compute_block_layout, prelude::*,
+    Point, RequestedAxis, RequestedBaselines, ResolveOrZero as _, RunMode, ScrollableOverflow,
+    SizingMode, compute_block_layout, measure_block_children, prelude::*,
 };
 
 /// The style properties of a multi-column container
@@ -169,7 +169,8 @@ pub(crate) fn compute_multicol_layout(
     });
 
     if run_mode == RunMode::ComputeSize
-        && (inputs.axis == RequestedAxis::Horizontal || definite_size.height.is_some())
+        && (inputs.axis == RequestedAxis::Horizontal
+            || (definite_size.height.is_some() && inputs.requested_baselines.is_empty()))
     {
         return LayoutOutput::from_outer_size(Size {
             width: outer_width,
@@ -183,12 +184,10 @@ pub(crate) fn compute_multicol_layout(
     });
     let (column_count, column_width) = used_columns(content_width, gap, column_count, column_width);
 
-    // Lay out the children as a single strip. This is always a full layout (even when only
-    // the container's size has been requested) because the positions of the children are
+    // Lay out the children as a single strip, or measure it. The positions of the children are
     // needed to cut the strip into columns.
     let strip_width = column_width + content_box_inset.width;
     let strip_inputs = LayoutInput {
-        run_mode: RunMode::PerformLayout,
         axis: RequestedAxis::Both,
         known_dimensions: Size {
             width: Some(strip_width),
@@ -198,21 +197,27 @@ pub(crate) fn compute_multicol_layout(
         vertical_margins_are_collapsible: Line::FALSE,
         ..inputs
     };
-    // The children keep the place that an earlier full layout gave them, as its result may still
-    // be in the cache.
-    let placed_children: Vec<(NodeId, Layout)> = if run_mode == RunMode::ComputeSize {
-        tree.child_ids(node_id)
-            .map(|child_id| (child_id, tree.get_unrounded_layout(child_id)))
-            .collect()
+    // A measurement leaves the descendants alone: the result of an earlier full layout may still be
+    // in the cache.
+    let (mut output, measured_children) = if run_mode == RunMode::ComputeSize {
+        measure_block_children(tree, node_id, strip_inputs)
     } else {
-        Vec::new()
+        let output = compute_block_layout(tree, node_id, strip_inputs, None);
+        (output, Vec::new())
     };
-    let mut output = compute_block_layout(tree, node_id, strip_inputs, None);
     let strip_height = output.size.height;
 
     // Cut the strip into columns. Columns are balanced unless the container's height limits
     // them to less than the balanced height (in which case there may be overflow columns).
-    let items = child_extents(tree, node_id);
+    let items = if run_mode == RunMode::ComputeSize {
+        child_extents(tree, measured_children.into_iter())
+    } else {
+        let children = (0..tree.child_count(node_id)).map(|index| {
+            let child_id = tree.get_child_id(node_id, index);
+            (child_id, tree.get_unrounded_layout(child_id))
+        });
+        child_extents(tree, children)
+    };
     let content_top = padding.top + border.top;
     let strip_end = items.last().map(|item| item.end).unwrap_or(content_top);
     let max_column_height = definite_size
@@ -242,15 +247,16 @@ pub(crate) fn compute_multicol_layout(
     };
 
     output.size = outer_size;
+    let into_column = |strip_y: f32| strip_y + content_top - starts[column_at(&starts, strip_y)];
+    output.baselines = Baselines::new(
+        output.baselines.first().map(into_column),
+        output.baselines.last().map(into_column),
+    );
     if let Some(area) = output.oof_positioning_area.as_mut() {
         area.size = area.size + size_delta;
     }
 
     if run_mode == RunMode::ComputeSize {
-        output.oof_candidates.clear();
-        for (child_id, layout) in placed_children {
-            tree.set_unrounded_layout(child_id, &layout);
-        }
         return output;
     }
 
@@ -310,6 +316,7 @@ fn intrinsic_content_width(
                         width: available_width,
                         height: inputs.available_space.height,
                     },
+                    requested_baselines: RequestedBaselines::NONE,
                     ..inputs
                 };
                 let strip = compute_block_layout(tree, node_id, strip_inputs, None);
@@ -352,14 +359,14 @@ fn used_columns(
 }
 
 /// The block-axis extent of each in-flow child within the strip
-fn child_extents(tree: &impl LayoutMulticolContainer, node_id: NodeId) -> Vec<Line<f32>> {
-    let child_count = tree.child_count(node_id);
-    let mut items: Vec<Line<f32>> = Vec::with_capacity(child_count);
+fn child_extents(
+    tree: &impl LayoutMulticolContainer,
+    children: impl Iterator<Item = (NodeId, Layout)>,
+) -> Vec<Line<f32>> {
+    let mut items: Vec<Line<f32>> = Vec::new();
     let mut last_margin_bottom = 0.0;
-    for index in 0..child_count {
-        let child_id = tree.get_child_id(node_id, index);
+    for (child_id, layout) in children {
         if is_in_flow_block_child(tree, child_id) {
-            let layout = tree.get_unrounded_layout(child_id);
             let start = layout.location.y;
             items.push(Line {
                 start,

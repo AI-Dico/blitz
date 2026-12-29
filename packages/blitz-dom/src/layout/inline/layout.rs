@@ -12,7 +12,7 @@ use taffy::{
     BoxSizing, CollapsibleMarginSet, CompactLength, CoreStyle, Direction, KeywordLimits,
     LayoutInput, LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _,
     OofCandidate, OofCandidates, OofItemStyle, OofPositioningArea, Overflow, Point, RequestedAxis,
-    ResolveOrZero as _, RunMode, Size, SizingMode, own_limits,
+    RequestedBaselines, ResolveOrZero as _, RunMode, Size, SizingMode, own_limits,
 };
 
 #[cfg(feature = "floats")]
@@ -455,8 +455,22 @@ impl LayoutPassState<'_> {
             .maybe_max(padding_border_size);
 
         // Short-circuit layout if the container's size is fully determined by the container's size and the run mode
-        // is ComputeSize (and thus the container's size is all that we're interested in)
-        if run_mode == RunMode::ComputeSize {
+        // is ComputeSize (and thus the container's size is all that we're interested in). Its floats also count
+        // for the height of the formatting context around it.
+        #[cfg(feature = "floats")]
+        let has_outer_floats = block_ctx.is_some()
+            && !is_scroll_container
+            && inputs.axis != RequestedAxis::Horizontal
+            && self.nodes[node_id]
+                .element_data()
+                .and_then(|element| element.inline_layout_data.as_ref())
+                .is_some_and(|inline| inline.layout.floated_boxes().next().is_some());
+        #[cfg(not(feature = "floats"))]
+        let has_outer_floats = false;
+        if run_mode == RunMode::ComputeSize
+            && inputs.requested_baselines.is_empty()
+            && !has_outer_floats
+        {
             if let Size {
                 width: Some(width),
                 height: Some(height),
@@ -651,19 +665,25 @@ impl LayoutPassState<'_> {
         let contain_layout = box_style.slow_clone_contain().contains(Contain::LAYOUT);
         let exports_baseline = !(contain_layout
             || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
+        // The baseline is only needed for the height of the lines
+        let only_width = child_inputs.run_mode == RunMode::ComputeSize
+            && child_inputs.axis == RequestedAxis::Horizontal;
         let box_inputs = inline_box_inputs(style.size().width, margin, child_inputs);
         drop(style);
-        let box_inputs =
+        let mut box_inputs =
             self.keyword_limited_inputs(ibox.id, margin, margin_basis, &child_inputs, box_inputs);
 
+        box_inputs.requested_baselines = if !exports_baseline || only_width {
+            RequestedBaselines::NONE
+        } else if uses_last_baseline {
+            RequestedBaselines::LAST
+        } else {
+            RequestedBaselines::FIRST
+        };
         let output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
         ibox.width = (margin.left + margin.right + output.size.width) * scale;
         ibox.baseline = if exports_baseline {
-            let baseline = if uses_last_baseline {
-                output.baselines.last.or(output.baselines.first)
-            } else {
-                output.baselines.first.or(output.baselines.last)
-            };
+            let baseline = output.baselines.get(uses_last_baseline);
             baseline.map(|baseline| {
                 let baseline = if is_scroll_container {
                     baseline.clamp(0.0, output.size.height)
@@ -878,6 +898,7 @@ impl LayoutPassState<'_> {
             known_dimensions: Size::NONE,
             available_space,
             sizing_mode: SizingMode::InherentSize,
+            requested_baselines: RequestedBaselines::NONE,
             parent_size: Size {
                 width: available_space.width.into_option(),
                 // Anonymous blocks do not establish the containing block for percentages.
@@ -1549,6 +1570,8 @@ impl LayoutPassState<'_> {
             height: f32_max(
                 clamped_size.height,
                 aspect_ratio
+                    // It does not apply if both sizes are given
+                    .filter(|_| inputs.known_dimensions.or(node_size).height.is_none())
                     .map(|ratio| clamped_size.width / ratio)
                     .unwrap_or(0.0),
             ),
@@ -1876,10 +1899,7 @@ impl LayoutPassState<'_> {
                     },
                 )
             },
-            baselines: taffy::Baselines {
-                first: first_baseline,
-                last: last_baseline,
-            },
+            baselines: taffy::Baselines::new(first_baseline, last_baseline),
             top_margin: CollapsibleMarginSet::ZERO,
             bottom_margin: CollapsibleMarginSet::ZERO,
             margins_can_collapse_through: !has_styles_preventing_being_collapsed_through

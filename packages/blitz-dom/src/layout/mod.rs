@@ -20,6 +20,7 @@ use style::values::generics::column::ColumnCount;
 use style::values::generics::length::{
     LengthPercentageOrAuto as StyloLengthPercentageOrAuto, LengthPercentageOrNormal,
 };
+use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use stylo_taffy::CopyStyleGetters;
 use stylo_taffy::TaffyStyloStyle;
 use taffy::{
@@ -87,6 +88,14 @@ pub(crate) fn resolve_calc_value(calc: CalcHandle, parent_size: f32) -> f32 {
     let calc = unsafe { &*(calc.ptr() as *const CalcLengthPercentage) };
     let result = calc.resolve(CSSPixelLength::new(parent_size));
     result.px()
+}
+
+/// See [`LayoutPassState::last_baseline_source`]
+#[derive(Clone, Copy, PartialEq)]
+enum LastBaseline {
+    None,
+    First,
+    Last,
 }
 
 type ChildLayout<'doc> = fn(
@@ -360,11 +369,47 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
-        let mut output = self.dispatch_child_layout(node_id, inputs, block_ctx);
+        let last_baseline = if inputs.requested_baselines.last() {
+            self.last_baseline_source(node_id)
+        } else {
+            LastBaseline::Last
+        };
+        let mut inner_inputs = inputs;
+        if last_baseline != LastBaseline::Last {
+            let first = inputs.requested_baselines.first() || last_baseline == LastBaseline::First;
+            inner_inputs.requested_baselines = taffy::RequestedBaselines::new(first, false);
+        }
+        let mut output = self.dispatch_child_layout(node_id, inner_inputs, block_ctx);
+        if last_baseline != LastBaseline::Last {
+            let first = output.baselines.first();
+            let last = first.filter(|_| last_baseline == LastBaseline::First);
+            let first = first.filter(|_| inputs.requested_baselines.first());
+            output.baselines = taffy::Baselines::new(first, last);
+        }
         if inputs.run_mode == RunMode::PerformLayout {
             compute_oof_layout(self, node_id, &mut output);
         }
         output
+    }
+
+    /// Which baseline of a node an inline-block around it is aligned by. CSS 2.1 §10.8.1 has the last
+    /// line box "in the normal flow". For browsers that leaves out block-level tables, and a
+    /// block-level flex or grid container counts with its first baseline.
+    fn last_baseline_source(&self, node_id: NodeId) -> LastBaseline {
+        let node = &self.nodes[dom_node_id(node_id)];
+        let Some(display) = node.primary_styles().map(|style| style.clone_display()) else {
+            return LastBaseline::Last;
+        };
+        if display.outside() != DisplayOutside::Block {
+            return LastBaseline::Last;
+        }
+        match display.inside() {
+            DisplayInside::Table => LastBaseline::None,
+            DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => {
+                LastBaseline::First
+            }
+            _ => LastBaseline::Last,
+        }
     }
 
     /// The style of a node being laid out *by* the node whose algorithm is currently running,
@@ -1153,7 +1198,7 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
     fn compute_subgrid_layout(
         &mut self,
         node_id: NodeId,
-        _inputs: taffy::LayoutInput,
+        inputs: taffy::LayoutInput,
         subgrid: taffy::SubgridContext<'_, Atom>,
     ) -> taffy::LayoutOutput {
         #[cfg(feature = "writing-mode")]
@@ -1161,7 +1206,7 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
             let node_wm = self.layout_wm_of(dom_node_id(node_id));
             core::mem::replace(&mut self.layout_wm, node_wm)
         };
-        let mut output = taffy::compute_subgrid_layout(self, node_id, subgrid);
+        let mut output = taffy::compute_subgrid_layout(self, node_id, inputs, subgrid);
         compute_oof_layout(self, node_id, &mut output);
         #[cfg(feature = "writing-mode")]
         {

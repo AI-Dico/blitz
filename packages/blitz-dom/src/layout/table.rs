@@ -24,9 +24,10 @@ use style::{
 };
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
-    AvailableSpace, CalcHandle, CoreStyle as _, DetailedGridInfo, Layout, LayoutInput,
+    AvailableSpace, Baselines, CalcHandle, CoreStyle as _, DetailedGridInfo, Layout, LayoutInput,
     LayoutOutput, LayoutPartialTree as _, MaybeResolve as _, OofCandidates, Point, RequestedAxis,
-    ResolveOrZero, RunMode, Size, TrackSizingFunction, compute_grid_layout, style_helpers,
+    RequestedBaselines, ResolveOrZero, RunMode, Size, TrackSizingFunction, compute_grid_layout,
+    style_helpers,
 };
 
 use crate::layout::LayoutPassState;
@@ -230,6 +231,7 @@ impl TableTreeWrapper<'_, '_> {
                         axis: taffy::RequestedAxis::Horizontal,
                         run_mode: taffy::RunMode::ComputeSize,
                         vertical_margins_are_collapsible: taffy::Line::FALSE,
+                        requested_baselines: RequestedBaselines::NONE,
                     },
                 )
                 .size
@@ -1843,7 +1845,28 @@ impl TableTreeWrapper<'_, '_> {
     /// Lay out the grid, with the columns sized by [`Self::auto_layout_style`] for these inputs.
     fn layout_grid(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
         self.style_override = None;
+        let only_width =
+            inputs.run_mode == RunMode::ComputeSize && inputs.axis == RequestedAxis::Horizontal;
+        if self.ctx.is_fixed && inputs.known_dimensions.width.is_none() && !only_width {
+            // Percentage columns need the width of the table, which may depend on their content. Taffy
+            // sizes them again once it is known, but not in a measurement: that has too few rows of text.
+            let measure = LayoutInput {
+                run_mode: RunMode::ComputeSize,
+                axis: RequestedAxis::Horizontal,
+                requested_baselines: RequestedBaselines::NONE,
+                ..inputs
+            };
+            inputs.known_dimensions.width = Some(self.layout_grid(id, measure).size.width);
+            self.style_override = None;
+        }
         self.style_override = self.auto_layout_style(id, inputs);
+        if inputs.known_dimensions.width.is_some() {
+            // It may be more than `max-width`, to make room for the columns and captions
+            let ctx = &self.ctx;
+            let style = self.style_override.get_or_insert_with(|| ctx.style.clone());
+            style.min_size.width = style_helpers::auto();
+            style.max_size.width = style_helpers::auto();
+        }
         // A flex container leaves out the size that it knows, but not this one. The automatic
         // minimum size is the height of the rows alone.
         if self.is_measured_by_parent && inputs.available_space.height != AvailableSpace::MinContent
@@ -1923,6 +1946,7 @@ impl TableTreeWrapper<'_, '_> {
         let mut measure = LayoutInput {
             run_mode: RunMode::ComputeSize,
             axis: RequestedAxis::Vertical,
+            requested_baselines: RequestedBaselines::NONE,
             ..*inputs
         };
         measure.known_dimensions.height = None;
@@ -2041,6 +2065,10 @@ impl TableTreeWrapper<'_, '_> {
         let mut output = self.layout_grid(id, inputs);
         let grid_end = above + output.size.height;
         output.size.height = (grid_end + below).max(0.);
+        output.baselines = Baselines::new(
+            output.baselines.first().map(|b| b + above),
+            output.baselines.last().map(|b| b + above),
+        );
         if inputs.run_mode == RunMode::PerformLayout {
             let wm = table_wm(self.doc, crate::dom_node_id(id));
             *self.ctx.grid_insets.borrow_mut() = wm.physical_rect(taffy::Rect {
@@ -2051,8 +2079,6 @@ impl TableTreeWrapper<'_, '_> {
             for &caption in &self.ctx.captions[self.ctx.top_caption_count..] {
                 self.doc.nodes[caption].unrounded_layout_mut().location.y += grid_end;
             }
-            output.baselines.first = output.baselines.first.map(|b| b + above);
-            output.baselines.last = output.baselines.last.map(|b| b + above);
             output.oof_candidates.translate(Point { x: 0., y: above });
             trailing.translate(Point { x: 0., y: grid_end });
             candidates.append(&mut output.oof_candidates);
