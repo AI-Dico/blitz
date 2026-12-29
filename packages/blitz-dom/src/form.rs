@@ -12,6 +12,7 @@ use blitz_traits::{
     time::Timestamp,
 };
 use core::str::FromStr;
+use std::collections::HashSet;
 use std::fmt::Display;
 use style_dom::ElementState;
 
@@ -43,12 +44,88 @@ impl BaseDocument {
     pub fn reset_form_owner(&mut self, node_id: NodeId) {
         if let Some(owner) = self.form_owner(node_id) {
             self.controls_to_form.insert(node_id, owner);
+        } else {
+            self.controls_to_form.remove(&node_id);
         }
+    }
+
+    /// The form that the HTML parser gave to `control`, if that is not its nearest ancestor
+    /// form. In a table a form element closes at once, yet it owns the controls up to its end
+    /// tag. Setting the `form` attribute of the control, or a move which takes only one of the two
+    /// along, ends this.
+    ///
+    /// <https://html.spec.whatwg.org/multipage/parsing.html#create-an-element-for-the-token>
+    pub fn parser_form_owner(&self, control: NodeId) -> Option<NodeId> {
+        self.parser_form_owners.get(&control).copied()
+    }
+
+    /// Whether the HTML parser gave `form` a control which is not inside it.
+    pub fn owns_by_parser(&self, form: NodeId) -> bool {
+        self.parser_form_owners.values().any(|&owner| owner == form)
+    }
+
+    /// Record the form that the HTML parser gave to `control`. The parser does so when it makes
+    /// the control, since it may move one of the two later, which ends this again.
+    pub fn set_parser_form_owner(&mut self, control: NodeId, form: NodeId) {
+        self.parser_form_owners.insert(control, form);
+    }
+
+    /// The parser is done: forget the forms that are ancestors of their controls anyway, and
+    /// those which never came into the tree of the control.
+    pub fn settle_parser_form_owners(&mut self) {
+        let mut owners = std::mem::take(&mut self.parser_form_owners);
+        let root = |id| AncestorTraverser::new(self, id).last().unwrap_or(id);
+        owners.retain(|&control, &mut form| {
+            self.ancestor_form(control) != Some(form) && root(control) == root(form)
+        });
+        self.parser_form_owners = owners;
+    }
+
+    /// `root` is about to leave its parent, or just left it. Forget the parser's form owner of
+    /// every control that is in another tree than its form from now on, and return the controls.
+    pub(crate) fn split_parser_form_owners(&mut self, root: NodeId) -> Vec<NodeId> {
+        if self.parser_form_owners.is_empty() {
+            return Vec::new();
+        }
+        let owners = &self.parser_form_owners;
+        let is_inside =
+            |id| id == root || AncestorTraverser::new(self, id).any(|ancestor| ancestor == root);
+        let mut split = Vec::new();
+        let mut forms = HashSet::new();
+        for id in TreeTraverser::new_with_root(self, root) {
+            if let Some(&form) = owners.get(&id) {
+                if !is_inside(form) {
+                    split.push(id);
+                }
+            } else if self.nodes[id]
+                .data
+                .is_element_with_tag_name(&local_name!("form"))
+            {
+                forms.insert(id);
+            }
+        }
+        if !forms.is_empty() {
+            split.extend(owners.iter().filter_map(|(&control, form)| {
+                (forms.contains(form) && !is_inside(control)).then_some(control)
+            }));
+        }
+        for control in &split {
+            self.parser_form_owners.remove(control);
+        }
+        split
+    }
+
+    fn ancestor_form(&self, node_id: NodeId) -> Option<NodeId> {
+        AncestorTraverser::new(self, node_id).find(|ancestor_id| {
+            self.nodes[*ancestor_id]
+                .data
+                .is_element_with_tag_name(&local_name!("form"))
+        })
     }
 
     pub(crate) fn form_owner(&self, node_id: NodeId) -> Option<NodeId> {
         // First try explicit form attribute
-        self.nodes[node_id]
+        self.get_node(node_id)?
             .element_data()?
             .attr(local_name!("form"))
             .and_then(|owner| self.get_element_by_id(owner))
@@ -56,13 +133,8 @@ impl BaseDocument {
                 self.get_node(*owner_id)
                     .is_some_and(|node| node.data.is_element_with_tag_name(&local_name!("form")))
             })
-            .or_else(|| {
-                AncestorTraverser::new(self, node_id).find(|ancestor_id| {
-                    self.nodes[*ancestor_id]
-                        .data
-                        .is_element_with_tag_name(&local_name!("form"))
-                })
-            })
+            .or_else(|| self.parser_form_owner(node_id))
+            .or_else(|| self.ancestor_form(node_id))
     }
 
     pub(crate) fn queue_submit_form(

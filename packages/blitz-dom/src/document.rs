@@ -414,6 +414,9 @@ pub struct BaseDocument {
     pub(crate) stylesheet_generation: u64,
     /// Map from form control node ID's to their associated forms node ID's
     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
+    /// The form that the HTML parser gave to a control which is not inside it, such as
+    /// one in `<table><form><tr><td><input>`. See [`BaseDocument::parser_form_owner`].
+    pub(crate) parser_form_owners: HashMap<NodeId, NodeId>,
     /// Nodes that contain sub documents
     pub(crate) sub_document_nodes: HashSet<NodeId>,
     /// Load state (abort controller and in-flight request id) for each
@@ -638,6 +641,7 @@ impl BaseDocument {
             pending_style_image_nodes: Vec::new(),
             pending_critical_resources: HashSet::new(),
             controls_to_form: HashMap::new(),
+            parser_form_owners: HashMap::new(),
             net_provider,
             navigation_provider,
             shell_provider,
@@ -1495,6 +1499,7 @@ impl BaseDocument {
             }
         }
         self.quirks_bases.remove(&node_id);
+        self.parser_form_owners.remove(&node_id);
         self.nodes.remove(node_id)
     }
 

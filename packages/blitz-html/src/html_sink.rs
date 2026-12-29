@@ -59,6 +59,9 @@ pub struct DocumentHtmlParser<'m, 'doc> {
     /// The document's quirks mode.
     pub quirks_mode: Cell<QuirksMode>,
     pub is_xml: bool,
+
+    /// Whether this parses a fragment. Its controls get no form from the parser, as in browsers.
+    is_fragment: bool,
 }
 
 impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
@@ -76,6 +79,7 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             errors: RefCell::new(Vec::new()),
             quirks_mode: Cell::new(QuirksMode::NoQuirks),
             is_xml: false,
+            is_fragment: false,
         }
     }
 
@@ -184,7 +188,8 @@ impl<'m, 'doc> DocumentHtmlParser<'m, 'doc> {
             blitz_dom::QuirksMode::LimitedQuirks => QuirksMode::LimitedQuirks,
             blitz_dom::QuirksMode::NoQuirks => QuirksMode::NoQuirks,
         };
-        let sink = DocumentHtmlParser::new(mutr);
+        let mut sink = DocumentHtmlParser::new(mutr);
+        sink.is_fragment = true;
 
         let opts = ParseOpts {
             tokenizer: TokenizerOpts::default(),
@@ -226,6 +231,21 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         #[cfg(feature = "tracing")]
         for error in self.errors.borrow().iter() {
             tracing::error!("{error}");
+        }
+
+        if !self.is_fragment {
+            self.mutr().doc.settle_parser_form_owners();
+        }
+    }
+
+    fn associate_with_form(
+        &self,
+        target: &Self::Handle,
+        form: &Self::Handle,
+        _nodes: (&Self::Handle, Option<&Self::Handle>),
+    ) {
+        if !self.is_fragment {
+            self.mutr().doc.set_parser_form_owner(*target, *form);
         }
     }
 
@@ -384,4 +404,126 @@ fn parses_some_html() {
     doc.print_tree()
 
     // Now our tree should have some nodes in it
+}
+
+#[cfg(test)]
+mod parser_form_owner_tests {
+    use super::DocumentHtmlParser;
+    use blitz_dom::{BaseDocument, DocumentConfig, NodeId, qual_name};
+
+    fn parse(html: &str) -> BaseDocument {
+        let mut doc = BaseDocument::new(DocumentConfig::default());
+        DocumentHtmlParser::parse_into_mutator(&mut doc.mutate(), html);
+        doc
+    }
+
+    fn id(doc: &BaseDocument, id: &str) -> NodeId {
+        doc.get_element_by_id(id).unwrap()
+    }
+
+    /// The form that the parser gave to `a`, after `change`.
+    fn owner_after(html: &str, change: impl FnOnce(&mut BaseDocument)) -> Option<NodeId> {
+        let mut doc = parse(html);
+        let control = id(&doc, "a");
+        change(&mut doc);
+        doc.parser_form_owner(control)
+    }
+
+    const TABLE: &str = "<table id=t><form id=f><tr id=r><td><input id=a></table>";
+    const DIV: &str =
+        "<section id=s><div id=v><form id=f></div><input id=a></form></section><p id=p></p>";
+
+    #[test]
+    fn records_only_forms_that_are_no_ancestor() {
+        for html in [TABLE, DIV] {
+            let doc = parse(html);
+            assert_eq!(
+                doc.parser_form_owner(id(&doc, "a")),
+                Some(id(&doc, "f")),
+                "{html}"
+            );
+            assert!(doc.owns_by_parser(id(&doc, "f")));
+        }
+        for html in [
+            "<form id=f><p><input id=a></form>",
+            "<table><form id=f></form><tr><td><input id=a></table>",
+            "<table><form id=f><tr><td><input id=a form=f></table>",
+            // The parser takes the control out of the tree once more.
+            "<table><form id=f><tr><td><b><div><input id=a></b></table>",
+        ] {
+            assert_eq!(owner_after(html, |_| ()), None, "{html}");
+        }
+    }
+
+    #[test]
+    fn a_fragment_has_none() {
+        let mut doc = parse("<div id=x></div>");
+        let x = id(&doc, "x");
+        doc.mutate().set_inner_html(x, "");
+        DocumentHtmlParser::parse_inner_html_into_mutator(&mut doc.mutate(), x, TABLE);
+        assert_eq!(doc.parser_form_owner(id(&doc, "a")), None);
+    }
+
+    #[test]
+    fn lasts_until_the_two_are_in_different_trees() {
+        let moved = |node: &'static str, to: &'static str| {
+            owner_after(DIV, |doc| {
+                let (node, to) = (id(doc, node), id(doc, to));
+                doc.mutate().append_children(to, &[node]);
+            })
+        };
+        assert!(moved("s", "p").is_some());
+        assert!(moved("p", "s").is_some());
+        assert!(moved("a", "s").is_none());
+        assert!(moved("v", "s").is_none());
+
+        let removed = |node: &'static str| {
+            owner_after(DIV, |doc| {
+                let node = id(doc, node);
+                doc.mutate().remove_node(node);
+            })
+        };
+        assert!(removed("s").is_some());
+        assert!(removed("a").is_none());
+        assert!(removed("f").is_none());
+
+        for node in ["a", "f", "v", "s"] {
+            let owner = owner_after(DIV, |doc| {
+                let node = id(doc, node);
+                doc.mutate().remove_and_drop_node(node);
+            });
+            assert_eq!(owner, None, "{node}");
+        }
+        let in_place = |node: &'static str| {
+            owner_after(DIV, |doc| {
+                let node = id(doc, node);
+                doc.mutate().reinserted_in_place(node);
+            })
+        };
+        assert!(in_place("s").is_some());
+        assert!(in_place("a").is_none());
+        let cleared = owner_after(DIV, |doc| {
+            let section = id(doc, "s");
+            doc.mutate().remove_and_drop_all_children(section);
+        });
+        assert_eq!(cleared, None);
+    }
+
+    #[test]
+    fn a_form_attribute_ends_it() {
+        let owner = owner_after(DIV, |doc| {
+            let control = id(doc, "a");
+            let mut mutr = doc.mutate();
+            mutr.set_attribute(control, qual_name!("form"), "f");
+            mutr.clear_attribute(control, qual_name!("form"));
+        });
+        assert_eq!(owner, None);
+
+        let image = "<table><form id=f><tr><td><img id=a form=g></table>";
+        let owner = owner_after(image, |doc| {
+            let image = id(doc, "a");
+            doc.mutate().set_attribute(image, qual_name!("form"), "h");
+        });
+        assert!(owner.is_some());
+    }
 }

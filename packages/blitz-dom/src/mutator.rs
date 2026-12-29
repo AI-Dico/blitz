@@ -407,6 +407,13 @@ impl DocumentMutator<'_> {
             element.flush_required_state();
         }
         element.presentational_hints.take();
+        // An image gets a form from the parser too, but has no `form` attribute.
+        if name.expanded() == nsname!("form")
+            && element.name.local != local_name!("img")
+            && self.doc.parser_form_owners.remove(&node_id).is_some()
+        {
+            self.form_nodes.insert(node_id);
+        }
         if node_is_in_document {
             devtools!(
                 self,
@@ -995,6 +1002,16 @@ impl DocumentMutator<'_> {
         }
     }
 
+    /// For a caller that skips an insertion because `node_id` already is at that place. In the
+    /// DOM it was removed and inserted, which parts the controls from the form that the parser
+    /// gave them if only one of the two is below `node_id`. Returns whether that was so.
+    pub fn reinserted_in_place(&mut self, node_id: NodeId) -> bool {
+        let controls = self.doc.split_parser_form_owners(node_id);
+        let changed = !controls.is_empty();
+        self.form_nodes.extend(controls);
+        changed
+    }
+
     /// Remove all of the children from old_parent_id and append them to new_parent_id
     pub fn append_children(&mut self, parent_id: NodeId, child_ids: &[NodeId]) {
         self.add_children_to_parent(parent_id, child_ids, &|parent, child_ids| {
@@ -1061,6 +1078,8 @@ impl DocumentMutator<'_> {
             let Some(old_parent_id) = child.parent.take() else {
                 continue;
             };
+            self.form_nodes
+                .extend(self.doc.split_parser_form_owners(child_id));
 
             let old_parent = &mut self.doc.nodes[old_parent_id];
             old_parent.insert_damage(ALL_DAMAGE);
@@ -1518,6 +1537,8 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn process_removed_subtree(&mut self, node_id: NodeId) {
+        self.form_nodes
+            .extend(self.doc.split_parser_form_owners(node_id));
         self.doc.iter_subtree_mut(node_id, |node_id, doc| {
             doc.reset_node_scroll_state(node_id);
             doc.nodes[node_id]
