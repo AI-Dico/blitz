@@ -56,6 +56,8 @@ bitflags! {
 /// See blitz-dom's `layout::legend`.
 #[derive(Copy, Clone, Debug, Default)]
 pub struct LegendSpace {
+    /// Set while the legend itself is laid out. `align-content` is for the content only.
+    pub is_for_legend: bool,
     /// The space at the block-start side that is needed in addition to the border
     pub block_start: f32,
     /// Block sizes to use instead of those of the style
@@ -460,6 +462,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
 
     #[inline]
     fn align_content(&self) -> taffy::AlignContent {
+        if self.legend_space.is_for_legend {
+            return taffy::AlignContent::NORMAL;
+        }
         let display = self.effective_display();
         let align_content =
             convert::content_alignment(self.style.get_position().align_content, display);

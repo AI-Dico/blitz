@@ -121,6 +121,35 @@ fn drag_clamps_at_the_end_of_the_track() {
     );
 }
 
+/// Only what is below the legend scrolls, so the thumb belongs beside that.
+#[test]
+fn dragging_the_thumb_of_a_fieldset_scrolls_its_content() {
+    for overflow in ["scroll", "auto"] {
+        let html = format!(
+            "<body style='margin:0'><fieldset style='margin:0;border:0;padding:0;width:100px;height:100px;\
+             overflow-y:{overflow}'><legend style='padding:0;height:40px'></legend>\
+             <div style='height:80px'></div></fieldset>"
+        );
+        let config = DocumentConfig {
+            viewport: Some(Viewport::new(100, 100, 1.0, ColorScheme::Light)),
+            html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+            ..Default::default()
+        };
+        let mut doc = HtmlDocument::from_html(&html, config);
+        doc.resolve_at_time_origin();
+        let fieldset = doc.query_selector("fieldset").unwrap().unwrap();
+        // The content of 80px in a scrollport of 60px gives a thumb of 45px and 15px of play
+        scroll_down(&mut doc, fieldset, 4.0);
+        drag(&mut doc, (97.0, 50.0), (97.0, 56.0));
+        let offset = doc.get_node(fieldset).unwrap().scroll_offset().y;
+        assert!((offset - 12.0).abs() < 0.1, "{overflow}: {offset}");
+        // Nothing scrolls beside the legend
+        drag(&mut doc, (97.0, 20.0), (97.0, 30.0));
+        let after = doc.get_node(fieldset).unwrap().scroll_offset().y;
+        assert_eq!(offset, after, "{overflow}");
+    }
+}
+
 #[test]
 fn faded_out_thumb_does_not_capture_drags() {
     let mut doc = scroller_doc();

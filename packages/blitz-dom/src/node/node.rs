@@ -416,28 +416,37 @@ impl Node {
         }
     }
 
+    /// How far the box is drawn from its layout location, in physical directions: the shift of a
+    /// `position: sticky` box, and that of a fieldset's legend, which does not scroll.
+    pub(crate) fn visual_shift(&self) -> crate::Point<f32> {
+        let sticky = self.sticky_offset();
+        let fixed = self.fixed_legend_offset();
+        crate::Point {
+            x: sticky.x + fixed.x as f32,
+            y: sticky.y + fixed.y as f32,
+        }
+    }
+
     /// Where the box is drawn relative to its layout parent: the layout
     /// location plus the paint-time `position: sticky` shift. Every geometry
     /// consumer (paint, hit testing, CSSOM, caret and selection) reads this,
     /// so none can drift out of step with what is on screen.
     pub fn visual_location(&self) -> crate::Point<f32> {
         let location = self.final_layout().location;
-        let sticky = self.sticky_offset();
-        let fixed = self.fixed_legend_offset();
+        let shift = self.visual_shift();
         crate::Point {
-            x: location.x + sticky.x + fixed.x as f32,
-            y: location.y + sticky.y + fixed.y as f32,
+            x: location.x + shift.x,
+            y: location.y + shift.y,
         }
     }
 
     /// [`Self::visual_location`] from the unrounded layout (sub-pixel CSSOM).
     pub fn unrounded_visual_location(&self) -> crate::Point<f32> {
         let location = self.unrounded_layout().location;
-        let sticky = self.sticky_offset();
-        let fixed = self.fixed_legend_offset();
+        let shift = self.visual_shift();
         crate::Point {
-            x: location.x + sticky.x + fixed.x as f32,
-            y: location.y + sticky.y + fixed.y as f32,
+            x: location.x + shift.x,
+            y: location.y + shift.y,
         }
     }
 
@@ -1473,6 +1482,8 @@ impl Node {
         use style::values::specified::box_::ContainerType;
 
         self.taffy_display() == taffy::Display::Grid
+            // Its grid container is the box of the content below the legend
+            && self.rendered_legend().is_none()
             && !self
                 .flags
                 .intersects(NodeFlags::IS_INLINE_ROOT | NodeFlags::IS_TABLE_ROOT)
@@ -1815,17 +1826,17 @@ impl Node {
         };
 
         // What a fieldset clips starts below its legend.
-        let is_beside_legend = self.is_scroll_container()
-            && self.legend_geometry().is_some_and(|legend| {
-                let inset = layout.border + legend.content_inset;
+        let is_beside_legend = self.rendered_legend().is_some()
+            && self.primary_styles().is_some_and(|style| {
+                let inset = self.scrollport_inset();
                 let (x, y) = (
                     x - self.scroll_offset().x as f32,
                     y - self.scroll_offset().y as f32,
                 );
-                x < inset.left
-                    || y < inset.top
-                    || x > size.width - inset.right
-                    || y > size.height - inset.bottom
+                (style.clone_overflow_x() != Overflow::Visible
+                    && (x < inset.left || x > size.width - inset.right))
+                    || (style.clone_overflow_y() != Overflow::Visible
+                        && (y < inset.top || y > size.height - inset.bottom))
             });
         let is_clipped = |id: NodeId| is_beside_legend && !self.rendered_legend_contains(id);
 

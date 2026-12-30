@@ -542,9 +542,9 @@ impl BaseDocument {
             placer_size,
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container(),
         );
-        let sticky = node.sticky_offset();
-        pos.x += layout.location.x + sticky.x - node.scroll_offset().x as f32;
-        pos.y += layout.location.y + sticky.y - node.scroll_offset().y as f32;
+        let shift = node.visual_shift();
+        pos.x += layout.location.x + shift.x - node.scroll_offset().x as f32;
+        pos.y += layout.location.y + shift.y - node.scroll_offset().y as f32;
         (pos, layout)
     }
 
@@ -582,9 +582,9 @@ impl BaseDocument {
         } else {
             (logical.location, logical.size)
         };
-        let sticky = placer.sticky_offset();
-        pos.x += location.x + sticky.x - placer.scroll_offset().x as f32;
-        pos.y += location.y + sticky.y - placer.scroll_offset().y as f32;
+        let shift = placer.visual_shift();
+        pos.x += location.x + shift.x - placer.scroll_offset().x as f32;
+        pos.y += location.y + shift.y - placer.scroll_offset().y as f32;
         (pos, placer.layout_data().writing_mode, size)
     }
 }

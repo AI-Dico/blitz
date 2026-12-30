@@ -122,19 +122,13 @@ impl Node {
         if self.scrollbar_width() == ScrollbarWidth::None {
             return false;
         }
-        let (overflow, scroll_extent) = match axis {
-            AbsoluteAxis::Horizontal => (
-                style.clone_overflow_x(),
-                (self.scroll_width() - self.client_width()) as f64,
-            ),
-            AbsoluteAxis::Vertical => (
-                style.clone_overflow_y(),
-                (self.scroll_height() - self.client_height()) as f64,
-            ),
+        let overflow = match axis {
+            AbsoluteAxis::Horizontal => style.clone_overflow_x(),
+            AbsoluteAxis::Vertical => style.clone_overflow_y(),
         };
         match overflow {
             Overflow::Scroll => true,
-            Overflow::Auto => scroll_extent > 0.5,
+            Overflow::Auto => self.scroll_extent(axis).0 > 0.5,
             _ => false,
         }
     }
@@ -143,13 +137,23 @@ impl Node {
     /// node's border-box origin. Taffy has content-box helpers but none for
     /// the padding box.
     fn scrollport(&self) -> KurboRect {
-        let layout = self.final_layout();
+        let size = self.final_layout().size;
+        let inset = self.scrollport_inset();
         KurboRect::new(
-            layout.border.left as f64,
-            layout.border.top as f64,
-            layout.size.width as f64 - layout.border.right as f64,
-            layout.size.height as f64 - layout.border.bottom as f64,
+            inset.left as f64,
+            inset.top as f64,
+            size.width as f64 - inset.right as f64,
+            size.height as f64 - inset.bottom as f64,
         )
+    }
+
+    /// How far the node scrolls in the given axis, and the lowest scroll offset
+    fn scroll_extent(&self, axis: AbsoluteAxis) -> (f64, f64) {
+        let (min, max) = self.scroll_range();
+        match axis {
+            AbsoluteAxis::Horizontal => (max.x - min.x, min.x),
+            AbsoluteAxis::Vertical => (max.y - min.y, min.y),
+        }
     }
 
     /// Geometry of the overlay scrollbar thumb for the given axis, in
@@ -162,11 +166,7 @@ impl Node {
         const THUMB_MARGIN: f64 = 2.0;
         const MIN_THUMB_LENGTH: f64 = 32.0;
 
-        let (min, max) = self.scroll_range();
-        let (scroll_extent, scroll_min) = match axis {
-            AbsoluteAxis::Horizontal => (max.x - min.x, min.x),
-            AbsoluteAxis::Vertical => (max.y - min.y, min.y),
-        };
+        let (scroll_extent, scroll_min) = self.scroll_extent(axis);
         if scroll_extent <= 0.5 {
             return None;
         }
@@ -214,23 +214,15 @@ impl Node {
             return 0.0;
         };
         let port = self.scrollport();
-        let (scroll_extent, viewport_len, thumb_len) = match axis {
-            AbsoluteAxis::Horizontal => (
-                (self.scroll_width() - self.client_width()) as f64,
-                port.width(),
-                thumb.width(),
-            ),
-            AbsoluteAxis::Vertical => (
-                (self.scroll_height() - self.client_height()) as f64,
-                port.height(),
-                thumb.height(),
-            ),
+        let (viewport_len, thumb_len) = match axis {
+            AbsoluteAxis::Horizontal => (port.width(), thumb.width()),
+            AbsoluteAxis::Vertical => (port.height(), thumb.height()),
         };
         let track_play = viewport_len - thumb_len;
         if track_play <= 0.0 {
             return 0.0;
         }
-        scroll_extent / track_play
+        self.scroll_extent(axis).0 / track_play
     }
 
     /// The scrollbar thumb containing the given point (in this node's

@@ -533,6 +533,132 @@ fn the_border_of_a_vertical_fieldset_has_the_gap_on_its_side() {
 }
 
 #[test]
+fn the_legend_is_not_part_of_the_aligned_content() {
+    for display in ["block", "grid", "flex;flex-wrap:wrap"] {
+        for align in ["center", "end"] {
+            let doc = parse(&format!(
+                "<fieldset style='display:{display};align-content:{align};height:200px'>\
+                 <legend></legend><p style='height:20px'></p></fieldset>"
+            ));
+            let top = if align == "center" { 120 } else { 195 };
+            let content = rect(&doc, id(&doc, "p"));
+            assert_eq!(rect(&doc, id(&doc, "legend")), "15,0,50,40", "{display}");
+            assert!(
+                content.starts_with(&format!("15,{top},")),
+                "{display}, {align}: {content}"
+            );
+        }
+    }
+}
+
+/// css/css-grid/subgrid/independent-formatting-context-fieldset.html, and the grid container is the
+/// box below the legend if there is one
+#[test]
+fn a_fieldset_with_a_legend_is_not_a_subgrid() {
+    for (legend, first, second) in [
+        ("", "15,15,85,20", "100,15,85,20"),
+        ("<legend></legend>", "15,45,170,20", "15,65,170,20"),
+    ] {
+        let doc = parse(&format!(
+            "<div style='display:grid;grid-template-columns:100px 100px'><fieldset \
+             style='display:grid;grid-column:span 2;grid-template-columns:subgrid;width:auto'>\
+             {legend}<p id=a style='height:20px'></p><p id=b style='height:20px'></p></fieldset></div>"
+        ));
+        let rects = ["#a", "#b"].map(|selector| rect(&doc, id(&doc, selector)));
+        assert_eq!(rects, [first, second], "{legend}");
+    }
+}
+
+#[test]
+fn clipped_content_is_not_hit_above_its_area() {
+    for (overflow, target) in [
+        ("clip", "legend"),
+        ("visible clip", "legend"),
+        ("clip visible", "p"),
+        ("hidden", "legend"),
+    ] {
+        let doc = parse(&format!(
+            "<fieldset style='overflow:{overflow}'><legend></legend>\
+             <p style='position:relative;top:-45px;height:60px'></p></fieldset>"
+        ));
+        let hit = |x, y| doc.hit(x, y).unwrap().node_id;
+        assert_eq!(hit(40.0, 20.0), id(&doc, target), "{overflow}");
+        assert_eq!(hit(40.0, 50.0), id(&doc, "p"), "{overflow}");
+    }
+}
+
+#[test]
+fn sticky_content_stays_below_the_legend() {
+    let mut doc = parse(
+        "<fieldset style='height:100px;overflow:auto'><legend></legend>\
+         <p style='position:sticky;top:0;height:20px'></p><div style='height:300px'></div>\
+         <p id=b style='position:sticky;bottom:0;height:20px'></p></fieldset>",
+    );
+    let fieldset = id(&doc, "fieldset");
+    for scroll in [10.0, 60.0] {
+        doc.scroll_to(fieldset, 0.0, scroll, ScrollBehavior::Instant);
+        doc.resolve_at_time_origin();
+        assert_eq!(rect(&doc, id(&doc, "p")), "15,40,200,20", "{scroll}");
+        assert_eq!(rect(&doc, id(&doc, "#b")), "15,100,200,20", "{scroll}");
+    }
+}
+
+/// The paint order of overlapping children does not depend on whether the content is clipped
+#[test]
+fn a_clipping_fieldset_keeps_the_stacking_order() {
+    let boxes = |legend: &str, first: &str, second: &str, clip: &str| {
+        format!(
+            "<fieldset style='position:relative;z-index:0;{clip}'><legend style='position:relative;\
+             top:30px;height:40px;background:red;{legend}'></legend><p style='height:40px;\
+             background:lime;{first}'></p><p style='height:40px;margin-top:-40px;width:30px;\
+             background:blue;{second}'></p></fieldset>"
+        )
+    };
+    for legend in ["", "z-index:1", "z-index:-1"] {
+        for first in [
+            "",
+            "position:relative",
+            "position:relative;z-index:1",
+            "position:relative;z-index:-1",
+        ] {
+            for second in ["", "position:relative;z-index:2"] {
+                // Where all three, two and one of them are
+                let points = [(20, 50), (50, 50), (100, 50), (20, 80), (50, 35)];
+                let colors = ["", "overflow:hidden", "contain:paint"].map(|clip| {
+                    let mut doc = parse(&boxes(legend, first, second, clip));
+                    Pixels::of(&mut doc).at(&points)
+                });
+                let case = format!("{legend}, {first}, {second}");
+                assert_eq!(colors[0], colors[1], "{case}");
+                assert_eq!(colors[0], colors[2], "{case}");
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs --features blitz-dom/writing-mode"]
+fn a_scrolled_vertical_fieldset_leaves_its_legend_in_place() {
+    for (mode, scroll) in [("vertical-lr", 30.0), ("vertical-rl", -30.0)] {
+        let mut doc = parse(&format!(
+            "<fieldset style='writing-mode:{mode};width:100px;height:150px;overflow:auto'>\
+             <legend style='width:40px;height:50px'><p style='width:9px;height:9px'></p></legend>\
+             <div style='width:300px'></div></fieldset>"
+        ));
+        let rects = |doc: &HtmlDocument| {
+            ["legend", "legend p", "div"].map(|selector| rect(doc, id(doc, selector)))
+        };
+        let before = rects(&doc);
+        let fieldset = id(&doc, "fieldset");
+        doc.scroll_to(fieldset, scroll, 0.0, ScrollBehavior::Instant);
+        doc.resolve_at_time_origin();
+        let after = rects(&doc);
+        assert_eq!(before[..2], after[..2], "{mode}");
+        assert_ne!(before[2], after[2], "{mode}");
+    }
+}
+
+#[test]
 fn nested_and_many_fieldsets_take_linear_time() {
     let nest = |style: &str, levels: usize| {
         let open = format!("<fieldset style='{style}'><legend style='width:auto'><i></i></legend>");

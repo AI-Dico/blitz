@@ -45,8 +45,6 @@ pub struct LegendGeometry {
 /// The fieldset that is being laid out
 pub(super) struct FieldsetPass {
     fieldset: NodeId,
-    /// Whether its algorithm runs for the legend or for the content
-    is_legend: bool,
     space: LegendSpace,
 }
 
@@ -114,6 +112,14 @@ impl Node {
             }
             _ => crate::Point::ZERO,
         }
+    }
+
+    /// The distances from the border box to what `overflow` clips and scrolls: the borders and, for a
+    /// fieldset, the space of its rendered legend.
+    pub(crate) fn scrollport_inset(&self) -> Rect<f32> {
+        let border = self.final_layout().border;
+        self.legend_geometry()
+            .map_or(border, |legend| border + legend.content_inset)
     }
 
     /// Where to paint this fieldset, if it has a rendered legend
@@ -248,7 +254,11 @@ impl LayoutPassState<'_> {
         match &self.fieldset_pass {
             Some(pass) if pass.fieldset == id && !children.is_empty() => {
                 let (legend, content) = children.split_at(1);
-                if pass.is_legend { legend } else { content }
+                if pass.space.is_for_legend {
+                    legend
+                } else {
+                    content
+                }
             }
             _ => children,
         }
@@ -279,7 +289,6 @@ impl LayoutPassState<'_> {
     ) -> LayoutOutput {
         let outer = self.fieldset_pass.replace(FieldsetPass {
             fieldset: dom_node_id(node_id),
-            is_legend: false,
             space: LegendSpace::default(),
         });
         let output = self.compute_legend_and_content(node_id, legend, inputs);
@@ -287,9 +296,8 @@ impl LayoutPassState<'_> {
         output
     }
 
-    fn set_part(&mut self, is_legend: bool, space: LegendSpace) {
+    fn set_part(&mut self, space: LegendSpace) {
         if let Some(pass) = &mut self.fieldset_pass {
-            pass.is_legend = is_legend;
             pass.space = space;
         }
         // Set by the algorithm of a column flex container. It does not place the legend.
@@ -317,7 +325,10 @@ impl LayoutPassState<'_> {
                 ..inputs
             };
             let content = self.compute_child_layout_in_current_wm(node_id, measure, None);
-            self.set_part(true, LegendSpace::default());
+            self.set_part(LegendSpace {
+                is_for_legend: true,
+                ..Default::default()
+            });
             let legend = compute_block_layout(self, node_id, measure, None);
             inputs.known_dimensions.width = Some(content.size.width.max(legend.size.width));
         }
@@ -327,7 +338,10 @@ impl LayoutPassState<'_> {
             return LayoutOutput::from_outer_size(Size { width, height: 0.0 });
         }
 
-        self.set_part(true, LegendSpace::default());
+        self.set_part(LegendSpace {
+            is_for_legend: true,
+            ..Default::default()
+        });
         let legend_inputs = LayoutInput {
             axis: RequestedAxis::Both,
             // Keeps Taffy from leaving out the child if the size of the fieldset is given
@@ -403,7 +417,7 @@ impl LayoutPassState<'_> {
             }
         }
 
-        self.set_part(false, space);
+        self.set_part(space);
         let mut output = self.compute_child_layout_in_current_wm(node_id, inputs, None);
         if is_measurement {
             return output;

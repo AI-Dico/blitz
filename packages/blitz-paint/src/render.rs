@@ -8,6 +8,7 @@ mod mask;
 use blitz_dom::CopyStyleGetters;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::kurbo_css::CssBox;
@@ -45,6 +46,7 @@ use style::{
 
 use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
+use smallvec::{SmallVec, smallvec};
 use style::computed_values::direction::T as Direction;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::position::T as Position;
@@ -823,45 +825,52 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 clipped_axes,
                             )
                         };
-                        let legend_is_unclipped = should_clip && legend.is_some();
-                        let legend_transform = self.scrolled_transform(node, cx.transform);
-                        if legend_is_unclipped {
-                            cx.fieldset_part = Some(FieldsetPart::Legend);
-                            cx.draw_children(scene, legend_transform, clip_rect);
-                            cx.fieldset_part = Some(FieldsetPart::Content);
-                        }
-
-                        // Clip layer if box requires clipping. Opacity set to 1.0
-                        self.layer_manager.maybe_with_layer(
-                            scene,
-                            should_clip,
-                            BlendMode::default(),
-                            1.0, // opacity
-                            cx.transform,
-                            clip,
-                            None,
-                            None,
-                            |scene| {
-                                // Now that background has been drawn, scroll cx in order to draw our contents
-                                // scrolled. `content_position` is applied on top of `cx.transform`, so it is
-                                // not offset as well.
-                                cx.transform = self.scrolled_transform(node, cx.transform);
-                                cx.draw_image(scene);
-                                #[cfg(feature = "svg")]
-                                cx.draw_svg(scene);
-                                #[cfg(feature = "custom-widget")]
-                                cx.draw_custom_widget(scene);
-                                cx.draw_sub_document(scene);
-                                cx.draw_input(scene);
-                                cx.draw_text_input_text(scene, content_position);
-                                cx.draw_inline_layout(scene, content_position);
-                                cx.draw_marker(scene, content_position);
-                                cx.draw_children(scene, cx.transform, child_clip_rect);
-                            },
-                        );
-                        if legend_is_unclipped {
-                            cx.fieldset_part = Some(FieldsetPart::PositionedInLegend);
-                            cx.draw_children(scene, legend_transform, clip_rect);
+                        // The legend of a fieldset is not clipped
+                        let runs = if should_clip && legend.is_some() {
+                            cx.legend_and_content_runs()
+                        } else {
+                            smallvec![ChildRun {
+                                is_legend: false,
+                                children: ChildRun::ALL,
+                            }]
+                        };
+                        // Now that background has been drawn, scroll cx in order to draw our contents
+                        // scrolled. `content_position` is applied on top of `cx.transform`, so it is
+                        // not offset as well.
+                        cx.transform = self.scrolled_transform(node, cx.transform);
+                        let mut has_own_content = true;
+                        for run in runs {
+                            cx.painted_children = run.children;
+                            if run.is_legend {
+                                cx.draw_children(scene, cx.transform, clip_rect);
+                                continue;
+                            }
+                            // Clip layer if box requires clipping. Opacity set to 1.0
+                            self.layer_manager.maybe_with_layer(
+                                scene,
+                                should_clip,
+                                BlendMode::default(),
+                                1.0, // opacity
+                                unscrolled_transform,
+                                clip,
+                                None,
+                                None,
+                                |scene| {
+                                    if std::mem::take(&mut has_own_content) {
+                                        cx.draw_image(scene);
+                                        #[cfg(feature = "svg")]
+                                        cx.draw_svg(scene);
+                                        #[cfg(feature = "custom-widget")]
+                                        cx.draw_custom_widget(scene);
+                                        cx.draw_sub_document(scene);
+                                        cx.draw_input(scene);
+                                        cx.draw_text_input_text(scene, content_position);
+                                        cx.draw_inline_layout(scene, content_position);
+                                        cx.draw_marker(scene, content_position);
+                                    }
+                                    cx.draw_children(scene, cx.transform, child_clip_rect);
+                                },
+                            );
                         }
 
                         // Overlay scrollbars, drawn unscrolled above the
@@ -954,7 +963,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             devtools: self.dom.devtools(),
             custom_widget_scene,
             text_overflow_cuts: OnceCell::new(),
-            fieldset_part: None,
+            painted_children: ChildRun::ALL,
         }
     }
 }
@@ -1011,16 +1020,26 @@ struct ElementCx<'dom, 'a> {
     custom_widget_scene: Option<&'a Scene>,
     /// See [`ElementCx::text_overflow_cuts`].
     text_overflow_cuts: OnceCell<Vec<(usize, TextOverflowCut)>>,
-    /// Restricts the children to paint to one part of a fieldset
-    fieldset_part: Option<FieldsetPart>,
+    /// The children to paint, by their index in painting order
+    painted_children: Range<usize>,
 }
 
-/// The parts of a fieldset that clips its content, but not its legend, in painting order
-#[derive(Clone, Copy, PartialEq)]
-enum FieldsetPart {
-    Legend,
-    Content,
-    PositionedInLegend,
+/// Successive children in painting order that are all in the legend of a fieldset, or all not
+struct ChildRun {
+    is_legend: bool,
+    /// See [`ElementCx::painted_children`]
+    children: Range<usize>,
+}
+
+impl ChildRun {
+    const ALL: Range<usize> = 0..usize::MAX;
+
+    fn new(is_legend: bool, start: usize) -> Self {
+        Self {
+            is_legend,
+            children: start..start,
+        }
+    }
 }
 
 /// Converts parley BoundingBox into peniko Rect
@@ -1295,22 +1314,50 @@ impl ElementCx<'_, '_> {
             .collect()
     }
 
+    /// The children of this fieldset, split where the painting order changes between its legend and its
+    /// content. The text of the fieldset is painted with the first run of content. That run may have no
+    /// children, and it follows what is painted below text in the legend.
+    fn legend_and_content_runs(&self) -> SmallVec<[ChildRun; 1]> {
+        let tree = self.node.tree();
+        let hoisted = self.node.stacking_context.as_ref();
+        let neg_z = hoisted
+            .into_iter()
+            .flat_map(|it| it.neg_z_hoisted_children());
+        let pos_z = hoisted
+            .into_iter()
+            .flat_map(|it| it.pos_z_hoisted_children());
+        let children = self.node.paint_children.borrow();
+        let ids = (neg_z.map(|child| child.node_id))
+            .chain(children.iter().flatten().copied())
+            .chain(pos_z.map(|child| child.node_id));
+
+        let mut runs: SmallVec<[ChildRun; 1]> = SmallVec::new();
+        let mut has_content = false;
+        let mut count = 0;
+        for id in ids {
+            let is_legend = self.node.rendered_legend_contains(id);
+            let is_below_text = tree[id].position() == Position::Static || tree[id].z_index() < 0;
+            if !has_content && !(is_legend && is_below_text) {
+                has_content = true;
+                runs.push(ChildRun::new(false, count));
+            }
+            if runs.last().is_none_or(|run| run.is_legend != is_legend) {
+                runs.push(ChildRun::new(is_legend, count));
+            }
+            count += 1;
+            if let Some(run) = runs.last_mut() {
+                run.children.end = count;
+            }
+        }
+        if !has_content {
+            runs.push(ChildRun::new(false, count));
+        }
+        runs
+    }
+
     /// Follow the layout edges skipped by lifting and z-index hoisting, including
     /// the edge into the painter itself. Ordinary children take just one step.
     fn hides_paint_child(&self, mut child: NodeId) -> bool {
-        if let Some(part) = self.fieldset_part {
-            let node = &self.node.tree()[child];
-            let child_part = if !self.node.rendered_legend_contains(child) {
-                FieldsetPart::Content
-            } else if node.position() == Position::Static || node.z_index() < 0 {
-                FieldsetPart::Legend
-            } else {
-                FieldsetPart::PositionedInLegend
-            };
-            if child_part != part {
-                return true;
-            }
-        }
         let tree = self.node.tree();
         while let Some(id) = tree[child].layout_parent.get() {
             let parent = &tree[id];
@@ -1623,11 +1670,18 @@ impl ElementCx<'_, '_> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
-        // Negative z_index hoisted nodes
+        let mut indices = 0..;
+        let mut is_hidden = |id: NodeId| {
+            let is_painted = indices
+                .next()
+                .is_some_and(|index| self.painted_children.contains(&index));
+            !is_painted || self.hides_paint_child(id)
+        };
 
+        // Negative z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.neg_z_hoisted_children() {
-                if self.hides_paint_child(hoisted_child.node_id) {
+                if is_hidden(hoisted_child.node_id) {
                     continue;
                 }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);
@@ -1647,7 +1701,7 @@ impl ElementCx<'_, '_> {
         // Regular children
         if let Some(children) = &*self.node.paint_children.borrow() {
             for child_id in children {
-                if self.hides_paint_child(*child_id) {
+                if is_hidden(*child_id) {
                     continue;
                 }
                 // Fixed-position children of the root element are positioned against
@@ -1676,7 +1730,7 @@ impl ElementCx<'_, '_> {
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
             for hoisted_child in hoisted.pos_z_hoisted_children() {
-                if self.hides_paint_child(hoisted_child.node_id) {
+                if is_hidden(hoisted_child.node_id) {
                     continue;
                 }
                 let position = hoisted_child.position(self.node.tree(), self.node.id);

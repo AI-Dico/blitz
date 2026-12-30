@@ -665,13 +665,14 @@ fn is_boxless_table_part(node: &crate::node::Node) -> bool {
 fn scrollport_of(node: &crate::node::Node) -> Rect {
     let l = node.final_layout();
     let so = node.scroll_offset();
-    let x0 = l.border.left + so.x as f32;
-    let y0 = l.border.top + so.y as f32;
+    let inset = node.scrollport_inset();
+    let x0 = inset.left + so.x as f32;
+    let y0 = inset.top + so.y as f32;
     Rect {
         x0,
         y0,
-        x1: x0 + node.client_width(),
-        y1: y0 + node.client_height(),
+        x1: x0 + l.size.width - inset.horizontal_axis_sum() - l.scrollbar_size.width,
+        y1: y0 + l.size.height - inset.vertical_axis_sum() - l.scrollbar_size.height,
     }
 }
 
