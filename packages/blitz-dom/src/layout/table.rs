@@ -383,14 +383,7 @@ impl TableTreeWrapper<'_, '_> {
             style.min_size.width = style_helpers::length(width);
             style.max_size.width = style_helpers::auto();
         }
-        let widths = distribute_auto_table_width(
-            available,
-            &min,
-            &max,
-            &columns,
-            &percent_extras,
-            specified.is_some(),
-        );
+        let widths = distribute_auto_table_width(available, &min, &max, &columns, &percent_extras);
         style.grid_template_columns = widths.into_iter().map(style_helpers::length).collect();
         Some(style)
     }
@@ -485,19 +478,18 @@ impl ColumnWidth {
 /// text and a short one both get the same fraction of the way from their
 /// min-content to their max-content width. Above the max guess, auto columns
 /// share what is left in proportion to their max-content width; without auto
-/// columns, fixed columns in a table with a specified width do, in
-/// proportion to their width; otherwise (also if all of these have a width of
-/// 0) percentage columns, in proportion to their percentage. `constrained`
-/// says whether the table has a specified width. In a table with fixed layout a
-/// percentage is for the content box of a cell, and `percent_extras` holds the
-/// edges that come on top of it.
+/// columns, fixed columns do, in proportion to their width; otherwise
+/// percentage columns, in proportion to their percentage. It does not matter what
+/// makes the table wider than its columns: its `width`, its `min-width`, or a
+/// percentage. In a table with fixed layout a percentage is for the content box of
+/// a cell, and `percent_extras` holds the edges that come on top of it. There,
+/// fixed columns with a width of 0 leave the space to percentage columns.
 fn distribute_auto_table_width(
     available: f32,
     min: &[f32],
     max: &[f32],
     columns: &[ColumnWidth],
     percent_extras: &[f32],
-    constrained: bool,
 ) -> Vec<f32> {
     // Percentages beyond 100% in total are cut from the last columns.
     let mut percent_left = 1.0f32;
@@ -627,6 +619,9 @@ fn distribute_auto_table_width(
                 space / count as f32
             }
         };
+        let is_fixed_layout = !percent_extras.is_empty();
+        let fixed_takes_space =
+            fixed_count > 0 && (fixed_sum > 0.0 || percent_count == 0 || !is_fixed_layout);
         (0..n)
             .map(|c| {
                 let base = if is_percent(c) { percent_of(c) } else { max[c] };
@@ -636,7 +631,7 @@ fn distribute_auto_table_width(
                     } else {
                         0.0
                     }
-                } else if constrained && (fixed_sum > 0.0 || percent_count == 0) {
+                } else if fixed_takes_space {
                     if is_fixed(c) {
                         share(max[c], fixed_sum, fixed_count)
                     } else {
@@ -712,13 +707,13 @@ pub struct TableCell {
     // kind: TableItemKind,
     pub node_id: NodeId,
     /// Index (into `TableContext::rows`) of the row the cell originates in
-    pub row: u16,
+    pub row: u32,
     /// Index of the column the cell originates in
     pub column: u16,
     /// The number of columns the cell spans
     pub colspan: u16,
     /// The number of rows the cell spans
-    rowspan: u16,
+    rowspan: u32,
     /// The cell's specified width (border-box lengths and percentages)
     pub width: ColumnWidth,
     /// Definite height in the cell's box-sizing units, before adding edges.
@@ -755,6 +750,25 @@ impl TableCell {
 /// (<https://html.spec.whatwg.org/multipage/tables.html#attr-tdth-colspan>)
 const MAX_SPAN: u16 = 1000;
 
+/// The most rows that a cell can span, unless it spans all rows left in its row group
+/// (<https://html.spec.whatwg.org/multipage/tables.html#attr-tdth-rowspan>)
+const MAX_ROWSPAN: u32 = 65534;
+
+/// The value of a `colspan`, `rowspan` or `span` attribute, as HTML parses non-negative integers
+/// (<https://html.spec.whatwg.org/multipage/common-microsyntaxes.html#rules-for-parsing-non-negative-integers>)
+fn parse_span(value: &str) -> Option<u32> {
+    let value = value.trim_ascii_start();
+    let value = value.strip_prefix('+').unwrap_or(value);
+    let end = value.find(|c: char| !c.is_ascii_digit());
+    let digits = &value[..end.unwrap_or(value.len())];
+    // Only a number that is too large is no `u32`
+    (!digits.is_empty()).then(|| digits.parse().unwrap_or(u32::MAX))
+}
+
+fn parse_colspan(value: &str) -> Option<u16> {
+    parse_span(value).map(|span| span.clamp(1, MAX_SPAN as u32) as u16)
+}
+
 /// Tracks the current column position while walking the table's cells, which skip the columns
 /// still occupied by rowspan cells from earlier rows:
 /// <https://html.spec.whatwg.org/multipage/tables.html#algorithm-for-processing-rows>
@@ -765,7 +779,7 @@ struct ColumnCursor {
     /// The total number of columns seen so far
     num_columns: u16,
     /// For each column, the number of rows it is occupied by a cell, counted from the current row
-    rowspans: Vec<u16>,
+    rowspans: Vec<u32>,
     /// The index of the first cell of the current row group
     group_start: usize,
     /// The row that a cell goes into, if there is one
@@ -799,7 +813,7 @@ impl ColumnCursor {
         self.col
     }
 
-    fn place(&mut self, colspan: u16, rowspan: u16) {
+    fn place(&mut self, colspan: u16, rowspan: u32) {
         let end = self.col.saturating_add(colspan);
         if self.rowspans.len() < end as usize {
             self.rowspans.resize(end as usize, 0);
@@ -824,8 +838,8 @@ impl ColumnCursor {
     fn end_row_group(&mut self, cells: &mut [TableCell], rows: &mut [TableRow]) {
         for cell in &mut cells[self.group_start..] {
             let rows_left = rows.len().saturating_sub(cell.row as usize).max(1);
-            cell.rowspan = cell.rowspan.min(rows_left.min(u16::MAX as usize) as u16);
-            cell.style.grid_row.end = style_helpers::span(cell.rowspan);
+            cell.rowspan = cell.rowspan.min(rows_left as u32);
+            cell.style.grid_row = grid_row(cell.row, cell.rowspan);
             if cell.rowspan == 1
                 && cell.height.is_some()
                 && let Some(row) = rows.get_mut(cell.row as usize)
@@ -845,6 +859,16 @@ fn grid_column(column: u16, colspan: u16) -> taffy::Line<taffy::GridPlacement<At
     taffy::Line {
         start: style_helpers::line(column.saturating_add(1).min(i16::MAX as u16) as i16),
         end: style_helpers::span(colspan),
+    }
+}
+
+/// The grid placement of a cell that starts in the row with the index `row`. Both ends are lines
+/// because a span has 16 bits only.
+fn grid_row(row: u32, rowspan: u32) -> taffy::Line<taffy::GridPlacement<Atom>> {
+    let line = |row: u32| taffy::GridPlacement::Line((row as i32 + 1).into());
+    taffy::Line {
+        start: line(row),
+        end: line(row + rowspan),
     }
 }
 
@@ -1015,7 +1039,7 @@ pub(crate) fn build_table_context(
     let mut captions = Vec::new();
     let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
-    let mut row = 0u16;
+    let mut row = 0u32;
     let mut cursor = ColumnCursor::default();
 
     flush_pseudos_of_parts(doc, table_root_node_id);
@@ -1445,8 +1469,7 @@ fn collect_columns(
             let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
             let span: u16 = node
                 .attr(local_name!("span"))
-                .and_then(|val| val.parse::<u16>().ok())
-                .map(|v| v.clamp(1, MAX_SPAN))
+                .and_then(parse_colspan)
                 .unwrap_or(1);
             let column: TrackSizingFunction = match style.size.width.tag() {
                 taffy::CompactLength::LENGTH_TAG => {
@@ -1550,7 +1573,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
     is_fixed: bool,
     border_collapse: BorderCollapse,
     border_spacing: taffy::Size<f32>,
-    row: &mut u16,
+    row: &mut u32,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
     captions: &mut Vec<NodeId>,
@@ -1701,14 +1724,13 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
             let stylo_style = &node.primary_styles().unwrap();
             let colspan: u16 = node
                 .attr(local_name!("colspan"))
-                .and_then(|val| val.parse::<u16>().ok())
-                .map(|v| v.clamp(1, MAX_SPAN))
+                .and_then(parse_colspan)
                 .unwrap_or(1);
             // 0 stands for all rows left in the row group (see `end_row_group`)
-            let rowspan: u16 = node
+            let rowspan: u32 = node
                 .attr(local_name!("rowspan"))
-                .and_then(|val| val.parse::<u16>().ok())
-                .map(|v| if v == 0 { u16::MAX } else { v })
+                .and_then(parse_span)
+                .map(|v| if v == 0 { u32::MAX } else { v.min(MAX_ROWSPAN) })
                 .unwrap_or(1);
             let mut style = table_taffy_style(stylo_style, wm);
             let col = cursor.next_free();
@@ -1788,10 +1810,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
             style.margin = taffy::Rect::ZERO.map(style_helpers::length);
 
             style.grid_column = grid_column(col, colspan);
-            style.grid_row = taffy::Line {
-                start: style_helpers::line(*row as i16),
-                end: style_helpers::span(1), // See `end_row_group`
-            };
+            // `end_row_group` sets the row
             // CSS 2.1 §17.5.3: a cell height is a floor on the row, not a
             // definite grid item size. Let the cell stretch to the final track.
             let height = style.size.height.maybe_resolve(None, resolve_calc_value);
@@ -2331,14 +2350,8 @@ mod tests {
         // max 400) in 300px: the 220px above the min-content widths go in
         // proportion to how much each column can grow (20 : 340), as in
         // Chromium. WebKit gave shares of the max-content widths (27.3, 272.7).
-        let widths = distribute_auto_table_width(
-            300.0,
-            &[20.0, 60.0],
-            &[40.0, 400.0],
-            &[Auto; 2],
-            &[],
-            true,
-        );
+        let widths =
+            distribute_auto_table_width(300.0, &[20.0, 60.0], &[40.0, 400.0], &[Auto; 2], &[]);
         assert_eq!(round(widths), vec![32.2, 267.8]);
     }
 
@@ -2352,21 +2365,14 @@ mod tests {
             &[30.0, 30.0, 500.0],
             &[Auto; 3],
             &[],
-            true,
         );
         assert_eq!(round(widths), vec![30.0, 30.0, 140.0]);
     }
 
     #[test]
     fn wide_tables_grow_auto_columns_in_proportion() {
-        let widths = distribute_auto_table_width(
-            400.0,
-            &[10.0, 10.0],
-            &[50.0, 150.0],
-            &[Auto; 2],
-            &[],
-            true,
-        );
+        let widths =
+            distribute_auto_table_width(400.0, &[10.0, 10.0], &[50.0, 150.0], &[Auto; 2], &[]);
         assert_eq!(round(widths), vec![100.0, 300.0]);
     }
 
@@ -2380,7 +2386,6 @@ mod tests {
             &[20.0, 20.0, 900.0],
             &[Percent(0.5), Fixed(100.0), Auto],
             &[],
-            true,
         );
         assert_eq!(round(widths), vec![200.0, 100.0, 100.0]);
     }
@@ -2393,7 +2398,6 @@ mod tests {
             &[10.0, 10.0],
             &[Percent(0.8), Percent(0.6)],
             &[],
-            true,
         );
         assert_eq!(round(widths), vec![80.0, 20.0]);
     }
@@ -2407,7 +2411,6 @@ mod tests {
             &[80.0, 80.0],
             &[Fixed(80.0), Fixed(80.0)],
             &[],
-            true,
         );
         assert_eq!(round(widths), vec![50.0, 50.0]);
     }

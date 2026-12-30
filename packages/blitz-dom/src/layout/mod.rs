@@ -1114,10 +1114,6 @@ impl LayoutMulticolContainer for LayoutPassState<'_> {
     fn get_multicol_container_style(&self, node_id: NodeId) -> Self::MulticolContainerStyle<'_> {
         self.get_core_container_style(node_id)
     }
-
-    fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
-        *self.node_from_id(node_id).unrounded_layout()
-    }
 }
 
 impl LayoutPassState<'_> {
