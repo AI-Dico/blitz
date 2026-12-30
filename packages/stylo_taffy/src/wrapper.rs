@@ -45,7 +45,23 @@ bitflags! {
         const SPAN_PERCENT_EDGES = 1 << 7;
         /// The inline context belongs to an auto-width quirks cell.
         const CELL_IMAGE_MINIMUM = 1 << 8;
+        /// Whether the node is a fieldset element
+        const IS_FIELDSET = 1 << 9;
+        /// Whether the node is the rendered legend of a fieldset
+        const IS_RENDERED_LEGEND = 1 << 10;
     }
+}
+
+/// What the rendered legend of a fieldset adds to the style of the box of its content, in pixels.
+/// See blitz-dom's `layout::legend`.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct LegendSpace {
+    /// The space at the block-start side that is needed in addition to the border
+    pub block_start: f32,
+    /// Block sizes to use instead of those of the style
+    pub height: Option<f32>,
+    pub min_height: Option<f32>,
+    pub max_height: Option<f32>,
 }
 
 /// A wrapper struct for anything that `Deref`s to a [`stylo::ComputedValues`](ComputedValues) (can be pointed to by an `&` reference, [`Arc`](std::sync::Arc),
@@ -75,15 +91,21 @@ pub struct TaffyStyloStyle<T: Deref<Target = ComputedValues>> {
     pub quirks_min_height: Option<f32>,
     /// A table-cell maximum converted to the box's own sizing units.
     pub quirks_max_height: Option<f32>,
+    /// Set while the content of a fieldset with a rendered legend is laid out
+    pub legend_space: LegendSpace,
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
-    /// The display used for contents layout, including button-input fixups.
+    /// The display used for contents layout, including button-input and fieldset fixups.
     #[inline]
     pub fn effective_display(&self) -> stylo::Display {
         let display = self.style.clone_display();
         if self.flags.contains(StyleFlags::IS_BUTTON_INPUT) {
             convert::button_input_display(display)
+        } else if self.flags.contains(StyleFlags::IS_FIELDSET) {
+            convert::fieldset_display(display)
+        } else if self.flags.contains(StyleFlags::IS_RENDERED_LEGEND) {
+            display.equivalent_block_display(false)
         } else {
             display
         }
@@ -105,6 +127,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             percent_basis: None,
             quirks_min_height: None,
             quirks_max_height: None,
+            legend_space: LegendSpace::default(),
         }
     }
 
@@ -123,6 +146,7 @@ impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
             percent_basis: None,
             quirks_min_height: None,
             quirks_max_height: None,
+            legend_space: LegendSpace::default(),
         }
     }
 
@@ -204,9 +228,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn is_block(&self) -> bool {
-        // Button inputs always establish an independent formatting context.
-        !self.flags.contains(StyleFlags::IS_BUTTON_INPUT)
-            && convert::is_block(self.effective_display())
+        // These always establish an independent formatting context.
+        let independent =
+            StyleFlags::IS_BUTTON_INPUT | StyleFlags::IS_FIELDSET | StyleFlags::IS_RENDERED_LEGEND;
+        !self.flags.intersects(independent) && convert::is_block(self.effective_display())
     }
 
     #[inline]
@@ -309,7 +334,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
                 *block = taffy::Dimension::max_content();
             }
         }
-        self.size(size)
+        let mut size = self.size(size);
+        if let Some(height) = self.legend_space.height {
+            size.height = taffy::Dimension::length(height);
+        }
+        size
     }
 
     #[inline]
@@ -321,7 +350,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
         });
         // The quirks-mode rules give the root and the body a minimum height that no
         // declaration can say, so the layout sets it here (see blitz-dom's `layout::quirks`).
-        if let Some(min_height) = self.quirks_min_height {
+        if let Some(min_height) = self.legend_space.min_height.or(self.quirks_min_height) {
             size.height = taffy::Dimension::length(min_height);
         }
         size
@@ -334,7 +363,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             width: convert::max_size(&position_styles.max_width),
             height: convert::max_size(&position_styles.max_height),
         });
-        if let Some(height) = self.quirks_max_height {
+        if let Some(height) = self.legend_space.max_height.or(self.quirks_max_height) {
             size.height = taffy::Dimension::length(height);
         }
         size
@@ -394,7 +423,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
             return taffy::Rect::ZERO.map(taffy::style_helpers::length);
         }
         let border_styles = self.style.get_border();
-        self.rect(taffy::Rect {
+        let mut border = self.rect(taffy::Rect {
             left: convert::border(
                 &border_styles.border_left_width,
                 border_styles.border_left_style,
@@ -411,7 +440,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
                 &border_styles.border_bottom_width,
                 border_styles.border_bottom_style,
             ),
-        })
+        });
+        if self.legend_space.block_start > 0.0 {
+            let width = border.top.into_raw().value() + self.legend_space.block_start;
+            border.top = taffy::LengthPercentage::length(width);
+        }
+        border
     }
 }
 
@@ -575,10 +609,25 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
-        self.oof_self_alignment(
+        let mut align = self.oof_self_alignment(
             self.style.get_position().justify_self.0,
             self.align_axis_is_inline(),
-        )
+        );
+        // A legend shrinks to fit unless it has a width, and browsers don't let it overflow the
+        // start edge.
+        if self.flags.contains(StyleFlags::IS_RENDERED_LEGEND) {
+            let align = align.get_or_insert(taffy::AlignItems::START);
+            if matches!(
+                align.keyword,
+                taffy::AlignItemsKeyword::Normal | taffy::AlignItemsKeyword::Stretch
+            ) {
+                *align = taffy::AlignItems::START;
+            }
+            if align.safety == taffy::AlignmentSafety::Default {
+                align.safety = taffy::AlignmentSafety::Safe;
+            }
+        }
+        align
     }
 
     #[inline]

@@ -370,7 +370,23 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
             }
         }
 
-        if *name == local_name!("align") {
+        // The `align` of a legend moves the legend, not its text.
+        // https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements
+        if *name == local_name!("align") && expanded_name == nsname!(html:"legend") {
+            use style::values::specified::align::{AlignFlags, SelfAlignment};
+            let flags = if value.eq_ignore_ascii_case("left") {
+                Some(AlignFlags::LEFT)
+            } else if value.eq_ignore_ascii_case("right") {
+                Some(AlignFlags::RIGHT)
+            } else if value.eq_ignore_ascii_case("center") {
+                Some(AlignFlags::CENTER)
+            } else {
+                None
+            };
+            if let Some(flags) = flags {
+                hints.push(PropertyDeclaration::JustifySelf(SelfAlignment(flags)));
+            }
+        } else if *name == local_name!("align") {
             use style::values::specified::TextAlign;
             let keyword = match value {
                 "left" => Some(StyloTextAlign::MozLeft),

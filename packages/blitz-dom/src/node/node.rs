@@ -423,9 +423,10 @@ impl Node {
     pub fn visual_location(&self) -> crate::Point<f32> {
         let location = self.final_layout().location;
         let sticky = self.sticky_offset();
+        let fixed = self.fixed_legend_offset();
         crate::Point {
-            x: location.x + sticky.x,
-            y: location.y + sticky.y,
+            x: location.x + sticky.x + fixed.x as f32,
+            y: location.y + sticky.y + fixed.y as f32,
         }
     }
 
@@ -433,9 +434,10 @@ impl Node {
     pub fn unrounded_visual_location(&self) -> crate::Point<f32> {
         let location = self.unrounded_layout().location;
         let sticky = self.sticky_offset();
+        let fixed = self.fixed_legend_offset();
         crate::Point {
-            x: location.x + sticky.x,
-            y: location.y + sticky.y,
+            x: location.x + sticky.x + fixed.x as f32,
+            y: location.y + sticky.y + fixed.y as f32,
         }
     }
 
@@ -629,12 +631,17 @@ impl Node {
         }
     }
 
-    /// The computed display, adjusted for button inputs, if the node has styles.
+    /// The computed display, adjusted for button inputs, fieldsets and rendered legends, if the
+    /// node has styles.
     pub fn display_style(&self) -> Option<StyloDisplay> {
         let display = self.primary_styles().as_ref()?.clone_display();
         Some(
             if self.element_data().is_some_and(|el| el.is_button_input()) {
                 stylo_taffy::convert::button_input_display(display)
+            } else if self.is_fieldset() {
+                stylo_taffy::convert::fieldset_display(display)
+            } else if self.is_rendered_legend() {
+                display.equivalent_block_display(false)
             } else {
                 display
             },
@@ -1396,6 +1403,11 @@ impl Node {
             if el.is_button_input() {
                 flags |= stylo_taffy::StyleFlags::IS_BUTTON_INPUT;
             }
+            if self.is_fieldset() {
+                flags |= stylo_taffy::StyleFlags::IS_FIELDSET;
+            } else if self.is_rendered_legend() {
+                flags |= stylo_taffy::StyleFlags::IS_RENDERED_LEGEND;
+            }
             if let Some(inline_layout) = el.inline_layout_data.as_deref() {
                 flags |= inline_layout.span_cb_flags;
             }
@@ -1480,9 +1492,8 @@ impl Node {
     /// The node's `display` as a [`taffy::Display`]. Returns [`taffy::Display::Block`]
     /// for nodes without computed styles (e.g. text nodes).
     pub fn taffy_display(&self) -> taffy::Display {
-        self.primary_styles()
-            .map(|style| {
-                let display = style.clone_display();
+        self.display_style()
+            .map(|display| {
                 if self.element_data().is_some_and(|el| el.is_button_input())
                     && !matches!(
                         display.inside(),
@@ -1803,10 +1814,28 @@ impl Node {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
+        // What a fieldset clips starts below its legend.
+        let is_beside_legend = self.is_scroll_container()
+            && self.legend_geometry().is_some_and(|legend| {
+                let inset = layout.border + legend.content_inset;
+                let (x, y) = (
+                    x - self.scroll_offset().x as f32,
+                    y - self.scroll_offset().y as f32,
+                );
+                x < inset.left
+                    || y < inset.top
+                    || x > size.width - inset.right
+                    || y > size.height - inset.bottom
+            });
+        let is_clipped = |id: NodeId| is_beside_legend && !self.rendered_legend_contains(id);
+
         // Positive z_index hoisted children
         if matches_hoisted_content {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
+                    if is_clipped(hoisted_child.node_id) {
+                        continue;
+                    }
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
@@ -1822,6 +1851,9 @@ impl Node {
 
         // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
+            if is_clipped(*child_id) {
+                continue;
+            }
             let Some(child) = self.tree().get(*child_id) else {
                 continue;
             };
@@ -1853,6 +1885,9 @@ impl Node {
         if matches_hoisted_content {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
+                    if is_clipped(hoisted_child.node_id) {
+                        continue;
+                    }
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
                         continue;
                     };
@@ -2048,8 +2083,7 @@ impl Node {
         {
             return false;
         }
-        self.primary_styles().is_some_and(|styles| {
-            let display = styles.clone_display();
+        self.display_style().is_some_and(|display| {
             display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
         })
     }
@@ -2315,6 +2349,15 @@ impl Node {
     }
 
     fn cssom_scroll_size(&self) -> taffy::Size<f32> {
+        let size = self.scroll_size_with_legend();
+        // The legend is no part of the scrolling area
+        match self.legend_geometry() {
+            Some(legend) => size - legend.content_inset.sum_axes(),
+            None => size,
+        }
+    }
+
+    fn scroll_size_with_legend(&self) -> taffy::Size<f32> {
         let layout = self.final_layout();
         if self.primary_styles().is_none() {
             return taffy::Size {

@@ -2,7 +2,7 @@ use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::node::SpecialElementData;
 use kurbo::{BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2};
-use peniko::{Color, Fill};
+use peniko::{BlendMode, Color, Fill};
 use smallvec::SmallVec;
 use style::{
     computed_values::border_collapse::T as BorderCollapse,
@@ -153,6 +153,41 @@ struct BorderSide {
 }
 
 impl ElementCx<'_, '_> {
+    /// Leave out the part of the border that is behind the legend of a fieldset
+    pub(crate) fn maybe_push_border_gap(
+        &self,
+        scene: &mut impl PaintScene,
+        gap: Option<taffy::Rect<f32>>,
+    ) -> bool {
+        let border_box = self.frame.border_box;
+        let width = self.frame.border_width;
+        let has_border = width.x0 + width.y0 + width.x1 + width.y1 > 0.0;
+        let gap = gap.map(|gap| {
+            let gap = gap.map(|edge| f64::from(edge) * self.scale);
+            Rect::new(gap.left, gap.top, gap.right, gap.bottom)
+        });
+        let Some(gap) = gap.filter(|gap| has_border && !gap.is_zero_area()) else {
+            return false;
+        };
+        let mut shape = border_box.union(gap).inflate(1.0, 1.0).to_path(0.1);
+        // The other direction makes it a hole
+        shape.move_to((gap.x0, gap.y0));
+        shape.line_to((gap.x0, gap.y1));
+        shape.line_to((gap.x1, gap.y1));
+        shape.line_to((gap.x1, gap.y0));
+        shape.close_path();
+        self.context.layer_manager.maybe_push_layer(
+            scene,
+            true,
+            BlendMode::default(),
+            1.0,
+            self.transform,
+            &shape,
+            None,
+            None,
+        )
+    }
+
     /// Draw all borders for a node
     pub(crate) fn draw_border(&self, scene: &mut impl PaintScene) {
         let border = self.style.get_border();

@@ -73,11 +73,17 @@ pub(crate) struct LayoutChildren {
     /// These are recorded on the container node so they can be deallocated the
     /// next time it is reconstructed.
     pub(crate) anonymous_blocks: ThinVec<NodeId>,
+    /// The rendered legend of the container. It is not in line with the other children, and ends
+    /// up before them.
+    legend: Option<NodeId>,
 }
 
 impl LayoutChildren {
     /// Append a single layout child.
     fn push(&mut self, child_id: NodeId, doc: &mut BaseDocument) {
+        if self.legend == Some(child_id) {
+            return;
+        }
         self.maybe_push_anon_block(doc);
         self.children.push(child_id);
     }
@@ -424,11 +430,15 @@ pub(crate) fn collect_layout_children(
     out: &mut LayoutChildren,
 ) -> Option<NodeId> {
     collect_layout_children_with_wrap(doc, container_node_id, out, None);
+    if let Some(legend) = out.legend {
+        out.children.retain(|id| *id != legend);
+        out.children.insert(0, legend);
+    }
     let root = &doc.nodes[container_node_id];
     (!root.flags.is_inline_root() && letter_layout(root).is_some()).then_some(container_node_id)
 }
 
-fn in_flow(node: &Node) -> bool {
+pub(super) fn in_flow(node: &Node) -> bool {
     node.primary_styles().is_none_or(|s| {
         !s.clone_position().is_absolutely_positioned() && !s.clone_float().is_floating()
     })
@@ -532,6 +542,9 @@ fn collect_layout_children_with_wrap(
     }
 
     reset_construction(&mut doc.nodes[container_node_id]);
+    if let Some(legend) = doc.update_rendered_legend(container_node_id) {
+        out.legend = Some(legend);
+    }
 
     flush_pseudo_elements(doc, container_node_id);
     // Not in flush_inline_pseudos_recursive: an embedded block may keep its

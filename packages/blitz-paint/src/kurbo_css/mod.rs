@@ -44,7 +44,7 @@ pub(crate) enum Direction {
     Anticlockwise,
 }
 
-fn add_insets(a: Insets, b: Insets) -> Insets {
+pub(crate) fn add_insets(a: Insets, b: Insets) -> Insets {
     Insets {
         x0: a.x0 + b.x0,
         y0: a.y0 + b.y0,

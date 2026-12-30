@@ -30,6 +30,7 @@ use super::stylo_data::StyloData;
 #[cfg(feature = "svg")]
 use super::svg::SvgImageData;
 use super::{Attribute, Attributes};
+use crate::layout::legend::RenderedLegend;
 use crate::layout::table::TableContext;
 use crate::mutator::is_data_url;
 use crate::node::{TextBrush, TextInputData, TextLayout};
@@ -413,6 +414,8 @@ pub enum SpecialElementData {
     Canvas(CanvasData),
     /// Pre-computed table layout data
     TableRoot(Arc<TableContext>),
+    /// The rendered legend of a \<fieldset\> element
+    Fieldset(RenderedLegend),
     /// Parley text editor (text inputs)
     TextInput(TextInputData),
     /// Checkbox checked state
@@ -436,6 +439,8 @@ impl Clone for SpecialElementData {
             Self::Image(data) => Self::Image(data.clone()),
             Self::Canvas(data) => Self::Canvas(data.clone()),
             Self::TableRoot(data) => Self::TableRoot(data.clone()),
+            // The legend is a child of the original
+            Self::Fieldset(_) => Self::None,
             Self::TextInput(data) => Self::TextInput(data.clone()),
             Self::CheckboxInput(data) => Self::CheckboxInput(*data),
             #[cfg(feature = "file-input")]
@@ -1118,6 +1123,7 @@ impl std::fmt::Debug for SpecialElementData {
             },
             SpecialElementData::Canvas(_) => f.write_str("NodeSpecificData::Canvas"),
             SpecialElementData::TableRoot(_) => f.write_str("NodeSpecificData::TableRoot"),
+            SpecialElementData::Fieldset(_) => f.write_str("NodeSpecificData::Fieldset"),
             SpecialElementData::TextInput(_) => f.write_str("NodeSpecificData::TextInput"),
             SpecialElementData::CheckboxInput(_) => f.write_str("NodeSpecificData::CheckboxInput"),
             #[cfg(feature = "file-input")]

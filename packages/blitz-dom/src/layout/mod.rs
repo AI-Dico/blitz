@@ -35,6 +35,7 @@ use taffy::{
 pub(crate) mod construct;
 pub(crate) mod damage;
 pub(crate) mod inline;
+pub(crate) mod legend;
 pub(crate) mod list;
 pub(crate) mod multicol;
 pub(crate) mod paint_tree;
@@ -135,6 +136,8 @@ pub struct LayoutPassState<'doc> {
     quirks_basis: Option<f32>,
     used_quirks_basis: bool,
     quirks_limits: Option<(DomNodeId, Option<f32>, Option<f32>)>,
+    /// The innermost fieldset with a rendered legend being laid out (see `layout::legend`)
+    fieldset_pass: Option<legend::FieldsetPass>,
 }
 
 impl<'doc> LayoutPassState<'doc> {
@@ -183,6 +186,7 @@ impl<'doc> LayoutPassState<'doc> {
             quirks_basis: None,
             used_quirks_basis: false,
             quirks_limits: None,
+            fieldset_pass: None,
         }
     }
 }
@@ -369,6 +373,9 @@ impl LayoutPassState<'_> {
         inputs: taffy::tree::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
+        if let Some(legend) = self.legend_to_lay_out(dom_node_id(node_id)) {
+            return self.compute_fieldset_layout(node_id, legend, inputs);
+        }
         let last_baseline = if inputs.requested_baselines.last() {
             self.last_baseline_source(node_id)
         } else {
@@ -397,7 +404,7 @@ impl LayoutPassState<'_> {
     /// block-level flex or grid container counts with its first baseline.
     fn last_baseline_source(&self, node_id: NodeId) -> LastBaseline {
         let node = &self.nodes[dom_node_id(node_id)];
-        let Some(display) = node.primary_styles().map(|style| style.clone_display()) else {
+        let Some(display) = node.display_style() else {
             return LastBaseline::Last;
         };
         if display.outside() != DisplayOutside::Block {
@@ -866,7 +873,8 @@ impl TraversePartialTree for LayoutPassState<'_> {
     fn child_ids(&self, node_id: NodeId) -> Self::ChildIter<'_> {
         let layout_children = self.node_from_id(node_id).layout_children.borrow(); //.unwrap().as_ref();
         RefCellChildIter::new(Ref::map(layout_children, |children| {
-            children.as_ref().map(|c| c.as_slice()).unwrap_or(&[])
+            let children = children.as_ref().map(|c| c.as_slice()).unwrap_or(&[]);
+            self.part_of_children(dom_node_id(node_id), children)
         }))
     }
 
@@ -875,18 +883,14 @@ impl TraversePartialTree for LayoutPassState<'_> {
             .layout_children
             .borrow()
             .as_ref()
-            .map(|c| c.len())
+            .map(|c| self.part_of_children(dom_node_id(node_id), c).len())
             .unwrap_or(0)
     }
 
     fn get_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
-        taffy_node_id(
-            self.node_from_id(node_id)
-                .layout_children
-                .borrow()
-                .as_ref()
-                .unwrap()[index],
-        )
+        let children = self.node_from_id(node_id).layout_children.borrow();
+        let children = children.as_ref().unwrap();
+        taffy_node_id(self.part_of_children(dom_node_id(node_id), children)[index])
     }
 }
 impl TraverseTree for LayoutPassState<'_> {}
@@ -908,6 +912,7 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
             self.apply_quirks_floor(dom_id, &mut style);
+            style.legend_space = self.legend_space(dom_id);
             style
         }
         #[cfg(not(feature = "writing-mode"))]
@@ -915,6 +920,7 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             let dom_id = dom_node_id(node_id);
             let mut style = self.node_from_id(node_id).layout_style();
             self.apply_quirks_floor(dom_id, &mut style);
+            style.legend_space = self.legend_space(dom_id);
             style
         }
     }
@@ -1144,6 +1150,7 @@ impl LayoutPassState<'_> {
                 self.nodes[*id]
                     .primary_styles()
                     .is_some_and(|styles| styles.get_column().column_span == ColumnSpan::All)
+                    && node.rendered_legend() != Some(*id)
             })
     }
 }

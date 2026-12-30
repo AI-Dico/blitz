@@ -15,7 +15,7 @@ use crate::blend::convert_blend_mode;
 use crate::color::{Color, ToColorColor};
 use crate::debug_overlay::render_debug_overlay;
 use crate::filters::convert_filters;
-use crate::kurbo_css::NonUniformRoundedRectRadii;
+use crate::kurbo_css::{NonUniformRoundedRectRadii, add_insets};
 use crate::layers::LayerManager;
 use crate::sizing::compute_object_fit;
 use crate::text::{DrawTextContext, TextPaintOptions};
@@ -47,6 +47,7 @@ use kurbo::{self, Affine, Insets, Point, Rect, Shape, Size, Stroke, Vec2};
 use peniko::{self, BlendMode, Fill, ImageData, ImageSampler};
 use style::computed_values::direction::T as Direction;
 use style::computed_values::isolation::T as Isolation;
+use style::computed_values::position::T as Position;
 use style::values::generics::color::GenericColor;
 use taffy::Layout;
 
@@ -641,6 +642,31 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let mut cx = self.element_cx(node, *node.final_layout(), transform, custom_widget_scene);
 
+        // The border and the background of a fieldset start at the middle of its legend, and only
+        // its content is clipped.
+        let legend = node.legend_geometry();
+        let snap = |inset: taffy::Rect<f32>| {
+            insets_from_taffy_rect(inset.map(|v| (f64::from(v) * self.scale).round()))
+        };
+        let mut own_box = legend.map(|legend| {
+            let frame = &cx.frame;
+            CssBox::new(
+                frame.border_box - snap(legend.border_inset),
+                frame.border_width,
+                frame.padding_width,
+                frame.border_radii,
+            )
+        });
+        let content_box = legend.map(|legend| {
+            let frame = &cx.frame;
+            CssBox::new(
+                frame.border_box,
+                add_insets(frame.border_width, snap(legend.content_inset)),
+                frame.padding_width,
+                frame.border_radii,
+            )
+        });
+
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
         // scrolled out of view is culled rather than drawn and clipped away. The box used
@@ -649,7 +675,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             let clip_box = if is_text_input {
                 cx.frame.text_input_clip_shape()
             } else {
-                overflow_clip_shape(&cx.frame, clipped_axes)
+                overflow_clip_shape(content_box.as_ref().unwrap_or(&cx.frame), clipped_axes)
             };
             clip_rect.intersect(screen_transform.transform_rect_bbox(clip_box.bounding_box()))
         } else {
@@ -705,7 +731,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         cx.draw_outline(scene);
         if paints_own_box {
+            cx.swap_frame(&mut own_box);
             cx.draw_outset_box_shadow(scene);
+            cx.swap_frame(&mut own_box);
         }
 
         // clip-path clip ayer
@@ -769,13 +797,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             {
                                 cx.draw_sticky_row_background(scene, border_box);
                             }
+                            cx.swap_frame(&mut own_box);
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
+                            cx.swap_frame(&mut own_box);
                         }
                         cx.draw_table_row_backgrounds(scene);
                         cx.draw_table_borders(scene);
                         if paints_own_box {
+                            cx.swap_frame(&mut own_box);
+                            let gap = legend.map(|legend| legend.gap);
+                            let gap_layer = cx.maybe_push_border_gap(scene, gap);
                             cx.draw_border(scene);
+                            self.layer_manager.maybe_pop_layer(scene, gap_layer);
+                            cx.swap_frame(&mut own_box);
                         }
                         cx.stroke_devtools(scene);
 
@@ -783,8 +818,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         let clip = if is_text_input {
                             &cx.frame.text_input_clip_shape()
                         } else {
-                            &overflow_clip_shape(&cx.frame, clipped_axes)
+                            &overflow_clip_shape(
+                                content_box.as_ref().unwrap_or(&cx.frame),
+                                clipped_axes,
+                            )
                         };
+                        let legend_is_unclipped = should_clip && legend.is_some();
+                        let legend_transform = self.scrolled_transform(node, cx.transform);
+                        if legend_is_unclipped {
+                            cx.fieldset_part = Some(FieldsetPart::Legend);
+                            cx.draw_children(scene, legend_transform, clip_rect);
+                            cx.fieldset_part = Some(FieldsetPart::Content);
+                        }
 
                         // Clip layer if box requires clipping. Opacity set to 1.0
                         self.layer_manager.maybe_with_layer(
@@ -814,6 +859,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                 cx.draw_children(scene, cx.transform, child_clip_rect);
                             },
                         );
+                        if legend_is_unclipped {
+                            cx.fieldset_part = Some(FieldsetPart::PositionedInLegend);
+                            cx.draw_children(scene, legend_transform, clip_rect);
+                        }
 
                         // Overlay scrollbars, drawn unscrolled above the
                         // clipped content.
@@ -905,6 +954,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             devtools: self.dom.devtools(),
             custom_widget_scene,
             text_overflow_cuts: OnceCell::new(),
+            fieldset_part: None,
         }
     }
 }
@@ -961,6 +1011,16 @@ struct ElementCx<'dom, 'a> {
     custom_widget_scene: Option<&'a Scene>,
     /// See [`ElementCx::text_overflow_cuts`].
     text_overflow_cuts: OnceCell<Vec<(usize, TextOverflowCut)>>,
+    /// Restricts the children to paint to one part of a fieldset
+    fieldset_part: Option<FieldsetPart>,
+}
+
+/// The parts of a fieldset that clips its content, but not its legend, in painting order
+#[derive(Clone, Copy, PartialEq)]
+enum FieldsetPart {
+    Legend,
+    Content,
+    PositionedInLegend,
 }
 
 /// Converts parley BoundingBox into peniko Rect
@@ -969,6 +1029,12 @@ fn convert_rect(rect: &parley::BoundingBox) -> kurbo::Rect {
 }
 
 impl ElementCx<'_, '_> {
+    fn swap_frame(&mut self, frame: &mut Option<CssBox>) {
+        if let Some(frame) = frame {
+            std::mem::swap(&mut self.frame, frame);
+        }
+    }
+
     /// Paint overlay scrollbar thumbs for scroll containers: `overflow:
     /// scroll`, or `auto` when the content overflows (never `hidden`/`clip`,
     /// which scroll only programmatically). Thumbs appear on scroll and fade
@@ -1232,6 +1298,19 @@ impl ElementCx<'_, '_> {
     /// Follow the layout edges skipped by lifting and z-index hoisting, including
     /// the edge into the painter itself. Ordinary children take just one step.
     fn hides_paint_child(&self, mut child: NodeId) -> bool {
+        if let Some(part) = self.fieldset_part {
+            let node = &self.node.tree()[child];
+            let child_part = if !self.node.rendered_legend_contains(child) {
+                FieldsetPart::Content
+            } else if node.position() == Position::Static || node.z_index() < 0 {
+                FieldsetPart::Legend
+            } else {
+                FieldsetPart::PositionedInLegend
+            };
+            if child_part != part {
+                return true;
+            }
+        }
         let tree = self.node.tree();
         while let Some(id) = tree[child].layout_parent.get() {
             let parent = &tree[id];

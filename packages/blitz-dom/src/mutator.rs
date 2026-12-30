@@ -1591,6 +1591,7 @@ impl<'doc> DocumentMutator<'doc> {
                     self.recompute_is_animating = true;
                 }
                 SpecialElementData::TableRoot(_) => {}
+                SpecialElementData::Fieldset(_) => {}
                 SpecialElementData::TextInput(_) => {}
                 SpecialElementData::CheckboxInput(_) => {}
                 #[cfg(feature = "file-input")]

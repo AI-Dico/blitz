@@ -202,6 +202,18 @@ pub fn button_input_display(input: stylo::Display) -> stylo::Display {
     }
 }
 
+/// A fieldset is a flex container, a grid container or a block container that establishes a block
+/// formatting context. <https://html.spec.whatwg.org/multipage/rendering.html#the-fieldset-and-legend-elements>
+#[inline]
+pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
+    match input.inside() {
+        stylo::DisplayInside::Flex
+        | stylo::DisplayInside::Grid
+        | stylo::DisplayInside::GridLanes => input,
+        _ => button_input_display(input),
+    }
+}
+
 #[inline]
 pub fn is_block(input: stylo::Display) -> bool {
     self::display(input) == taffy::Display::Block

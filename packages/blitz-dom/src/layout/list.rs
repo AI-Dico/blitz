@@ -54,6 +54,7 @@ fn node_list_item_child(
     if !node
         .primary_styles()
         .is_some_and(|style| style.get_box().display.is_list_item())
+        || node.is_fieldset()
     {
         return None;
     }
