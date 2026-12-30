@@ -74,8 +74,17 @@ const WIDTHS: &[(&str, f32)] = &[
         "width:10px;min-width:stretch;padding:0 5px;margin:0 10px",
         60.0,
     ),
-    // Not supported: as if it was not there
-    ("width:10px;min-width:fit-content(70px)", 10.0),
+    ("width:10px;min-width:fit-content(70px)", 70.0),
+    ("width:10px;min-width:fit-content(75%)", 60.0),
+    ("width:10px;min-width:fit-content(calc(50% + 25px))", 65.0),
+    ("width:300px;max-width:fit-content(70px)", 70.0),
+    ("width:300px;max-width:fit-content(10px)", 50.0),
+    ("width:300px;max-width:fit-content(500px)", 100.0),
+    // The argument is the width of the margin box
+    (
+        "width:300px;max-width:fit-content(75px);padding:0 5px;margin:0 2px",
+        71.0,
+    ),
 ];
 
 #[test]
@@ -141,6 +150,12 @@ fn width_limits_of_tables() {
             ("width:300px;min-width:max-content;max-width:20px", 100.0),
             ("width:10px;min-width:70px;max-width:min-content", 70.0),
             ("width:10px;min-width:max-content;border:5px solid", 110.0),
+            ("width:10px;min-width:fit-content(70px)", 70.0),
+            ("width:300px;max-width:fit-content(75%)", 60.0),
+            (
+                "width:300px;max-width:fit-content(calc(75% + 5px));margin:0 2px",
+                61.0,
+            ),
             (
                 "width:10px;min-width:max-content;border:5px solid;box-sizing:content-box",
                 110.0,
@@ -706,6 +721,7 @@ fn nested_limits_take_polynomial_time() {
         "float:left;min-width:stretch;max-width:max-content",
         "display:inline-block;width:10px;min-width:max-content;height:0;min-height:max-content",
         "display:inline-block;width:10px;min-width:stretch;min-height:stretch",
+        "display:inline-block;width:10px;min-width:fit-content(50%)",
         "position:absolute;width:10px;min-width:max-content;height:0;min-height:max-content",
         "overflow:hidden;min-height:stretch;height:0;max-width:max-content",
         "overflow:hidden;width:10px;min-width:min-content;height:0;min-height:max-content",
@@ -738,37 +754,4 @@ fn nested_limits_take_polynomial_time() {
         "tables: {:?}",
         start.elapsed()
     );
-}
-
-/// Not done yet: the size of flex and grid items is as if the keywords were not there
-#[test]
-fn flex_and_grid_items_ignore_the_keywords() {
-    for outer in [
-        "display:flex",
-        "display:flex;flex-direction:column",
-        "display:grid",
-        "display:flex;height:70px;align-items:start",
-        "display:grid;height:70px;align-items:start",
-    ] {
-        for (css, plain) in [
-            ("width:10px;min-width:max-content", "width:10px"),
-            ("height:0;min-height:max-content", "height:0"),
-            ("width:300px;max-width:min-content", "width:300px"),
-            ("min-width:min-content;max-width:30px", "max-width:30px"),
-            ("height:90px;max-height:stretch", "height:90px"),
-            ("min-height:stretch", ""),
-        ] {
-            let table = r#"<tr><td class="words"> </td></tr>"#;
-            for (tag, content) in [("div", r#"<div class="words"> </div>"#), ("table", table)] {
-                let rect = |css: &str| {
-                    let other = r#"<div class="block"></div>"#;
-                    let html = format!(
-                        r#"<div style="{outer};width:80px"><{tag} id="t" style="{css}">{content}</{tag}>{other}</div>"#
-                    );
-                    page(&html).layout_rect("#t")
-                };
-                assert_eq!(rect(css), rect(plain), "{tag} in {outer}: {css}");
-            }
-        }
-    }
 }

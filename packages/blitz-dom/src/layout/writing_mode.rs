@@ -27,8 +27,9 @@ use crate::node::Node;
 use stylo_taffy::WritingMode;
 use stylo_taffy::WritingModeExt;
 use taffy::{
-    AvailableSpace, AxisStaticEdge, AxisStaticPosition, CoreStyle, Layout, LayoutInput,
-    LayoutOutput, NodeId, Point, ResolveOrZero, RoundTree, RunMode, Size, TraversePartialTree,
+    AvailableSpace, AxisStaticEdge, AxisStaticPosition, CoreStyle, KeywordLimits, Layout,
+    LayoutInput, LayoutOutput, MaybeMath, NodeId, Point, ResolveOrZero, RoundTree, RunMode, Size,
+    SizingMode, TraversePartialTree,
 };
 
 impl BaseDocument {
@@ -211,6 +212,30 @@ impl LayoutPassState<'_> {
                 let min_content = measure(self, AvailableSpace::MinContent);
                 inputs.known_dimensions.width = Some(available.min(max_content).max(min_content));
                 inputs.known_dimensions_are_definite.width = true;
+            }
+        }
+
+        // A block container has applied the limits to the block size that is left out above
+        if inputs.sizing_mode == SizingMode::KeywordLimited {
+            let style = self.nodes[dom_node_id(node_id)].layout_style();
+            let margin = style
+                .margin()
+                .resolve_or_zero(inputs.parent_size.height, resolve_calc_value);
+            let limits = KeywordLimits::new(&style, inputs.parent_size, resolve_calc_value);
+            drop(style);
+            let stretch_size = inputs
+                .parent_size
+                .maybe_sub(margin.sum_axes())
+                .maybe_max(Size::ZERO);
+            let fit_space = inputs.available_space.width;
+            if let Some(limits) = limits {
+                limits.apply(
+                    self,
+                    &mut inputs,
+                    fit_space,
+                    stretch_size,
+                    |state, inputs| state.compute_child_layout_in_current_wm(node_id, inputs, None),
+                );
             }
         }
 

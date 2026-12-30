@@ -69,8 +69,7 @@ impl TableTreeWrapper<'_, '_> {
     /// not its min-content width, so a nested table of fixed-width cells still
     /// shrinks to fit its container.
     ///
-    /// Sizing keywords in `min-width` and `max-width` are for the columns' widths as well. For flex
-    /// and grid items they are not supported.
+    /// Sizing keywords in `min-width` and `max-width` are for the columns' widths as well.
     ///
     /// A fixed-layout table is at least as wide as the columns that have a width. Its spare
     /// width goes to the others or, if there are none, to all (CSS 2.1 17.5.2.1). Its cells are
@@ -81,7 +80,6 @@ impl TableTreeWrapper<'_, '_> {
     /// other than auto and lengths.
     pub(crate) fn auto_layout_style(
         &mut self,
-        id: taffy::NodeId,
         inputs: taffy::LayoutInput,
     ) -> Option<taffy::Style<Atom>> {
         if self.ctx.cells.is_empty() {
@@ -90,8 +88,7 @@ impl TableTreeWrapper<'_, '_> {
         let style = &self.ctx.style;
         let (min_style, max_style) = (style.min_size.width, style.max_size.width);
         let has_keyword_limits = inputs.known_dimensions.width.is_none()
-            && (min_style.is_sizing_keyword() || max_style.is_sizing_keyword())
-            && !self.is_flex_or_grid_item(id);
+            && (min_style.is_sizing_keyword() || max_style.is_sizing_keyword());
         // During intrinsic sizing (min- or max-content), a table without a
         // specified length is as wide as its columns' min- or max-content
         // widths in the table algorithm. Taffy's would differ: a column with a
@@ -317,6 +314,13 @@ impl TableTreeWrapper<'_, '_> {
             max.iter().sum()
         };
         if has_keyword_limits {
+            let margin = self
+                .ctx
+                .style
+                .margin
+                .resolve_or_zero(parent_width, resolve_calc_value)
+                .horizontal_axis_sum();
+            let fitted = |width: f32| (width - extras - gaps).min(content_max).max(sum_min);
             let keyword_width = |limit: taffy::Dimension| {
                 let width = match (limit.tag(), inputs.available_space.width) {
                     (taffy::CompactLength::MIN_CONTENT_TAG, _) => sum_min,
@@ -324,10 +328,16 @@ impl TableTreeWrapper<'_, '_> {
                     (taffy::CompactLength::FIT_CONTENT_KEYWORD_TAG, space) => match space {
                         taffy::AvailableSpace::MinContent => sum_min,
                         taffy::AvailableSpace::MaxContent => content_max,
-                        taffy::AvailableSpace::Definite(width) => {
-                            (width - extras - gaps).min(content_max).max(sum_min)
-                        }
+                        taffy::AvailableSpace::Definite(width) => fitted(width),
                     },
+                    // The argument is a margin-box width
+                    (taffy::CompactLength::FIT_CONTENT_PX_TAG, _) => fitted(limit.value() - margin),
+                    (taffy::CompactLength::FIT_CONTENT_PERCENT_TAG, _) => {
+                        fitted(parent_width? * limit.value() - margin)
+                    }
+                    _ if limit.is_fit_content_calc() => {
+                        fitted(resolve_calc_value(limit.calc_value(), parent_width?) - margin)
+                    }
                     // Without a parent's width, this is for the parent's own content-based width
                     (taffy::CompactLength::STRETCH_TAG, taffy::AvailableSpace::Definite(width))
                         if parent_width.is_some() =>
@@ -1878,7 +1888,7 @@ impl TableTreeWrapper<'_, '_> {
             inputs.known_dimensions.width = Some(self.layout_grid(id, measure).size.width);
             self.style_override = None;
         }
-        self.style_override = self.auto_layout_style(id, inputs);
+        self.style_override = self.auto_layout_style(inputs);
         if inputs.known_dimensions.width.is_some() {
             // It may be more than `max-width`, to make room for the columns and captions
             let ctx = &self.ctx;
@@ -1897,8 +1907,8 @@ impl TableTreeWrapper<'_, '_> {
         compute_grid_layout(self, id, inputs)
     }
 
-    /// Replace the sizing keywords in `min-height` and `max-height`. They are not supported for flex
-    /// and grid items, nor `stretch` for tables with captions.
+    /// Replace the sizing keywords in `min-height` and `max-height`, which flex and grid containers apply
+    /// to their items. `stretch` is not supported for tables with captions.
     fn resolve_height_keywords(&mut self, id: taffy::NodeId, inputs: LayoutInput) {
         let style = self.style_override.as_ref().unwrap_or(&self.ctx.style);
         let limits =

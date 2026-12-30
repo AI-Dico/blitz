@@ -101,6 +101,18 @@ pub fn length_percentage(val: &stylo::LengthPercentage) -> taffy::LengthPercenta
     }
 }
 
+fn fit_content(val: &stylo::LengthPercentage) -> taffy::Dimension {
+    match val.unpack() {
+        stylo::UnpackedLengthPercentage::Length(len) => taffy::Dimension::fit_content_px(len.px()),
+        stylo::UnpackedLengthPercentage::Percentage(percentage) => {
+            taffy::Dimension::fit_content_percent(percentage.0)
+        }
+        stylo::UnpackedLengthPercentage::Calc(calc_ptr) => taffy::Dimension::fit_content_calc(
+            CalcHandle::from_ptr(calc_ptr as *const stylo::CalcLengthPercentage as *const ()),
+        ),
+    }
+}
+
 #[inline]
 pub fn dimension(val: &stylo::Size) -> taffy::Dimension {
     match val {
@@ -110,17 +122,7 @@ pub fn dimension(val: &stylo::Size) -> taffy::Dimension {
         stylo::Size::MaxContent => taffy::Dimension::max_content(),
         stylo::Size::MinContent => taffy::Dimension::min_content(),
         stylo::Size::FitContent => taffy::Dimension::fit_content(),
-        stylo::Size::FitContentFunction(val) => match val.0.unpack() {
-            stylo::UnpackedLengthPercentage::Length(len) => {
-                taffy::Dimension::fit_content_px(len.px())
-            }
-            stylo::UnpackedLengthPercentage::Percentage(percentage) => {
-                taffy::Dimension::fit_content_percent(percentage.0)
-            }
-            stylo::UnpackedLengthPercentage::Calc(calc_ptr) => taffy::Dimension::fit_content_calc(
-                CalcHandle::from_ptr(calc_ptr as *const stylo::CalcLengthPercentage as *const ()),
-            ),
-        },
+        stylo::Size::FitContentFunction(val) => fit_content(&val.0),
 
         stylo::Size::Stretch => taffy::Dimension::stretch(),
         stylo::Size::WebkitFillAvailable => taffy::Dimension::stretch(),
@@ -133,11 +135,7 @@ pub fn dimension(val: &stylo::Size) -> taffy::Dimension {
 
 #[inline]
 pub fn min_size(val: &stylo::Size) -> taffy::Dimension {
-    match val {
-        // Taffy does not support a limit in `fit-content()` for min/max size properties
-        stylo::Size::FitContentFunction(_) => taffy::Dimension::AUTO,
-        val => self::dimension(val),
-    }
+    self::dimension(val)
 }
 
 #[inline]
@@ -149,8 +147,7 @@ pub fn max_size(val: &stylo::MaxSize) -> taffy::Dimension {
         stylo::MaxSize::MaxContent => taffy::Dimension::max_content(),
         stylo::MaxSize::MinContent => taffy::Dimension::min_content(),
         stylo::MaxSize::FitContent => taffy::Dimension::fit_content(),
-        // Taffy does not support a limit in `fit-content()` for min/max size properties
-        stylo::MaxSize::FitContentFunction(_) => taffy::Dimension::AUTO,
+        stylo::MaxSize::FitContentFunction(val) => fit_content(&val.0),
         stylo::MaxSize::Stretch => taffy::Dimension::stretch(),
         stylo::MaxSize::WebkitFillAvailable => taffy::Dimension::stretch(),
 
