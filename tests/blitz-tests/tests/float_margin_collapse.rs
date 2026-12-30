@@ -310,3 +310,85 @@ fn looking_for_a_baseline_leaves_the_height_alone() {
     let harness = Harness::from_html(&format!(r#"<body style="line-height: 0">{content}"#));
     assert_eq!(harness.layout_rect("#a").height, 1.0);
 }
+
+/// A formatting context after a float settles where its parent and that float are. Floats before the
+/// parent stay.
+#[test]
+fn floats_before_a_moved_block_stay() {
+    let positions_of = |outer: &str, rest: &str| {
+        let content = format!(
+            r#"{outer}<div><div class="r" id="b" style="height: 100px"></div>
+            <div style="overflow: hidden; margin-top: 20px; height: 10px"></div></div>{rest}"#
+        );
+        positions(&content, ["#b", "#after", "#right"])
+    };
+    let left = r#"<div class="l"></div>"#;
+    let clear =
+        r#"<div id="after" style="clear: left"></div><div id="right" style="clear: right"></div>"#;
+    let cases = [
+        (left, clear, [20.0, 70.0, 120.0], 120.0),
+        (
+            left,
+            r#"<i></i><i id="after"></i><i></i><i></i><i id="right"></i>"#,
+            [20.0, 50.0, 90.0],
+            120.0,
+        ),
+        (
+            r#"<div class="r"></div>"#,
+            clear,
+            [20.0, 30.0, 120.0],
+            120.0,
+        ),
+        (
+            r#"<div class="l" style="height: 10px"></div>"#,
+            clear,
+            [20.0, 30.0, 120.0],
+            120.0,
+        ),
+        (
+            r#"<div class="l" style="height: 0"></div>"#,
+            clear,
+            [20.0, 30.0, 120.0],
+            120.0,
+        ),
+        (
+            left,
+            r#"<div class="l" id="after" style="width: 90px"></div><div class="r" id="right"></div>"#,
+            [20.0, 70.0, 120.0],
+            190.0,
+        ),
+    ];
+    for (index, (outer, rest, wanted, height)) in cases.into_iter().enumerate() {
+        assert_eq!(positions_of(outer, rest), (wanted, height), "{index}");
+    }
+}
+
+/// The last line of a box is where its layout beside the floats has put it
+#[test]
+fn last_baseline_below_an_earlier_float() {
+    for last in ["", r#"<div style="height: 1px"></div>"#, "<p></p><p></p>"] {
+        let content = format!(
+            r#"<div style="display: inline-block; width: 100px"><div class="l"></div>
+            <div><div style="display: flow-root; clear: left"><i></i></div></div>{last}</div><i id="next"
+            style="height: 0"></i>"#
+        );
+        assert_eq!(positions(&content, ["#next"]).0, [90.0], "{last}");
+    }
+}
+
+#[test]
+fn last_baselines_of_nested_blocks_take_linear_time() {
+    // Every level ends without a line, so the last line is looked for in each of them
+    let depth = 40;
+    let content = format!(
+        r#"<div style="display: inline-block; width: 100px"><div class="l"></div>{}<i></i>{}</div>"#,
+        "<div>".repeat(depth),
+        "<p></p></div>".repeat(depth)
+    );
+    let empty = content.replace("<i></i>", "");
+    let start = std::time::Instant::now();
+    for content in [content, empty] {
+        positions(&content, []);
+    }
+    assert!(start.elapsed().as_secs() < 20);
+}

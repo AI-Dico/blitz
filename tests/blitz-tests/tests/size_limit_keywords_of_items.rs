@@ -574,6 +574,84 @@ fn changes_match_a_fresh_document() {
 }
 
 /// Laying each level out twice for each level around it would take forever
+/// A percentage resolves against the height that an item has anyway, also if its content is as high
+#[test]
+fn content_as_high_as_the_item_leaves_the_height_definite() {
+    let item = |style: &str, size: &str| {
+        format!(
+            "<div style='width:50px;min-height:min-content;{style}'><p size='50 {size}' \
+             style='margin:0;height:50%'></p><div style='height:100px'></div></div>"
+        )
+    };
+    for (container, style, size) in [
+        ("display:flex;height:100px", "", "50"),
+        ("display:flex;height:100px", "height:stretch", "50"),
+        ("display:flex;height:150px", "", "75"),
+        ("display:flex;align-items:start", "height:100px", "50"),
+        ("display:grid", "height:100px", "50"),
+        ("display:block", "height:100px", "50"),
+        ("display:block", "height:80px", "40"),
+    ] {
+        check(&[&format!(
+            "<div style='{container}'>{}</div>",
+            item(style, size)
+        )]);
+    }
+}
+
+/// The height of the content is that at the limited width
+#[test]
+fn keyword_heights_of_grid_items_with_limited_widths() {
+    for height in ["max-content", "min-content", "fit-content"] {
+        for (style, size) in [
+            ("width:100px;max-width:min-content", "50 20"),
+            ("width:20px;min-width:max-content", "100 10"),
+            ("width:100px;max-width:min-content;aspect-ratio:1", "50 50"),
+            ("width:20px;min-width:max-content;aspect-ratio:1", "100 100"),
+        ] {
+            for container in ["display:grid;grid:100px/200px", "display:block"] {
+                check(&[&format!(
+                    "<div style='{container}'><div class=words size='{size}' \
+                     style='height:{height};{style}'></div></div>"
+                )]);
+            }
+        }
+    }
+}
+
+#[test]
+fn baselines_of_grid_items_with_limits() {
+    for (first, second, tops) in [
+        (
+            "height:60px;min-width:max-content",
+            "height:20px",
+            [0.0, 40.0],
+        ),
+        (
+            "height:60px;max-width:min-content",
+            "height:20px;min-width:min-content",
+            [0.0, 40.0],
+        ),
+        (
+            "height:20px;min-height:30px;max-width:max-content",
+            "height:60px",
+            [30.0, 0.0],
+        ),
+        (
+            "height:60px;max-height:50px;max-width:stretch",
+            "height:20px",
+            [0.0, 30.0],
+        ),
+    ] {
+        let harness = page(&format!(
+            "<div style='display:grid;grid:100px/100px 100px;align-items:baseline'>\
+             <div id=a style='width:30px;{first}'></div><div id=b style='width:30px;{second}'></div></div>"
+        ));
+        let y = ["#a", "#b"].map(|selector| harness.layout_rect(selector).y);
+        assert_eq!(y, tops, "{first}, {second}");
+    }
+}
+
 #[test]
 fn nested_items_take_polynomial_time() {
     let mut slowest = (std::time::Duration::ZERO, String::new());

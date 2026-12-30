@@ -231,3 +231,25 @@ fn many_floats_that_move_on() {
     assert_eq!(positions.last().unwrap().1, (20 * count) as f32 - 10.0);
     assert!(start.elapsed().as_secs() < 60);
 }
+
+/// The line is laid out again below each of the floats above it. That must not visit all of the text
+/// after the line every time.
+#[test]
+fn a_line_that_passes_many_floats_looks_ahead_a_little() {
+    let count = 3000;
+    let above = r#"<b style="clear: left; width: 60px"></b>"#.repeat(count);
+    let rest = "<i></i> ".repeat(count);
+    let time = |line: &str| {
+        let start = std::time::Instant::now();
+        let content = format!("{above}{line}{rest}");
+        let y = positions(&content, ["#a"]);
+        assert_eq!(y, [(10 * count) as f32], "{line}");
+        start.elapsed()
+    };
+    let plain = time(r#"<i id="a" style="width: 90px"></i> "#);
+    let with_float = time(r#"<i id="a" style="width: 90px"></i><b style="width: 40px"></b> "#);
+    assert!(
+        with_float < 3 * plain,
+        "{with_float:?}, {plain:?} without a float"
+    );
+}

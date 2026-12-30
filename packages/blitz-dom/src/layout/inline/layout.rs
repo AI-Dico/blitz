@@ -1312,8 +1312,10 @@ impl LayoutPassState<'_> {
             let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
             let mut has_active_floats = line_slot.segment_id.is_some();
             let mut pending_floats: Vec<PendingFloat> = Vec::new();
-            // The number of floats before the current position
+            // The number of floats before the current position, and how far the content reaches before the
+            // last ones that have been met in the current line
             let mut met_floats = 0;
+            let mut met_advance = 0.0f32;
             let state = breaker.state_mut();
             state.set_layout_max_advance(max_advance);
             set_line_slot(state, &line_slot, scale, slack);
@@ -1337,15 +1339,18 @@ impl LayoutPassState<'_> {
                     YieldData::LineBreak(line_break_data) => {
                         // The line can end at an opportunity before a float that has been met, which the
                         // breaker then yields again. Look ahead for the first float to come, in
-                        // a line without a limit so that nothing wraps before a repeated one.
+                        // a line that is long enough so that nothing wraps before a repeated one.
+                        // It has a limit because the line may have to be laid out many times.
                         let has_placed_float = (line_start.as_ref())
                             .is_some_and(|start| start.before_floats.is_some());
                         let mut next_float = met_floats;
                         if (has_placed_float || !pending_floats.is_empty()) && !breaker.is_done() {
                             let next_line_state = breaker.state().clone();
                             let state = breaker.state_mut();
-                            state.set_layout_max_advance(f32::INFINITY);
-                            state.set_line_max_advance(f32::INFINITY);
+                            let look_ahead =
+                                2.0 * met_advance + max_advance.max(0.0) + 1000.0 * scale;
+                            state.set_layout_max_advance(look_ahead);
+                            state.set_line_max_advance(look_ahead);
                             if let Some(YieldData::FloatedBox(next)) = breaker.break_next() {
                                 next_float = next.index;
                             }
@@ -1449,6 +1454,7 @@ impl LayoutPassState<'_> {
                         }
 
                         line_start = start_line(breaker.state(), line_slot, met_floats);
+                        met_advance = 0.0;
                         continue;
                     }
                     YieldData::MaxHeightExceeded(_data) => {
@@ -1515,6 +1521,7 @@ impl LayoutPassState<'_> {
                         // The same goes for a float that can't be as high as the line.
                         let index = box_break_data.index;
                         met_floats = index + 1;
+                        met_advance = met_advance.max(box_break_data.advance);
                         let min_y = state.line_y() as f32 / scale;
                         let moves_on = line_start
                             .as_ref()
