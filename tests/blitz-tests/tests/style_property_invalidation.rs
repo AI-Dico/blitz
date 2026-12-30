@@ -12,7 +12,7 @@
 //! was skipped entirely.
 
 use blitz_dom::CopyStyleGetters;
-use blitz_dom::{BaseDocument, DocumentConfig};
+use blitz_dom::{BaseDocument, DocumentConfig, qual_name};
 use blitz_html::{HtmlDocument, HtmlProvider};
 use blitz_traits::shell::{ColorScheme, Viewport};
 use std::sync::Arc;
@@ -121,4 +121,58 @@ fn set_style_property_after_undamaged_style_attr_update() {
         [255, 0, 0],
         "style traversal was skipped due to a stale dirty_descendants flag"
     );
+}
+
+/// The lines hold what these properties have been when they were built, also for the text of descendants.
+#[test]
+fn properties_of_lines_apply_when_they_change() {
+    let page = |target: &str, style: &str| {
+        let style = |id| if id == target { style } else { "" };
+        format!(
+            "<!DOCTYPE html><style>body {{ margin: 0; font-size: 0; line-height: 0; width: 100px }}
+             i {{ display: inline-block; width: 40px; height: 20px }}</style>
+             <div id=block style='{}'><div>
+             <i id=box style='{}'></i> <span id=span style='{}'><i></i> <i></i></span> <i></i>
+             </div></div><p></p>",
+            style("block"),
+            style("box"),
+            style("span")
+        )
+    };
+    let load = |html: &str| {
+        let config = DocumentConfig {
+            viewport: Some(Viewport::new(400, 300, 1.0, ColorScheme::Light)),
+            html_parser_provider: Some(Arc::new(HtmlProvider) as _),
+            ..Default::default()
+        };
+        let mut doc = HtmlDocument::from_html(html, config);
+        doc.resolve_at_time_origin();
+        doc
+    };
+    let boxes = |doc: &HtmlDocument| {
+        let ids = doc.query_selector_all("body *").unwrap();
+        let rects = ids.into_iter().map(|id| {
+            let rect = doc.get_client_bounding_rect(id).unwrap();
+            (rect.x, rect.y, rect.width, rect.height)
+        });
+        rects.collect::<Vec<_>>()
+    };
+    let plain = boxes(&load(&page("", "")));
+    for (target, style) in [
+        ("block", "white-space: nowrap"),
+        ("span", "white-space: nowrap"),
+        ("box", "vertical-align: 15px"),
+        ("span", "vertical-align: 15px"),
+        ("box", "vertical-align: top; height: 5px"),
+    ] {
+        let styled = boxes(&load(&page(target, style)));
+        assert_ne!(styled, plain, "{style} on {target} has no effect");
+        let mut doc = load(&page("", ""));
+        let id = doc.query_selector(&format!("#{target}")).unwrap().unwrap();
+        for (style, expected) in [(style, &styled), ("", &plain)] {
+            doc.mutate().set_attribute(id, qual_name!("style"), style);
+            doc.resolve_at_time_origin();
+            assert_eq!(&boxes(&doc), expected, "{style} on {target}");
+        }
+    }
 }
