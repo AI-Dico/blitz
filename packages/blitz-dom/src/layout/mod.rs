@@ -1075,6 +1075,20 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     ) -> taffy::LayoutOutput {
         (self.layout_child)(self, node_id, inputs, block_ctx)
     }
+
+    #[cfg(feature = "floats")]
+    fn margins_collapse_through_own_content(&self, node_id: NodeId) -> Option<bool> {
+        let node = self.node_from_id(node_id);
+        let element = node.element_data()?;
+        if node.flags.is_inline_root() {
+            let inline = element.inline_layout_data.as_ref()?;
+            return Some(inline.text.is_empty() && inline.layout.inline_boxes().len() == 0);
+        }
+        let holds_no_blocks = element.text_input_data().is_some()
+            || element.checkbox_input_checked().is_some()
+            || self.is_multicol_container(node_id);
+        holds_no_blocks.then_some(false)
+    }
 }
 
 impl MulticolContainerStyle for TaffyStyloStyle<ComputedStyleRef<'_>> {

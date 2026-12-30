@@ -267,30 +267,68 @@ struct PendingFloat {
 #[cfg(feature = "floats")]
 const FIT_TOLERANCE: f32 = 0.001;
 
+/// The advance that a line in `slot` can have (in device px)
+#[cfg(feature = "floats")]
+fn slot_advance(state: &BreakerState, slot: &ContentSlot, scale: f32, slack: f32) -> f32 {
+    // With huge insets, f32 rounding can make the slot slightly wider than the layout
+    (slot.width * scale + slack).min(state.layout_max_advance())
+}
+
 /// Lay out the next line into `slot` (content-box relative, in CSS px)
 #[cfg(feature = "floats")]
 fn set_line_slot(state: &mut BreakerState, slot: &ContentSlot, scale: f32, slack: f32) {
-    // With huge insets, f32 rounding can make the slot slightly wider than the layout
-    let max_advance = (slot.width * scale + slack).min(state.layout_max_advance());
-    state.set_line_max_advance(max_advance);
+    state.set_line_max_advance(slot_advance(state, slot, scale, slack));
     state.set_line_x(slot.x * scale);
     state.set_line_y((slot.y * scale) as f64);
 }
 
-/// The slot to retry a just-broken line in if it doesn't fit the slot it was laid out into
-/// (CSS 2.1 §9.5): a line taller than its slot is retried in the slot narrowed by the floats
-/// beside its full height, and a line whose content overflows its slot is moved down to the
-/// next slot (or below the floats if there is none). Like browsers, content that can't wrap
-/// (`text-wrap-mode: nowrap`) is left to overflow its slot instead of being moved down.
+/// The start of the line that is being broken, to lay the line out again
 #[cfg(feature = "floats")]
-fn retry_line_slot(
+struct LineStart {
+    state: BreakerState,
+    slot: ContentSlot,
+    /// The index of the next float
+    first_float: usize,
+    /// The floats before the first one that was placed beside content of the line, and the number of
+    /// out-of-flow candidates then
+    before_floats: Option<(taffy::SavedFloats, usize)>,
+    /// How far the content reaches before a break from which on floats move on with the content around
+    /// them, and the index of the first of these
+    end: Option<(f32, usize)>,
+}
+
+#[cfg(feature = "floats")]
+impl LineStart {
+    /// Make the line end at the known break once no more floats precede that
+    fn limit_line(&self, state: &mut BreakerState, next_float: usize) {
+        if let Some((advance, _)) = self.end.filter(|(_, first)| next_float >= *first) {
+            state.set_line_max_advance(advance);
+        }
+    }
+}
+
+/// How a just-broken line doesn't fit the slot it was laid out into
+#[cfg(feature = "floats")]
+struct LineMisfit {
+    line_height: f32,
+    /// Whether it is too wide, and not just too tall
+    is_too_wide: bool,
+}
+
+/// Whether and how a just-broken line doesn't fit its slot (CSS 2.1 §9.5): a line taller than its slot is
+/// retried in the slot narrowed by the floats beside its full height, and a line whose content
+/// overflows its slot is moved down to the next slot (or below the floats if there is none). Like
+/// browsers, content that can't wrap (`text-wrap-mode: nowrap`) is left to overflow its slot
+/// instead of being moved down.
+#[cfg(feature = "floats")]
+fn line_misfit(
     block_ctx: &BlockContext,
     slot: &ContentSlot,
     line: &LineBreakData,
     wraps: bool,
     scale: f32,
-) -> Option<ContentSlot> {
-    let segment_id = slot.segment_id?;
+) -> Option<LineMisfit> {
+    slot.segment_id?;
     let line_y = (line.line_y_start / scale as f64) as f32;
     let line_height = ((line.line_y_end - line.line_y_start) / scale as f64) as f32;
     let advance = (line.metrics.advance - line.metrics.hanging_advance) / scale;
@@ -298,12 +336,10 @@ fn retry_line_slot(
     // A slot beside a float wider than the container has a negative width, which content
     // with no advance still fits in
     if wraps && advance > slot.width.max(0.0) + FIT_TOLERANCE {
-        let next_slot =
-            block_ctx.find_content_slot(line_y, line_height, Clear::None, Some(segment_id));
-        if next_slot.segment_id.is_some() {
-            return Some(next_slot);
-        }
-        return Some(block_ctx.find_content_slot(line_y, line_height, Clear::Both, None));
+        return Some(LineMisfit {
+            line_height,
+            is_too_wide: true,
+        });
     }
 
     if line_height <= slot.height {
@@ -312,7 +348,10 @@ fn retry_line_slot(
     let narrowed_slot = block_ctx.find_content_slot(line_y, line_height, Clear::None, None);
     let narrowed = narrowed_slot.x > slot.x + FIT_TOLERANCE
         || narrowed_slot.width < slot.width - FIT_TOLERANCE;
-    narrowed.then_some(narrowed_slot)
+    narrowed.then_some(LineMisfit {
+        line_height,
+        is_too_wide: false,
+    })
 }
 
 impl LayoutPassState<'_> {
@@ -1268,57 +1307,118 @@ impl LayoutPassState<'_> {
             let wraps = self.nodes[node_id].primary_styles().is_none_or(|s| {
                 s.clone_text_wrap_mode() == stylo_to_parley::stylo::TextWrapMode::Wrap
             });
+            let float_count = inline_layout.layout.floated_boxes().count();
             let mut breaker = inline_layout.layout.break_lines();
             let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
             let mut has_active_floats = line_slot.segment_id.is_some();
             let mut pending_floats: Vec<PendingFloat> = Vec::new();
+            // The number of floats before the current position
+            let mut met_floats = 0;
             let state = breaker.state_mut();
             state.set_layout_max_advance(max_advance);
             set_line_slot(state, &line_slot, scale, slack);
 
-            // The state at the start of the current line, which is reverted to when the line
-            // needs to be retried lower down (or narrower) to avoid floats.
-            // `None` if the line can't be retried (no floats beside it, or a float was placed
-            // after content on it).
-            let mut line_start_state = has_active_floats.then(|| breaker.state().clone());
+            // The start of the current line, to lay it out again lower down (or narrower) to avoid
+            // floats, or without the floats that a break before them moves on to the next line.
+            // `None` if there is no float for that.
+            let start_line = |state: &BreakerState, slot: ContentSlot, first_float| {
+                (first_float < float_count || slot.segment_id.is_some()).then(|| LineStart {
+                    state: state.clone(),
+                    slot,
+                    first_float,
+                    before_floats: None,
+                    end: None,
+                })
+            };
+            let mut line_start = start_line(breaker.state(), line_slot, met_floats);
 
             while let Some(yield_data) = breaker.break_next() {
                 match yield_data {
                     YieldData::LineBreak(line_break_data) => {
-                        if let Some(saved_state) = line_start_state.take()
-                            && let Some(retry_slot) = retry_line_slot(
-                                &block_ctx,
-                                &line_slot,
-                                &line_break_data,
-                                wraps,
-                                scale,
-                            )
-                        {
-                            // Floats queued during this line attempt will be encountered again
-                            pending_floats.clear();
-                            line_slot = retry_slot;
-                            has_active_floats = line_slot.segment_id.is_some();
-                            breaker.revert_to(saved_state);
-                            set_line_slot(breaker.state_mut(), &line_slot, scale, slack);
-                            line_start_state = has_active_floats.then(|| breaker.state().clone());
-                            continue;
-                        }
-                        line_bottoms[line_count_so_far % 2] = line_break_data.line_y_end;
-                        line_count_so_far += 1;
-
-                        // The line can end at an opportunity before a queued float, which the
+                        // The line can end at an opportunity before a float that has been met, which the
                         // breaker then yields again. Look ahead for the first float to come, in
                         // a line without a limit so that nothing wraps before a repeated one.
-                        if !pending_floats.is_empty() && !breaker.is_done() {
+                        let has_placed_float = (line_start.as_ref())
+                            .is_some_and(|start| start.before_floats.is_some());
+                        let mut next_float = met_floats;
+                        if (has_placed_float || !pending_floats.is_empty()) && !breaker.is_done() {
                             let next_line_state = breaker.state().clone();
                             let state = breaker.state_mut();
                             state.set_layout_max_advance(f32::INFINITY);
                             state.set_line_max_advance(f32::INFINITY);
                             if let Some(YieldData::FloatedBox(next)) = breaker.break_next() {
-                                pending_floats.retain(|float| float.index < next.index);
+                                next_float = next.index;
                             }
                             breaker.revert_to(next_line_state);
                         }
+
+                        if let Some(mut start) = line_start.take() {
+                            let first_pending = pending_floats
+                                .first()
+                                .map_or(met_floats, |float| float.index);
+                            let moves_float_on = has_placed_float && next_float < first_pending;
+                            let misfit = if moves_float_on {
+                                // The slot was too narrow
+                                None
+                            } else {
+                                line_misfit(&block_ctx, &line_slot, &line_break_data, wraps, scale)
+                                    // Nothing changes lower down if only its own floats are beside it
+                                    .filter(|misfit| {
+                                        !misfit.is_too_wide || start.slot.segment_id.is_some()
+                                    })
+                            };
+                            if moves_float_on || misfit.is_some() {
+                                // Floats of this attempt will be encountered again
+                                pending_floats.clear();
+                                met_floats = start.first_float;
+                                if let Some((floats, candidate_count)) = start.before_floats.take()
+                                {
+                                    block_ctx.restore_floats(floats);
+                                    oof_candidates.truncate(candidate_count);
+                                }
+                                breaker.revert_to(start.state.clone());
+                                let state = breaker.state_mut();
+                                if let Some(misfit) = misfit {
+                                    let y = (line_break_data.line_y_start / scale as f64) as f32;
+                                    let height = misfit.line_height;
+                                    let after =
+                                        start.slot.segment_id.filter(|_| misfit.is_too_wide);
+                                    start.slot =
+                                        block_ctx.find_content_slot(y, height, Clear::None, after);
+                                    if start.slot.segment_id.is_none() {
+                                        start.slot = block_ctx.find_content_slot(
+                                            y,
+                                            height,
+                                            Clear::Both,
+                                            None,
+                                        );
+                                    }
+                                    set_line_slot(state, &start.slot, scale, slack);
+                                    start.state = state.clone();
+                                } else {
+                                    let metrics = &line_break_data.metrics;
+                                    let advance =
+                                        metrics.indent + metrics.advance - metrics.hanging_advance;
+                                    let rounding_error = advance.abs() * 8.0 * f32::EPSILON;
+                                    start.end = Some((advance + rounding_error, next_float));
+                                    start.limit_line(state, met_floats);
+                                }
+                                line_slot = start.slot;
+                                has_active_floats = line_slot.segment_id.is_some();
+                                line_start = Some(start);
+                                continue;
+                            }
+                            if start.end.is_some() {
+                                // The line is aligned in all of its slot
+                                let advance =
+                                    slot_advance(breaker.state(), &line_slot, scale, slack);
+                                breaker.set_prior_line_width(advance);
+                            }
+                        }
+                        line_bottoms[line_count_so_far % 2] = line_break_data.line_y_end;
+                        line_count_so_far += 1;
+                        pending_floats.retain(|float| float.index < next_float);
+                        met_floats = met_floats.min(next_float);
 
                         let state = breaker.state_mut();
 
@@ -1348,7 +1448,7 @@ impl LayoutPassState<'_> {
                             state.set_line_max_advance(max_advance);
                         }
 
-                        line_start_state = has_active_floats.then(|| breaker.state().clone());
+                        line_start = start_line(breaker.state(), line_slot, met_floats);
                         continue;
                     }
                     YieldData::MaxHeightExceeded(_data) => {
@@ -1412,14 +1512,32 @@ impl LayoutPassState<'_> {
                         // A float that doesn't fit beside the content already on the line is
                         // placed below the line (CSS 2.1 §9.5.1), as are any floats after it
                         // (a float may not be higher than an earlier float).
+                        // The same goes for a float that can't be as high as the line.
+                        let index = box_break_data.index;
+                        met_floats = index + 1;
+                        let min_y = state.line_y() as f32 / scale;
+                        let moves_on = line_start
+                            .as_ref()
+                            .and_then(|start| start.end)
+                            .is_some_and(|(_, first)| index >= first);
                         let fits_on_line = pending_floats.is_empty()
+                            && !moves_on
                             && (box_break_data.advance <= 0.0
-                                || box_break_data.advance + float_width * scale
-                                    <= state.line_max_advance() + FIT_TOLERANCE * scale);
+                                || (box_break_data.advance + float_width * scale
+                                    <= state.line_max_advance() + FIT_TOLERANCE * scale
+                                    && block_ctx.is_float_allowed_at(min_y, clear)));
                         if !fits_on_line {
                             pending_floats.push(float);
                         } else {
-                            let min_y = state.line_y() as f32 / scale;
+                            if box_break_data.advance > 0.0
+                                && let Some(start) = &mut line_start
+                                && start.before_floats.is_none()
+                            {
+                                start.before_floats = Some((
+                                    block_ctx.save_floats(),
+                                    oof_candidates.as_slice().len(),
+                                ));
+                            }
                             self.place_inline_float(
                                 &mut block_ctx,
                                 float,
@@ -1435,11 +1553,12 @@ impl LayoutPassState<'_> {
                             has_active_floats = line_slot.segment_id.is_some();
                             set_line_slot(state, &line_slot, scale, slack);
 
-                            // The float can't be unplaced, so the line can only still be
-                            // retried if it has no content before the float (the retry then
-                            // starts after the float, which stays where it is)
-                            line_start_state = (has_active_floats && box_break_data.advance <= 0.0)
-                                .then(|| breaker.state().clone());
+                            if box_break_data.advance <= 0.0 {
+                                // The line has no content before the float, so a retry leaves that alone
+                                line_start = start_line(state, line_slot, met_floats);
+                            } else if let Some(start) = &line_start {
+                                start.limit_line(state, met_floats);
+                            }
                         }
                     }
                 }
@@ -1904,7 +2023,7 @@ impl LayoutPassState<'_> {
             bottom_margin: CollapsibleMarginSet::ZERO,
             margins_can_collapse_through: !has_styles_preventing_being_collapsed_through
                 && final_size.height == 0.0
-                && measured_size.height == 0.0,
+                && !has_inline_content,
             oof_candidates,
             oof_positioning_area: Some(OofPositioningArea {
                 size: final_size - oof_position_inset.sum_axes(),

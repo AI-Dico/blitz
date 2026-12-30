@@ -43,6 +43,7 @@ mod flex_br;
 mod flex_grid_order;
 mod float_layout_cache;
 mod float_line_wrap;
+mod float_margin_collapse;
 mod focus_redraw;
 mod focus_within;
 mod focusability_updates;
