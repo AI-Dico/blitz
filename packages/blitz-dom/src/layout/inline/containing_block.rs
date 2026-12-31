@@ -3,7 +3,7 @@
 //! node, so their inline root lays these boxes out and is the parent of their layout.
 
 use blitz_traits::node_id::NodeId;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use stylo_taffy::{CopyStyleGetters as _, StyleFlags};
 use taffy::{
@@ -12,11 +12,13 @@ use taffy::{
     compute_oof_layout_for_area,
 };
 
+use super::fragments::{InlineFragment, inline_fragments};
+use crate::layout::construct::in_flow;
 use crate::layout::{LayoutPassState, resolve_calc_value};
 use crate::{BaseDocument, Node};
 
-/// The parts of an inline box on the first and on the last of its lines, as `(line, box)`
-type EndFragments = [(usize, Rect<f32>); 2];
+/// The padding boxes of the parts of an inline box on the first and on the last of its lines
+type EndFragments = [Rect<f32>; 2];
 
 fn claims_of(node: &Node) -> Option<ContainingBlockClaims> {
     let style = node.primary_styles()?;
@@ -25,8 +27,70 @@ fn claims_of(node: &Node) -> Option<ContainingBlockClaims> {
         .then(|| stylo_taffy::convert::inline_containing_block_claims(&style))
 }
 
+/// Collects the ends of the boxes that `fragments` belong to. These are in line order, and with
+/// bidirectional text a box can have several on a line.
+fn end_fragments(fragments: Vec<InlineFragment>, scale: f32) -> HashMap<NodeId, EndFragments> {
+    let mut ends: HashMap<NodeId, ([usize; 2], EndFragments)> = HashMap::new();
+    for fragment in fragments {
+        let InlineFragment { rect, line, .. } = fragment;
+        let border = fragment.edges.border;
+        let side = |is_here: bool, border: f32| if is_here { border * scale } else { 0.0 };
+        let rect = Rect {
+            left: rect.left + side(fragment.has_left_side, border.left),
+            right: rect.right - side(fragment.has_right_side, border.right),
+            top: rect.top + border.top * scale,
+            bottom: rect.bottom - border.bottom * scale,
+        };
+        let (lines, rects) = ends
+            .entry(fragment.node_id)
+            .or_insert(([line; 2], [rect; 2]));
+        for (end_line, end) in lines.iter().zip(rects.iter_mut()) {
+            if *end_line == line {
+                *end = end.union(rect);
+            }
+        }
+        if lines[1] != line {
+            (lines[1], rects[1]) = (line, rect);
+        }
+    }
+    ends.into_iter()
+        .map(|(id, (_, rects))| (id, rects))
+        .collect()
+}
+
+/// The area from the start edge of the first part of `span` to the end edge of the last one
+fn area_between(span: &Node, [first, last]: EndFragments) -> OofPositioningArea {
+    // The end is before the start if the last line ends there
+    let (left, right) = if span.layout_style().direction().is_rtl() {
+        (last.left.min(first.right), first.right)
+    } else {
+        (first.left, last.right.max(first.left))
+    };
+    OofPositioningArea {
+        size: Size {
+            width: right - left,
+            height: (last.bottom - first.top).max(0.0),
+        },
+        offset: Point {
+            x: left,
+            y: first.top,
+        },
+    }
+}
+
+/// `rect` in the coordinates of a text layout, relative to the box with its lines instead
+fn from_text(rect: Rect<f32>, origin: Point<f32>, scale: f32) -> Rect<f32> {
+    Rect {
+        left: origin.x + rect.left / scale,
+        right: origin.x + rect.right / scale,
+        top: origin.y + rect.top / scale,
+        bottom: origin.y + rect.bottom / scale,
+    }
+}
+
 impl BaseDocument {
-    /// The inline boxes around `id` that belong to the inline root `root`, from the inside out
+    /// The inline boxes around `id` that belong to the inline root `root`, from the inside out.
+    /// Inline boxes that are split have a box of their own, which is not in `root` but around it.
     fn inline_ancestors<'a>(
         &'a self,
         root: &'a Node,
@@ -45,128 +109,157 @@ impl BaseDocument {
         })
     }
 
-    /// The inline box in `root` that is the containing block of `id`, a box with this `position`
+    /// The inline box that is the containing block of `id`, a box with this `position`: one in the
+    /// lines of `root`, or `root` itself if it is split.
     fn inline_containing_block(
         &self,
         root: &Node,
         id: NodeId,
         position: Position,
     ) -> Option<NodeId> {
+        let claims = |node: &&Node| claims_of(node).is_some_and(|it| it.for_position(position));
+        if root.is_split_inline() {
+            return Some(root).filter(claims).map(|root| root.id);
+        }
         self.inline_ancestors(root, id)
-            .find(|node| claims_of(node).is_some_and(|claims| claims.for_position(position)))
+            .find(claims)
             .map(|node| node.id)
     }
 
     /// The areas that the inline boxes `spans` in `root` are as containing blocks. `origin` is the
-    /// position of the first line in `root`.
+    /// position of the first line in `root`, and `width` that of its content box.
     fn inline_containing_block_areas(
         &self,
         root: &Node,
         origin: Point<f32>,
+        width: f32,
         spans: impl Iterator<Item = NodeId>,
     ) -> HashMap<NodeId, OofPositioningArea> {
-        let mut found: HashMap<NodeId, Option<EndFragments>> =
-            spans.map(|span| (span, None)).collect();
+        let spans: HashSet<NodeId> = spans.collect();
+        if spans.is_empty() {
+            return HashMap::new();
+        }
+        if root.is_split_inline() {
+            let area = area_between(root, self.split_inline_ends(root, width));
+            return HashMap::from([(root.id, area)]);
+        }
         let Some(inline) = root
             .element_data()
             .and_then(|el| el.inline_layout_data.as_deref())
-            .filter(|_| !found.is_empty())
         else {
             return HashMap::new();
         };
-        let mut add = |id: NodeId, line: usize, rect: Rect<f32>| {
-            let own = self.nodes.get(id).into_iter();
-            for node in own.chain(self.inline_ancestors(root, id)) {
-                let Some(ends) = found.get_mut(&node.id) else {
-                    continue;
-                };
-                let ends = ends.get_or_insert([(line, rect); 2]);
-                for (end_line, end) in ends.iter_mut() {
-                    if *end_line == line {
-                        *end = end.union(rect);
-                    }
-                }
-                if ends[1].0 != line {
-                    ends[1] = (line, rect);
-                }
-            }
-        };
-        // The same boxes as those of `Node::inline_fragment_boxes`, in one pass for all spans
-        for (index, line) in inline.layout.lines().enumerate() {
-            let metrics = line.metrics();
-            for item in line.items() {
-                match item {
-                    parley::PositionedLayoutItem::GlyphRun(run) => {
-                        let rect = Rect {
-                            left: run.offset(),
-                            right: run.offset() + run.advance(),
-                            top: metrics.block_min_coord,
-                            bottom: metrics.block_max_coord,
-                        };
-                        add(run.style().brush.id, index, rect);
-                    }
-                    parley::PositionedLayoutItem::InlineBox(ibox) => {
-                        let rect = Rect {
-                            left: ibox.x,
-                            right: ibox.x + ibox.width,
-                            top: ibox.y,
-                            bottom: ibox.y + ibox.height,
-                        };
-                        add(NodeId::from_u64(ibox.id), index, rect);
-                    }
-                }
-            }
-        }
-        // An inline box without content is where the first box in it would be
-        if found.values().any(Option::is_none) {
+        let layout = &inline.layout;
+        let is_wanted = |node: &Node| spans.contains(&node.id);
+        let fragments = inline_fragments(root, inline, width, is_wanted);
+        let mut found = end_fragments(fragments, layout.scale());
+        // An inline box without content or edges is where the first box in it would be
+        if found.len() < spans.len() {
             for ibox in &inline.boxes {
                 for node in self.inline_ancestors(root, ibox.node_id) {
-                    if let Some(ends @ None) = found.get_mut(&node.id)
-                        && let Some((line, x)) = inline.layout.primary_caret(ibox.text_index)
-                    {
-                        let rect = Rect {
-                            left: x,
-                            right: x,
-                            top: line.metrics().block_min_coord,
-                            bottom: line.metrics().block_max_coord,
-                        };
-                        *ends = Some([(0, rect); 2]);
+                    if !spans.contains(&node.id) || found.contains_key(&node.id) {
+                        continue;
                     }
+                    let Some((line, x)) = layout.primary_caret(ibox.text_index) else {
+                        continue;
+                    };
+                    let metrics = layout.root_span_metrics();
+                    let (ascent, descent) = metrics.map_or((0.0, 0.0), |m| (m.ascent, m.descent));
+                    let baseline = line.metrics().baseline;
+                    let rect = Rect {
+                        left: x,
+                        right: x,
+                        top: baseline - ascent,
+                        bottom: baseline + descent,
+                    };
+                    found.insert(node.id, [rect; 2]);
                 }
             }
         }
-
-        let scale = inline.layout.scale();
-        let area = |(span, ends): (NodeId, Option<EndFragments>)| {
-            let [(_, first), (_, last)] = ends?;
-            let is_rtl = self.nodes[span].layout_style().direction().is_rtl();
-            // The end is before the start if the last line ends there
-            let (left, right) = if is_rtl {
-                (last.left.min(first.right), first.right)
-            } else {
-                (first.left, last.right.max(first.left))
-            };
-            let area = OofPositioningArea {
-                size: Size {
-                    width: (right - left) / scale,
-                    height: (last.bottom - first.top).max(0.0) / scale,
-                },
-                offset: Point {
-                    x: origin.x + left / scale,
-                    y: origin.y + first.top / scale,
-                },
-            };
-            Some((span, area))
+        let area = |(span, ends): (NodeId, EndFragments)| {
+            let ends = ends.map(|rect| from_text(rect, origin, layout.scale()));
+            (span, area_between(&self.nodes[span], ends))
         };
-        found.into_iter().filter_map(area).collect()
+        found.into_iter().map(area).collect()
+    }
+
+    /// The ends of an inline box that is split by blocks, relative to its own box: the start of its
+    /// first anonymous block and the end of its last one that it has a part in. The blocks do not
+    /// count. `width` is that of the box, which is not stored yet during its layout.
+    fn split_inline_ends(&self, span: &Node, width: f32) -> EndFragments {
+        let [first, last] =
+            [false, true].map(|is_last| self.split_inline_end(span, span, Point::ZERO, is_last));
+        let is_rtl = span.layout_style().direction().is_rtl();
+        let first = first.unwrap_or_else(|top| {
+            // Nothing of it is before the first block
+            let x = if is_rtl { width } else { 0.0 };
+            Rect {
+                left: x,
+                right: x,
+                top,
+                bottom: top,
+            }
+        });
+        [first, last.unwrap_or(first)]
+    }
+
+    /// The part of `span` at its start or end. `container` is `span` or an inline box in it that is
+    /// split as well, at `offset`. Without a part, this is where the box at that end is.
+    fn split_inline_end(
+        &self,
+        span: &Node,
+        container: &Node,
+        offset: Point<f32>,
+        is_last: bool,
+    ) -> Result<Rect<f32>, f32> {
+        let children = container.layout_children.borrow();
+        let mut boxes = children.iter().flatten().filter_map(|id| {
+            let child = self.nodes.get(*id)?;
+            let has_box = child
+                .display_style()
+                .is_none_or(|display| !display.is_none());
+            (has_box && in_flow(child)).then_some(child)
+        });
+        let part = |child: &Node| {
+            let location = child.unrounded_layout().location;
+            let offset = Point {
+                x: offset.x + location.x,
+                y: offset.y + location.y,
+            };
+            if child.is_split_inline() {
+                return self.split_inline_end(span, child, offset, is_last);
+            }
+            let inline = child
+                .element_data()
+                .and_then(|el| el.inline_layout_data.as_deref())
+                .filter(|_| child.is_anonymous())
+                .ok_or(offset.y)?;
+            let scale = inline.layout.scale();
+            let fragments = child.inline_fragments(|node| node.id == span.id);
+            let ends = end_fragments(fragments, scale)
+                .remove(&span.id)
+                .ok_or(offset.y)?;
+            let origin = Point {
+                x: offset.x,
+                y: offset.y + inline.block_offset,
+            };
+            Ok(from_text(ends[usize::from(is_last)], origin, scale))
+        };
+        if is_last {
+            boxes
+                .rev()
+                .find_map(|child| part(child).ok())
+                .ok_or(offset.y)
+        } else {
+            boxes.next().map_or(Err(offset.y), part)
+        }
     }
 
     /// The area that the insets of `node` refer to, relative to the box that is the parent of its
     /// layout, if its containing block is an inline box.
     pub(crate) fn inline_containing_block_area(&self, node: &Node) -> Option<OofPositioningArea> {
         let root = self.nodes.get(node.oof_containing_block.get()?)?;
-        let inline = root.element_data()?.inline_layout_data.as_deref()?;
-        if !root.flags.is_inline_root() {
+        if !root.flags.is_inline_root() && !root.is_split_inline() {
             return None;
         }
         // The lines are in the coordinates of the writing mode
@@ -177,18 +270,24 @@ impl BaseDocument {
         let position = stylo_taffy::convert::position(node.primary_styles()?.clone_position());
         let span = self.inline_containing_block(root, node.id, position)?;
         let layout = root.unrounded_layout();
+        let inline = root.element_data()?.inline_layout_data.as_deref();
         let origin = Point {
             x: layout.border.left + layout.padding.left,
-            y: layout.border.top + layout.padding.top + inline.block_offset,
+            y: layout.border.top
+                + layout.padding.top
+                + inline.map_or(0.0, |inline| inline.block_offset),
         };
-        self.inline_containing_block_areas(root, origin, std::iter::once(span))
+        let edges = (layout.border + layout.padding).horizontal_axis_sum();
+        let width = layout.size.width - edges - layout.scrollbar_size.width;
+        self.inline_containing_block_areas(root, origin, width, std::iter::once(span))
             .remove(&span)
     }
 }
 
 impl LayoutPassState<'_> {
-    /// Lay out the boxes whose containing block is an inline box in the inline root `node_id`, and
-    /// take them out of `output`. Returns them: they belong to the hoisted children of the root.
+    /// Lay out the boxes whose containing block is an inline box in the inline root `node_id`, or
+    /// `node_id` itself if that is a split inline box. Takes them out of `output` and returns them:
+    /// they belong to the hoisted children of `node_id`.
     pub(crate) fn compute_inline_oof_layout(
         &mut self,
         node_id: taffy::NodeId,
@@ -197,18 +296,24 @@ impl LayoutPassState<'_> {
     ) -> Vec<taffy::NodeId> {
         let root_id = crate::dom_node_id(node_id);
         let root = &self.nodes[root_id];
-        let inline = root
-            .element_data()
-            .and_then(|el| el.inline_layout_data.as_deref());
-        let (Some(inline), Some(padding_box)) = (inline, output.oof_positioning_area) else {
+        let Some(padding_box) = output
+            .oof_positioning_area
+            .filter(|_| !output.oof_candidates.is_empty())
+        else {
             return Vec::new();
         };
-        let span_flags = StyleFlags::SPAN_ABSOLUTE_CB | StyleFlags::SPAN_FIXED_CB;
-        if output.oof_candidates.is_empty()
-            || !root.flags.is_inline_root()
-            || !inline.span_cb_flags.intersects(span_flags)
-        {
-            return Vec::new();
+        let mut block_offset = 0.0;
+        if !root.is_split_inline() {
+            let span_flags = StyleFlags::SPAN_ABSOLUTE_CB | StyleFlags::SPAN_FIXED_CB;
+            let Some(inline) = root
+                .element_data()
+                .and_then(|el| el.inline_layout_data.as_deref())
+                .filter(|_| root.flags.is_inline_root())
+                .filter(|inline| inline.span_cb_flags.intersects(span_flags))
+            else {
+                return Vec::new();
+            };
+            block_offset = inline.block_offset;
         }
 
         let style = self.get_core_container_style(node_id);
@@ -218,8 +323,9 @@ impl LayoutPassState<'_> {
         drop(style);
         let origin = Point {
             x: padding_box.offset.x + padding.left,
-            y: padding_box.offset.y + padding.top + inline.block_offset,
+            y: padding_box.offset.y + padding.top + block_offset,
         };
+        let width = padding_box.size.width - padding.horizontal_axis_sum();
 
         let candidates = output.oof_candidates.take();
         // With the inline box that contains the fixed boxes in the candidate. They only come up when
@@ -237,7 +343,7 @@ impl LayoutPassState<'_> {
             })
             .collect();
         let spans = work.iter().flat_map(|&(_, span, fixed)| [span, fixed]);
-        let areas = self.inline_containing_block_areas(root, origin, spans.flatten());
+        let areas = self.inline_containing_block_areas(root, origin, width, spans.flatten());
 
         let mut hoisted = Vec::new();
         let mut hoisted_overflow: Option<Rect<f32>> = None;

@@ -587,8 +587,15 @@ fn place_split_inline_edges(
         }
         let block = doc.create_anonymous_box(container_node_id, &PseudoElement::ServoAnonymousBox);
         out.anonymous_blocks.push(block);
-        let index = if end == 0 { 0 } else { out.children.len() };
-        out.children.insert(index, block);
+        if end == 0 {
+            // The line also has the static position of the boxes before the content
+            let index = (out.children.iter()).position(|&id| has_box(doc, id));
+            let index = index.unwrap_or(out.children.len());
+            out.children.insert(index, block);
+            out.wrap_preceding_out_of_flow(container_node_id, block, doc);
+        } else {
+            out.children.push(block);
+        }
     }
 
     let in_flow: Vec<NodeId> = (out.children.iter().copied())
@@ -904,8 +911,7 @@ fn collect_layout_children_with_wrap(
             }
 
             // An anonymous block can be there for the edges of the inline boxes around it only
-            let has_edges = doc.nodes[container_node_id].children.is_empty()
-                && !doc.nodes[container_node_id].split_inlines().is_empty();
+            let has_edges = !doc.nodes[container_node_id].split_inlines().is_empty();
             if classification.all_out_of_flow && !has_edges {
                 // Contents-transparent: a display:contents child may be
                 // holding the out-of-flow elements (otherwise the contents
