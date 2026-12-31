@@ -181,6 +181,8 @@ impl LayoutChildren {
 
     /// Move the absolutely positioned boxes that directly precede the inline content of `anon_id`
     /// into it: its first line has the static position of those that would have been inline-level.
+    /// Floats and elements without a box do not separate them from that line. A float after such a
+    /// box moves along, as it can shorten the line.
     fn wrap_preceding_out_of_flow(
         &mut self,
         container_node_id: NodeId,
@@ -195,18 +197,28 @@ impl LayoutChildren {
                 )
             })
         };
-        let is_absolute = |id: &NodeId| {
-            doc.nodes[*id]
-                .primary_styles()
+        let is_absolute = |node: &Node| {
+            node.primary_styles()
                 .is_some_and(|style| style.clone_position().is_absolutely_positioned())
         };
         let Some(end) = self.children.iter().rposition(|id| *id == anon_id) else {
             return;
         };
-        let start = self.children[..end]
-            .iter()
-            .rposition(|id| !is_absolute(id))
-            .map_or(0, |last| last + 1);
+        let mut start = end;
+        for (index, id) in self.children[..end].iter().enumerate().rev() {
+            let node = &doc.nodes[*id];
+            if node
+                .display_style()
+                .is_some_and(|display| display.is_none())
+            {
+                continue;
+            }
+            if is_absolute(node) {
+                start = index;
+            } else if in_flow(node) {
+                break;
+            }
+        }
         if start < end && !is_flex_or_grid(&doc.nodes[container_node_id]) {
             let mut children: ThinVec<NodeId> = self.children.drain(start..end).collect();
             children.append(&mut doc.nodes[anon_id].children);

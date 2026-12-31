@@ -449,8 +449,9 @@ impl LayoutPassState<'_> {
             };
             let candidates = legend_output.oof_candidates.take();
             let candidates = candidates.as_slice();
-            let mut result =
-                compute_oof_layout_for_area(self, node_id, candidates, area, direction, claims);
+            let mut result = compute_oof_layout_for_area(
+                self, node_id, candidates, area, direction, claims, area,
+            );
             self.add_hoisted_children(node_id, &result.hoisted);
             result.unclaimed.append(&mut output.oof_candidates);
             output.oof_candidates = result.unclaimed;

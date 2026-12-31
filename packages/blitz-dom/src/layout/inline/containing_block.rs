@@ -222,21 +222,27 @@ impl LayoutPassState<'_> {
         };
 
         let candidates = output.oof_candidates.take();
+        // With the inline box that contains the fixed boxes in the candidate. They only come up when
+        // it is laid out, but each search for areas goes through all lines, so there is only one.
         let mut work: Vec<_> = candidates
             .iter()
             .map(|candidate| {
                 let id = crate::dom_node_id(candidate.node);
-                let span = self.inline_containing_block(root, id, candidate.position);
-                (*candidate, span)
+                let fixed = self.inline_containing_block(root, id, Position::Fixed);
+                let span = match candidate.position {
+                    Position::Fixed => fixed,
+                    position => self.inline_containing_block(root, id, position),
+                };
+                (*candidate, span, fixed)
             })
             .collect();
-        let spans = work.iter().filter_map(|(_, span)| *span);
-        let mut areas = self.inline_containing_block_areas(root, origin, spans);
+        let spans = work.iter().flat_map(|&(_, span, fixed)| [span, fixed]);
+        let areas = self.inline_containing_block_areas(root, origin, spans.flatten());
 
         let mut hoisted = Vec::new();
         let mut hoisted_overflow: Option<Rect<f32>> = None;
         let mut index = 0;
-        while let Some(&(candidate, span)) = work.get(index) {
+        while let Some(&(candidate, span, fixed)) = work.get(index) {
             index += 1;
             let span = span.and_then(|span| {
                 let node = &self.nodes[span];
@@ -247,34 +253,21 @@ impl LayoutPassState<'_> {
                 output.oof_candidates.push(candidate);
                 continue;
             };
-            let result =
-                compute_oof_layout_for_area(self, node_id, &[candidate], area, direction, claims);
+            let result = compute_oof_layout_for_area(
+                self,
+                node_id,
+                &[candidate],
+                area,
+                direction,
+                claims,
+                padding_box,
+            );
             hoisted.extend(result.hoisted);
-
-            let offset = Point {
-                x: area.offset.x - padding_box.offset.x,
-                y: area.offset.y - padding_box.offset.y,
-            };
             let rect = result.scrollable_overflow_rect;
-            let rect = Rect {
-                left: rect.left + offset.x,
-                right: rect.right + offset.x,
-                top: rect.top + offset.y,
-                bottom: rect.bottom + offset.y,
-            };
             hoisted_overflow = Some(hoisted_overflow.map_or(rect, |all| all.union(rect)));
-
-            // A box of an outer inline box can come up from within the box
-            for candidate in result.unclaimed.iter() {
-                let root = &self.nodes[root_id];
-                let id = crate::dom_node_id(candidate.node);
-                let span = self.inline_containing_block(root, id, candidate.position);
-                if let Some(span) = span.filter(|span| !areas.contains_key(span)) {
-                    let spans = std::iter::once(span);
-                    areas.extend(self.inline_containing_block_areas(root, origin, spans));
-                }
-                work.push((*candidate, span));
-            }
+            // An absolutely positioned box is the containing block of all others in it
+            let unclaimed = result.unclaimed.iter();
+            work.extend(unclaimed.map(|candidate| (*candidate, fixed, fixed)));
         }
 
         if let Some(hoisted_overflow) = hoisted_overflow {

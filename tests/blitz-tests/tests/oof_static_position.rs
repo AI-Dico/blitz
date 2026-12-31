@@ -375,6 +375,133 @@ fn the_used_insets_refer_to_the_inline_containing_block() {
     assert_eq!(value("#b", "right"), "-6px");
 }
 
+/// What has no box does not separate the box from the line after it, and a float shortens the line.
+/// `x` is for `text-align: center`.
+#[test]
+fn an_inline_level_box_shares_the_line_after_hidden_elements_and_floats() {
+    let i = "<b class=i></b>";
+    let none = "<s hidden></s>";
+    let float = "<div class=f></div>";
+    let block = "<div class=b></div>";
+    let cases = [
+        (format!("{INLINE}{none}{i}"), 40.),
+        (format!("{INLINE} <s hidden>x</s> {i}"), 40.),
+        (format!("{none}{INLINE}{none}{none}{i}"), 40.),
+        (format!("{INLINE}<!-- x --> <!-- y -->{i}"), 40.),
+        (format!("{INLINE}<span class=a></span>{none}{i}"), 40.),
+        (format!("<span class=a></span>{none}{INLINE}{none}{i}"), 40.),
+        // `display: contents`
+        (format!("{INLINE}<s style='display: contents'></s>{i}"), 40.),
+        (
+            format!("{INLINE}<s style='display: contents'> </s>{i}"),
+            40.,
+        ),
+        (
+            format!("{INLINE}<s style='display: contents'>{none}</s>{i}"),
+            40.,
+        ),
+        (format!("{INLINE}<s style='display: contents'>{i}</s>"), 40.),
+        (format!("<s style='display: contents'>{INLINE}</s>{i}"), 40.),
+        (
+            format!("<s style='display: contents'>{INLINE}{none}</s>{i}"),
+            40.,
+        ),
+        // The line is beside the float
+        (format!("{INLINE}{float}{i}"), 55.),
+        (format!("{INLINE}{none}{float}{i}"), 55.),
+        (format!("{float}{INLINE}{none}{i}"), 55.),
+        (
+            format!("{INLINE}<div class=f style='float: right'></div>{i}"),
+            25.,
+        ),
+        // Alone on its line
+        (format!("{INLINE}{none}{block}"), 50.),
+        (
+            format!("{INLINE}<s style='display: contents'></s>{block}"),
+            50.,
+        ),
+        (
+            format!("{INLINE}<s style='display: contents'>{block}</s>{i}"),
+            50.,
+        ),
+        // Block-level
+        (format!("{BLOCK}{none}{i}"), 0.),
+    ];
+    for (content, x) in cases {
+        let found = position("text-align: center", &format!("{block}{content}"));
+        assert_eq!(found, (x, 10.), "{content}");
+    }
+}
+
+/// `scrollWidth`, `scrollHeight` of a box with a positioned box in an inline containing block that
+/// starts 40px from its start edge
+#[test]
+fn overflow_from_an_inline_containing_block_is_reachable_from_the_scroll_container() {
+    // (insets, for `overflow: hidden`, for `overflow: visible`)
+    let cases = [
+        ("START: -30px; top: 60px", (100., 70.), (100., 70.)),
+        ("START: -45px; top: 60px", (100., 70.), (100., 70.)),
+        // Ahead of the start edge or the top of the scroll container
+        ("START: -60px; top: 60px", (100., 20.), (100., 70.)),
+        ("START: 10px; top: -30px", (100., 20.), (100., 20.)),
+        ("START: 200px; top: 60px", (250., 70.), (250., 70.)),
+        ("END: -200px; top: 0", (260., 20.), (260., 20.)),
+        ("END: 30px; top: 50px", (100., 60.), (100., 60.)),
+    ];
+    for (direction, start, end) in [("ltr", "left", "right"), ("rtl", "right", "left")] {
+        for (insets, hidden, visible) in cases {
+            for nested in [false, true] {
+                for (overflow, expected) in [("hidden", hidden), ("visible", visible)] {
+                    let insets = insets.replace("START", start).replace("END", end);
+                    let content = format!(
+                        "<span class=s><b class=i></b><i style='position: absolute; {insets};\
+                         width: 10px; height: 10px'></i></span>"
+                    );
+                    // The outer inline box starts elsewhere
+                    let content = if nested {
+                        format!("<span class=s><b class=i></b><b class=i></b>{content}</span>")
+                    } else {
+                        format!("<b class=i></b><b class=i></b>{content}")
+                    };
+                    let page = page(&format!(
+                        "<div style='overflow: auto; width: 300px; height: 300px'>\
+                         <div id=r style='width: 100px; height: 20px; overflow: {overflow};\
+                         direction: {direction}'>{content}</div></div>"
+                    ));
+                    let doc = page.base();
+                    let layout = doc.get_node(page.node("#r")).unwrap().final_layout();
+                    let rect = layout.scrollable_overflow_rect;
+                    let width = if direction == "rtl" {
+                        100. - rect.left()
+                    } else {
+                        rect.right()
+                    };
+                    let size = (width.max(100.), rect.bottom().max(20.));
+                    assert_eq!(size, expected, "{direction} {overflow} {nested} {insets}");
+                }
+            }
+        }
+    }
+}
+
+/// The fixed box comes up only when the absolutely positioned box around it is laid out
+#[test]
+fn fixed_boxes_in_absolute_boxes_take_linear_time() {
+    let unit = "<span style='filter: blur(0px)'><b class=i></b><span class=s><b class=i></b>\
+        <i class=a><u class=a style='position: fixed; left: 0; top: 0'></u></i></span></span>";
+    let time = |count: usize| {
+        let html = unit.repeat(count);
+        let run = |_| {
+            let start = std::time::Instant::now();
+            page(&html);
+            start.elapsed().as_secs_f64()
+        };
+        (0..3).map(run).fold(f64::INFINITY, f64::min)
+    };
+    let (small, large) = (time(1000), time(8000));
+    assert!(large < 24. * small, "{small}s, 8 times as many: {large}s");
+}
+
 /// Lines and static positions beside floats, and the inline boxes that are containing blocks, are
 /// found in one pass
 #[test]

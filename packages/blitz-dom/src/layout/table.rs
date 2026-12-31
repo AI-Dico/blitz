@@ -2463,6 +2463,13 @@ impl LayoutPassState<'_> {
             }
         }
         let border = ctx.style.border.resolve_or_zero(None, resolve_calc_value);
+        let padding_box = OofPositioningArea {
+            size: output.size - border.sum_axes(),
+            offset: Point {
+                x: border.left,
+                y: border.top,
+            },
+        };
         for (part, candidates) in runs {
             let rows = rows_of_part.get(&part);
             let Some(rect) = rows.and_then(|&rows| ctx.part_rect(part, rows)) else {
@@ -2482,26 +2489,21 @@ impl LayoutPassState<'_> {
             let style = self.child_layout_style(&self.nodes[part]);
             let (direction, claims) = (style.direction(), style.is_containing_block());
             drop(style);
-            let mut result =
-                compute_oof_layout_for_area(self, table, &candidates, area, direction, claims);
+            let mut result = compute_oof_layout_for_area(
+                self,
+                table,
+                &candidates,
+                area,
+                direction,
+                claims,
+                padding_box,
+            );
             hoisted.append(&mut result.hoisted);
             unclaimed.append(&mut result.unclaimed);
             if !self.is_scroll_container(table_id) {
-                // It is relative to the area, the overflow of the table to its padding box.
                 let overflow = output.scrollable_overflow_rect;
-                let offset = Point {
-                    x: area.offset.x - border.left,
-                    y: area.offset.y - border.top,
-                };
-                let rect = result.scrollable_overflow_rect;
-                let rect = taffy::Rect {
-                    left: rect.left + offset.x,
-                    right: rect.right + offset.x,
-                    top: rect.top + offset.y,
-                    bottom: rect.bottom + offset.y,
-                };
                 output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-                    overflow.rect().union(rect),
+                    overflow.rect().union(result.scrollable_overflow_rect),
                     overflow.is_reversed(),
                 );
             }
