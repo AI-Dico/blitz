@@ -349,7 +349,7 @@ impl BaseDocument {
         // Non-atomic inline elements are laid out as style spans within their
         // inline root's text layout rather than as boxes of their own, so their
         // layout-dependent properties resolve to computed (not used) values.
-        let is_non_atomic_inline = node.is_non_atomic_inline();
+        let is_non_atomic_inline = node.is_non_atomic_inline() || node.is_split_inline();
         let generates_box =
             node.flags.is_in_document() && !display.is_none() && stored_styles.is_some();
         let has_layout_box = generates_box && !is_non_atomic_inline;

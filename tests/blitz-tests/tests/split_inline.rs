@@ -196,6 +196,31 @@ fn borders_are_not_beside_the_block() {
 }
 
 #[test]
+fn an_outline_is_around_the_parts_on_lines() {
+    // From 10px on there are lines of 20px, and a block of 30px in the first page
+    for (content, rows) in [
+        ("<i></i><section></section><i></i>", [20, 70]),
+        ("<i></i><br><i></i>", [20, 40]),
+    ] {
+        let image = render(&format!(
+            "<main style='padding: 10px'><span style='outline: 2px solid red'>{content}</span></main>"
+        ));
+        for y in 0..100 {
+            let row = image[y * 320 * 4..][..320 * 4].chunks(4);
+            let mut reds = (row.enumerate()).filter(|(_, pixel)| pixel[..3] == [255, 0, 0]);
+            let ends = reds
+                .next()
+                .map(|first| (first.0, reds.last().unwrap_or(first).0));
+            if rows.contains(&y) {
+                assert_eq!(ends, Some((8, 31)), "{content} {y}");
+            } else if y == 45 && rows[1] == 70 {
+                assert_eq!(ends, None, "{content}");
+            }
+        }
+    }
+}
+
+#[test]
 fn radii_at_the_open_sides_do_not_count() {
     // The part is 40px wide and more than 60px high, so its two radii of 30px fit
     let image = render(

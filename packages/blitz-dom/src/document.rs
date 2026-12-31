@@ -2513,7 +2513,15 @@ impl BaseDocument {
             if !node.is_anonymous() && !parent.is_anonymous() {
                 return Some(node.id);
             }
-            node = parent;
+            // A line around the parts of a split inline box is not in it
+            let is_line = parent.is_split_inline()
+                && node.flags.is_inline_root()
+                && node.is_anonymous_block();
+            node = if is_line {
+                parent.unsplit_container()
+            } else {
+                parent
+            };
         }
     }
 
@@ -3593,7 +3601,16 @@ impl BaseDocument {
         // Non-atomic inline elements have no layout box of their own: return
         // the union of their per-line-box fragment rects.
         let bounds = match self.inline_fragment_rects(node_id) {
-            Some(rects) => rects.reduce(BoundingRect::union),
+            // Empty rects only count if there is nothing else, as in Chrome
+            Some(rects) => rects.reduce(|a, b| {
+                if b.width == 0.0 || b.height == 0.0 {
+                    a
+                } else if a.width == 0.0 || a.height == 0.0 {
+                    b
+                } else {
+                    a.union(b)
+                }
+            }),
             None => self.client_box_rect(node),
         };
         Some(bounds.unwrap_or_default())
@@ -3672,74 +3689,34 @@ impl BaseDocument {
             });
         }
 
-        // Client rects include transforms and intervening scroll offsets.
-        // Sticky inline offsets need only the shift, in layout coordinates.
-        if node.is_non_atomic_inline()
-            && self.in_sticky_subtree(node)
-            && self.has_client_boxes(node)
-        {
+        // Client rects include transforms and intervening scroll offsets. The offset is that of the
+        // first box.
+        if (node.is_non_atomic_inline() || node.is_split_inline()) && self.has_client_boxes(node) {
             let pos = node.offset_top_left();
-            let bounds = node
-                .inline_fragment_boxes()?
-                .map(|r| {
-                    kurbo::Rect::new(r.left as f64, r.top as f64, r.right as f64, r.bottom as f64)
-                })
-                .reduce(|a, b| a.union(b))?;
+            let bounds = node.inline_bounds(true)?;
             return Some(BoundingRect {
                 x: pos.x as f64,
                 y: pos.y as f64,
-                width: snap_to_layout_unit(bounds.width()),
-                height: snap_to_layout_unit(bounds.height()),
+                width: snap_to_layout_unit((bounds.right - bounds.left) as f64),
+                height: snap_to_layout_unit((bounds.bottom - bounds.top) as f64),
             });
         }
 
         // Nodes with their own layout box: use it directly
-        let Some(rects) = self.inline_fragment_rects(node_id) else {
-            let pos = node.offset_top_left();
-            let size = node.unrounded_layout().size;
-            #[cfg(feature = "writing-mode")]
-            let size = match node.containing_block() {
-                Some(parent) if self.nodes[parent].layout_data().writing_mode.is_vertical() => {
-                    size.transpose()
-                }
-                _ => size,
-            };
-            return Some(BoundingRect {
-                x: pos.x as f64,
-                y: pos.y as f64,
-                width: size.width as f64,
-                height: size.height as f64,
-            });
+        let pos = node.offset_top_left();
+        let size = node.unrounded_layout().size;
+        #[cfg(feature = "writing-mode")]
+        let size = match node.containing_block() {
+            Some(parent) if self.nodes[parent].layout_data().writing_mode.is_vertical() => {
+                size.transpose()
+            }
+            _ => size,
         };
-
-        // Union the per-line-box fragments into a single bounding box
-        let bounds = rects.reduce(BoundingRect::union)?;
-
-        // Resolve the offsetParent from the inline root (the root itself if it is positioned)
-        let inline_root = node.inline_root_ancestor()?;
-
-        // Fragment rects are viewport-relative; convert to document-relative
-        let scroll = self.client_scroll_offset(inline_root);
-        let mut x = bounds.x + scroll.x;
-        let mut y = bounds.y + scroll.y;
-        let offset_parent = if inline_root.is_offset_parent() {
-            Some(inline_root)
-        } else {
-            inline_root.offset_parent()
-        };
-        // Make the position relative to the offsetParent's padding edge
-        if let Some(parent) = offset_parent.filter(|parent| !parent.is_static_body()) {
-            let (parent_pos, parent_layout) = self.physical_unrounded_geometry(parent.id);
-            let border = parent_layout.border;
-            x -= (parent_pos.x + border.left) as f64;
-            y -= (parent_pos.y + border.top) as f64;
-        }
-
         Some(BoundingRect {
-            x,
-            y,
-            width: bounds.width,
-            height: bounds.height,
+            x: pos.x as f64,
+            y: pos.y as f64,
+            width: size.width as f64,
+            height: size.height as f64,
         })
     }
 
@@ -3769,11 +3746,11 @@ impl BaseDocument {
 
         // Only non-atomic inline elements lack their own layout box: they are
         // flattened into the containing inline root's text layout as style spans.
-        if !node.is_non_atomic_inline() || !self.has_client_boxes(node) {
+        if !self.has_client_boxes(node) {
             return None;
         }
         let fragments = node.inline_fragment_boxes()?;
-        let inline_root = node.inline_root_ancestor()?;
+        let inline_root = node.inline_fragments_origin()?;
 
         // Fragment boxes are relative to the inline root's border box.
         let (root_pos, _) = self.physical_unrounded_geometry(inline_root.id);
@@ -3956,7 +3933,11 @@ impl BaseDocument {
     pub fn find_text_position(&self, x: f32, y: f32) -> Option<(NodeId, usize)> {
         let hit = self.hit(x, y)?;
         let hit_node = self.get_node(hit.node_id)?;
-        let inline_root = hit_node.inline_root_ancestor()?;
+        // The parts of an inline box that blocks split are in several inline roots
+        let inline_root = match hit.inline_root {
+            Some(id) => self.get_node(id)?,
+            None => hit_node.inline_root_ancestor()?,
+        };
         let byte_offset = inline_root.text_offset_at_point(hit.x, hit.y)?;
         Some((inline_root.id, byte_offset))
     }

@@ -4,8 +4,11 @@ use std::collections::{HashMap, HashSet};
 
 use blitz_traits::node_id::NodeId;
 use parley::{BreakReason, PositionedLayoutItem};
+use style::computed_values::direction;
+use stylo_taffy::CopyStyleGetters as _;
 use taffy::{CoreStyle as _, Rect, ResolveOrZero as _};
 
+use crate::layout::construct::in_flow;
 use crate::layout::resolve_calc_value;
 use crate::node::{Node, TextLayout};
 
@@ -219,6 +222,138 @@ pub(crate) fn inline_fragments(
         fragment.rect.bottom += descent + (border.bottom + padding.bottom) * scale;
     }
     fragments
+}
+
+/// Collects the boxes of an inline box that is split.
+struct SplitBoxes<F> {
+    fragments: F,
+    /// The start of the lines, and the width of the block container
+    start: f32,
+    width: f32,
+    /// The bottom of what is before
+    y: f32,
+    boxes: Vec<(Rect<f32>, bool)>,
+    /// Only the first box is wanted
+    only_first: bool,
+    /// Whether the last box is around blocks that the next one can be with
+    in_blocks: bool,
+    /// Whether there is a box on a line since the last block
+    has_line: bool,
+}
+
+impl<F: Fn(&Node) -> Vec<Rect<f32>>> SplitBoxes<F> {
+    fn end_blocks(&mut self) {
+        self.has_line &= !self.in_blocks;
+        self.in_blocks = false;
+    }
+
+    /// The box is also where there is nothing of it on a line
+    fn end_lines(&mut self) {
+        if !self.has_line {
+            let (x, y) = (self.start, self.y);
+            let rect = Rect {
+                left: x,
+                right: x,
+                top: y,
+                bottom: y,
+            };
+            self.boxes.push((rect, false));
+        }
+    }
+
+    fn visit(&mut self, inline: &Node, inline_y: f32) {
+        for &id in inline.layout_children.borrow().iter().flatten() {
+            if self.only_first && !self.boxes.is_empty() {
+                return;
+            }
+            let node = inline.with(id);
+            if node.display_style().is_some_and(|it| it.is_none()) {
+                continue;
+            }
+            let layout = node.unrounded_layout();
+            let y = inline_y + layout.location.y;
+            if !in_flow(node) {
+                self.end_blocks();
+            } else if node.is_split_inline() {
+                self.end_blocks();
+                self.visit(node, y);
+                self.end_blocks();
+            } else if node.flags.is_inline_root() && node.is_anonymous_block() {
+                self.end_blocks();
+                for rect in (self.fragments)(node) {
+                    let rect = Rect {
+                        left: rect.left + layout.location.x,
+                        right: rect.right + layout.location.x,
+                        top: rect.top + y,
+                        bottom: rect.bottom + y,
+                    };
+                    self.boxes.push((rect, false));
+                    self.has_line = true;
+                }
+                self.y = y + layout.size.height;
+            } else {
+                if !self.in_blocks {
+                    self.end_lines();
+                    let rect = Rect {
+                        left: 0.0,
+                        right: self.width,
+                        top: y,
+                        bottom: y,
+                    };
+                    self.boxes.push((rect, true));
+                    self.in_blocks = true;
+                }
+                self.y = y + layout.size.height;
+                if let Some((rect, _)) = self.boxes.last_mut() {
+                    rect.bottom = self.y;
+                }
+            }
+        }
+    }
+}
+
+impl Node {
+    /// The boxes of an inline box that is split, in content order and relative to its layout box: the
+    /// `fragments` in each of its anonymous blocks, and one as wide as the block container around each
+    /// run of blocks (`true`). This is what Chrome has. There can be more than one with `only_first`,
+    /// but not all.
+    pub(crate) fn split_inline_boxes(
+        &self,
+        fragments: impl Fn(&Node) -> Vec<Rect<f32>>,
+        only_first: bool,
+    ) -> Vec<(Rect<f32>, bool)> {
+        if !self.is_split_inline() {
+            return Vec::new();
+        }
+        let size = self.unrounded_layout().size;
+        // The lines of a vertical mode are not in these coordinates
+        #[cfg(feature = "writing-mode")]
+        if self.layout_data().writing_mode.is_vertical() {
+            let rect = Rect {
+                left: 0.0,
+                right: size.width,
+                top: 0.0,
+                bottom: size.height,
+            };
+            return vec![(rect, true)];
+        }
+        let is_rtl = (self.unsplit_container().primary_styles())
+            .is_some_and(|style| style.clone_direction() == direction::T::Rtl);
+        let mut boxes = SplitBoxes {
+            fragments,
+            start: if is_rtl { size.width } else { 0.0 },
+            width: size.width,
+            y: 0.0,
+            boxes: Vec::new(),
+            only_first,
+            in_blocks: false,
+            has_line: false,
+        };
+        boxes.visit(self, 0.0);
+        boxes.end_blocks();
+        boxes.end_lines();
+        boxes.boxes
+    }
 }
 
 /// The fragments of the boxes with a border or padding.

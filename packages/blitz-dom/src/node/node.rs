@@ -717,7 +717,7 @@ impl Node {
     }
 
     /// Whether this is an anonymous block, and not generated content.
-    fn is_anonymous_block(&self) -> bool {
+    pub(crate) fn is_anonymous_block(&self) -> bool {
         self.is_anonymous()
             && self
                 .parent_node()
@@ -2042,6 +2042,7 @@ impl Node {
                             x,
                             y,
                             is_text: true,
+                            inline_root: Some(self.id),
                         });
                     }
                 }
@@ -2066,6 +2067,7 @@ impl Node {
                                 x: x / text_scale + offset.x,
                                 y: y / text_scale + offset.y,
                                 is_text: false,
+                                inline_root: Some(self.id),
                             });
                         }
                     }
@@ -2073,13 +2075,18 @@ impl Node {
             }
         }
 
-        // Self (this node)
-        if matches_self && !pointer_events_none {
+        // Self (this node). An inline box that is split is only beside the blocks in it.
+        let is_beside_block = || {
+            let boxes = self.split_inline_boxes(|_| Vec::new(), false);
+            (boxes.iter()).any(|(rect, is_block)| *is_block && rect.top <= y && y <= rect.bottom)
+        };
+        if matches_self && !pointer_events_none && (!self.is_split_inline() || is_beside_block()) {
             return Some(HitResult {
                 node_id: self.id,
                 x: x - content_box_offset.x,
                 y: y - content_box_offset.y,
                 is_text: false,
+                inline_root: self.flags.is_inline_root().then_some(self.id),
             });
         }
 
@@ -2289,8 +2296,18 @@ impl Node {
         }
     }
 
+    /// The node that the boxes of [`inline_fragment_boxes`](Self::inline_fragment_boxes) are
+    /// relative to: the inline root, or the element itself if blocks split it.
+    pub(crate) fn inline_fragments_origin(&self) -> Option<&Node> {
+        if self.is_split_inline() {
+            return Some(self);
+        }
+        self.inline_root_ancestor()
+    }
+
     /// The fragment boxes of a non-atomic inline element, in CSS pixels relative
-    /// to the border box of its inline root.
+    /// to the border box of its inline root. If blocks split it, there is also one around each run of
+    /// blocks, and they are relative to its own layout box.
     ///
     /// Returns `None` for nodes that have their own layout box.
     pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
@@ -2301,34 +2318,60 @@ impl Node {
         &self,
         apply_offsets: bool,
     ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
-        if !self.is_non_atomic_inline() {
-            return None;
-        }
-
-        let inline_root = self.inline_root_ancestor()?;
-        let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
-        let scale = inline_layout.layout.scale();
-        let offset = if apply_offsets {
-            self.sticky_offset()
+        // The layout box of a split inline box is shifted as a whole
+        let mut offset = crate::Point { x: 0.0, y: 0.0 };
+        let rects = if self.is_split_inline() {
+            let boxes = self.split_inline_boxes(|root| root.fragment_boxes_of(self.id), false);
+            boxes.into_iter().map(|(rect, _)| rect).collect()
+        } else if self.is_non_atomic_inline() {
+            if apply_offsets {
+                offset = self.sticky_offset();
+            }
+            let inline_root = self.inline_root_ancestor()?;
+            inline_root.element_data()?.inline_layout_data.as_ref()?;
+            inline_root.fragment_boxes_of(self.id)
         } else {
-            crate::Point { x: 0.0, y: 0.0 }
+            return None;
         };
-        let root_layout = inline_root.unrounded_layout();
-        let origin_x = root_layout.padding.left + root_layout.border.left + offset.x;
-        let origin_y = root_layout.padding.top
-            + root_layout.border.top
-            + inline_layout.block_offset
-            + offset.y;
-
-        // Bidirectional text can split the box on a line
-        let fragments = inline_root.inline_fragments(|node| node.id == self.id);
-        let rects = fragments.into_iter().map(|fragment| fragment.rect);
-        Some(rects.map(move |rect| taffy::Rect {
-            left: origin_x + rect.left / scale,
-            top: origin_y + rect.top / scale,
-            right: origin_x + rect.right / scale,
-            bottom: origin_y + rect.bottom / scale,
+        Some(rects.into_iter().map(move |rect| taffy::Rect {
+            left: rect.left + offset.x,
+            top: rect.top + offset.y,
+            right: rect.right + offset.x,
+            bottom: rect.bottom + offset.y,
         }))
+    }
+
+    /// What is around the boxes of a non-atomic inline element.
+    pub(crate) fn inline_bounds(&self, apply_offsets: bool) -> Option<taffy::Rect<f32>> {
+        (self.inline_fragment_boxes_with_offsets(apply_offsets)?).reduce(|a, b| taffy::Rect {
+            left: a.left.min(b.left),
+            right: a.right.max(b.right),
+            top: a.top.min(b.top),
+            bottom: a.bottom.max(b.bottom),
+        })
+    }
+
+    /// The boxes of the inline element `id` in the lines of this inline root, in CSS pixels relative
+    /// to its border box. Bidirectional text can split the box on a line.
+    pub(crate) fn fragment_boxes_of(&self, id: NodeId) -> Vec<taffy::Rect<f32>> {
+        let Some(inline_layout) =
+            (self.element_data()).and_then(|el| el.inline_layout_data.as_ref())
+        else {
+            return Vec::new();
+        };
+        let scale = inline_layout.layout.scale();
+        let layout = self.unrounded_layout();
+        let x = layout.padding.left + layout.border.left;
+        let y = layout.padding.top + layout.border.top + inline_layout.block_offset;
+        let fragments = self.inline_fragments(|node| node.id == id);
+        (fragments.iter().map(|fragment| fragment.rect))
+            .map(|rect| taffy::Rect {
+                left: x + rect.left / scale,
+                top: y + rect.top / scale,
+                right: x + rect.right / scale,
+                bottom: y + rect.bottom / scale,
+            })
+            .collect()
     }
 
     /// The fragments of the `wanted` non-atomic inline boxes in the lines of this inline root, in
@@ -2360,10 +2403,13 @@ impl Node {
                 x += first.left;
                 y += first.top;
             }
-            let Some(inline_root) = self.inline_root_ancestor() else {
+            let Some(inline_root) = self.inline_fragments_origin() else {
                 return crate::util::Point { x, y };
             };
-            if inline_root.is_offset_parent() && !inline_root.is_static_body() {
+            if inline_root.id != self.id
+                && inline_root.is_offset_parent()
+                && !inline_root.is_static_body()
+            {
                 let border = inline_root.final_layout().border;
                 return crate::util::Point {
                     x: x - border.left,
@@ -2387,6 +2433,14 @@ impl Node {
                 let border = parent.final_layout().border;
                 x -= border.left;
                 y -= border.top;
+                // Its padding edge is that of its first box
+                let first =
+                    parent.split_inline_boxes(|root| root.fragment_boxes_of(parent.id), true);
+                if let Some((first, _)) = first.first() {
+                    let edges = crate::layout::inline::InlineBoxEdges::new(parent, None);
+                    x -= first.left + edges.border.left;
+                    y -= first.top + edges.border.top;
+                }
                 break;
             }
             current = parent;
@@ -2397,6 +2451,9 @@ impl Node {
     /// CSSOM View's `clientWidth`: the width of the padding box (border box minus
     /// borders and scrollbar)
     pub fn client_width(&self) -> f32 {
+        if self.is_split_inline() {
+            return 0.0;
+        }
         let layout = self.final_layout();
         layout.size.width - layout.border.left - layout.border.right - layout.scrollbar_size.width
     }
@@ -2404,6 +2461,9 @@ impl Node {
     /// CSSOM View's `clientHeight`: the height of the padding box (border box minus
     /// borders and scrollbar)
     pub fn client_height(&self) -> f32 {
+        if self.is_split_inline() {
+            return 0.0;
+        }
         let layout = self.final_layout();
         layout.size.height - layout.border.top - layout.border.bottom - layout.scrollbar_size.height
     }
@@ -2421,6 +2481,9 @@ impl Node {
     }
 
     fn cssom_scroll_size(&self) -> taffy::Size<f32> {
+        if self.is_split_inline() {
+            return taffy::Size::ZERO;
+        }
         let size = self.scroll_size_with_legend();
         // The legend is no part of the scrolling area
         match self.legend_geometry() {

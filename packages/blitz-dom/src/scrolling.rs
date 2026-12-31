@@ -854,7 +854,8 @@ impl BaseDocument {
             self.scroll_sticky_ancestors(node_id, behavior, vertical, horizontal);
         }
         let node = &self.nodes[node_id];
-        let (target, target_size) = if node.is_non_atomic_inline() || sticky {
+        let is_inline = node.is_non_atomic_inline() || node.is_split_inline();
+        let (target, target_size) = if is_inline || sticky {
             let Some(rect) = self.get_client_bounding_rect(node_id) else {
                 return;
             };

@@ -385,217 +385,64 @@ impl BaseDocument {
         ancestors
     }
 
-    /// Collect all inline root nodes between start_node and end_node in document order.
-    /// Both start and end are assumed to be inline roots.
-    /// Returns the nodes in document order (from first to last).
+    /// The inline roots from `start_node` to `end_node`, both inline roots themselves and in any order,
+    /// in document order. Empty if one of them is not in the box tree.
+    ///
+    /// This walks the box tree: anonymous blocks have no place among the DOM nodes.
     pub fn collect_inline_roots_in_range(
         &self,
         start_node: NodeId,
         end_node: NodeId,
     ) -> Vec<NodeId> {
-        // Resolve nodes: for anonymous blocks, get (parent_id, Some(anon_id)); for regular, (node_id, None)
-        let (start_anchor, start_anon) = self.resolve_for_traversal(start_node);
-        let (end_anchor, end_anon) = self.resolve_for_traversal(end_node);
-
-        // If both are anonymous blocks with the same parent, just collect from layout_children
-        if start_anon.is_some() && end_anon.is_some() && start_anchor == end_anchor {
-            return self.collect_anonymous_siblings(start_anchor, start_node, end_node);
-        }
-
-        // Determine first/last based on document order (using anchors for comparison)
-        let (first_anchor, first_anon, last_anchor, last_anon) = match self
-            .compare_document_order(start_anchor, end_anchor)
-        {
-            Ordering::Less | Ordering::Equal => (start_anchor, start_anon, end_anchor, end_anon),
-            Ordering::Greater => (end_anchor, end_anon, start_anchor, start_anon),
-        };
-
         let mut result = Vec::new();
-        let mut found_first = false;
-
-        // Traverse tree in document order
-        for node_id in TreeTraverser::new(self) {
-            if !found_first {
-                if node_id == first_anchor {
-                    found_first = true;
-                    if let Some(anon_id) = first_anon {
-                        // First is anonymous: collect from this parent starting at anon_id
-                        // Stop at last_anchor if different parent, or last_anon if same parent
-                        let stop_at = if first_anchor == last_anchor {
-                            // Same parent: stop at last_anon
-                            last_anon
-                        } else {
-                            // Different parents: stop at last_anchor (which is a child of first_anchor)
-                            Some(last_anchor)
-                        };
-                        self.collect_layout_children_inline_roots(
-                            node_id,
-                            Some(anon_id),
-                            stop_at,
-                            &mut result,
-                        );
-                        // If we collected up to last, we're done
-                        if result.last() == Some(&last_anchor)
-                            || last_anon.is_some_and(|la| result.last() == Some(&la))
-                        {
-                            break;
-                        }
-                        continue;
-                    }
-                }
+        let mut last = None;
+        let mut stack: Vec<NodeId> = self
+            .try_root_element()
+            .map(|root| root.id)
+            .into_iter()
+            .collect();
+        while let Some(id) = stack.pop() {
+            let node = &self.nodes[id];
+            if node
+                .display_style()
+                .is_some_and(|display| display.is_none())
+            {
+                continue;
             }
-
-            if found_first {
-                if node_id == last_anchor {
-                    if let Some(anon_id) = last_anon {
-                        // Last is anonymous: collect up to anon_id (exclusive), then include anon_id
-                        self.collect_layout_children_inline_roots(
-                            node_id,
-                            None,
-                            Some(anon_id),
-                            &mut result,
-                        );
-                        // Include the last_anon itself (until is exclusive, so we add it here)
-                        if !result.contains(&anon_id) {
-                            result.push(anon_id);
-                        }
-                    } else {
-                        // Last is regular: include it if it's an inline root and not already collected
-                        let node = &self.nodes[node_id];
-                        if node.flags.is_inline_root() && !result.contains(&node_id) {
-                            result.push(node_id);
-                        }
-                    }
-                    break;
-                }
-
-                let node = &self.nodes[node_id];
-                if node.flags.is_inline_root() && !result.contains(&node_id) {
-                    result.push(node_id);
+            if last.is_none() && (id == start_node || id == end_node) {
+                last = Some(if id == start_node {
+                    end_node
                 } else {
-                    // For non-inline-root nodes, collect any inline roots from their layout_children
-                    // This handles intermediate block containers with anonymous block children
-                    self.collect_layout_children_inline_roots(
-                        node_id,
-                        None,
-                        Some(last_anchor),
-                        &mut result,
-                    );
-                }
+                    start_node
+                });
             }
-        }
-
-        result
-    }
-
-    /// Resolve a node for traversal purposes.
-    /// For anonymous blocks: returns (parent_id, Some(node_id))
-    /// For regular nodes: returns (node_id, None)
-    fn resolve_for_traversal(&self, node_id: NodeId) -> (NodeId, Option<NodeId>) {
-        let node = &self.nodes[node_id];
-        if node.is_anonymous() {
-            (node.parent.unwrap_or(node_id), Some(node_id))
-        } else {
-            (node_id, None)
-        }
-    }
-
-    /// Collect anonymous block siblings between start and end (inclusive)
-    /// Also recursively collects inline roots from any block children in between
-    fn collect_anonymous_siblings(
-        &self,
-        parent_id: NodeId,
-        start: NodeId,
-        end: NodeId,
-    ) -> Vec<NodeId> {
-        let parent = &self.nodes[parent_id];
-        let layout_children = parent.layout_children.borrow();
-        let Some(children) = layout_children.as_ref() else {
-            return Vec::new();
-        };
-
-        let start_idx = children.iter().position(|&id| id == start);
-        let end_idx = children.iter().position(|&id| id == end);
-
-        let (first_idx, last_idx) = match (start_idx, end_idx) {
-            (Some(s), Some(e)) if s <= e => (s, e),
-            (Some(s), Some(e)) => (e, s),
-            _ => return Vec::new(),
-        };
-
-        let mut result = Vec::new();
-        for &child_id in &children[first_idx..=last_idx] {
-            let child = &self.nodes[child_id];
-            if child.flags.is_inline_root() {
-                result.push(child_id);
-            } else {
-                // For non-inline-root children (block containers), collect all their inline roots
-                self.collect_all_inline_roots_in_subtree(child_id, &mut result);
+            if last.is_some() && node.flags.is_inline_root() {
+                result.push(id);
             }
-        }
-        result
-    }
-
-    /// Recursively collect all inline roots from a node's layout_children subtree
-    fn collect_all_inline_roots_in_subtree(&self, node_id: NodeId, result: &mut Vec<NodeId>) {
-        let node = &self.nodes[node_id];
-        let layout_children = node.layout_children.borrow();
-        let Some(children) = layout_children.as_ref() else {
-            return;
-        };
-
-        for &child_id in children.iter() {
-            let child = &self.nodes[child_id];
-            if child.flags.is_inline_root() {
-                result.push(child_id);
-            } else {
-                // Recurse into block children
-                self.collect_all_inline_roots_in_subtree(child_id, result);
+            if last == Some(id) {
+                return result;
             }
-        }
-    }
-
-    /// Collect inline roots from a parent's layout_children.
-    /// - `from`: If Some, start collecting from this node; if None, start from beginning
-    /// - `until`: If Some, stop when we reach this node OR a node that contains it; if None, collect to end
-    fn collect_layout_children_inline_roots(
-        &self,
-        parent_id: NodeId,
-        from: Option<NodeId>,
-        until: Option<NodeId>,
-        result: &mut Vec<NodeId>,
-    ) {
-        let parent = &self.nodes[parent_id];
-        let layout_children = parent.layout_children.borrow();
-        let Some(children) = layout_children.as_ref() else {
-            return;
-        };
-
-        let mut collecting = from.is_none(); // Start immediately if no 'from' specified
-        for &child_id in children.iter() {
-            if from == Some(child_id) {
-                collecting = true;
+            let mut children: Vec<NodeId> = node
+                .layout_children
+                .borrow()
+                .iter()
+                .flatten()
+                .copied()
+                .collect();
+            // `order` does not change the order in the document
+            if children.iter().any(|id| self.nodes[*id].order() != 0) {
+                children.sort_by_key(|&child_id| {
+                    let child = &self.nodes[child_id];
+                    let index = child.child_index().or_else(|| {
+                        let first = child.children.first()?;
+                        self.nodes[*first].child_index()
+                    });
+                    (node.after() == Some(child_id), index)
+                });
             }
-            if collecting {
-                // Stop without adding if this child contains the 'until' node (it will be processed later)
-                if let Some(until_id) = until {
-                    if self.is_ancestor_of(child_id, until_id) {
-                        break;
-                    }
-                }
-                // Stop before processing if this child IS the 'until' node
-                if until == Some(child_id) {
-                    break;
-                }
-                let child = &self.nodes[child_id];
-                if child.flags.is_inline_root() {
-                    result.push(child_id);
-                } else {
-                    // For non-inline-root children (block containers), recursively collect their inline roots
-                    self.collect_all_inline_roots_in_subtree(child_id, result);
-                }
-            }
+            stack.extend(children.into_iter().rev());
         }
+        Vec::new()
     }
 
     /// Check if `ancestor_id` is an ancestor of `descendant_id`

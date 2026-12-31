@@ -143,6 +143,7 @@ mod selectionchange_event;
 mod size_limit_keywords;
 mod size_limit_keywords_of_items;
 mod split_inline;
+mod split_inline_geometry;
 mod stale_dirty_descendants;
 mod stale_interaction_state;
 mod stale_node_mapping;
