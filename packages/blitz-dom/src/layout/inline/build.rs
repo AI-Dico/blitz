@@ -1,6 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{FloatedBox, FontContext, InlineBox, LayoutContext, WhiteSpaceCollapse};
+use std::collections::HashMap;
 use style::dom::TDocument as _;
 use style::{
     computed_values::position::T as PositionProperty,
@@ -37,6 +38,11 @@ struct InlineBoxes<'a> {
     width: Option<f32>,
     needs_width: bool,
     image_quirk: bool,
+    /// The anonymous tables in the content, by their first child
+    tables: HashMap<NodeId, NodeId>,
+    /// The last anonymous table, and the index of the next of its children, which are not boxes
+    /// in the line themselves
+    open_table: Option<(NodeId, usize)>,
 }
 
 fn has_inline_edges(node: &crate::Node, boxes: &mut InlineBoxes) -> bool {
@@ -217,6 +223,8 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                 .is_some_and(|d| d.inside() == DisplayInside::TableCell)
                 && cell.layout_style().size().width.is_auto()
         },
+        tables: HashMap::new(),
+        open_table: None,
     };
 
     let letter = root_node
@@ -256,6 +264,14 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         span: NodeId,
         letter: Letter,
     ) {
+        for &id in &node.anonymous_blocks {
+            if let Some(anonymous) = nodes.get(id)
+                && (anonymous.display_style()).is_some_and(|d| d.inside() == DisplayInside::Table)
+                && let Some(&first) = anonymous.children.first()
+            {
+                boxes.tables.insert(first, id);
+            }
+        }
         if let Some(before_id) = node.before() {
             build_inline_layout_recursive::<QUIRKS>(builder, boxes, nodes, before_id, span, letter);
         }
@@ -303,6 +319,18 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         span: NodeId,
         letter: Letter,
     ) {
+        // Table parts are in an anonymous table, together with the white space between them.
+        let mut node_id = node_id;
+        if let Some((table, next)) = boxes.open_table.take()
+            && nodes[table].children.get(next) == Some(&node_id)
+        {
+            boxes.open_table = Some((table, next + 1));
+            return;
+        }
+        if let Some(&table) = boxes.tables.get(&node_id) {
+            boxes.open_table = Some((table, 1));
+            node_id = table;
+        }
         let node = &nodes[node_id];
 
         let style = node.primary_styles();

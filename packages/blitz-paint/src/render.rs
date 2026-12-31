@@ -793,16 +793,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     backdrop_filter,
                     |scene| {
                         if paints_own_box {
-                            if node
-                                .flags
-                                .contains(blitz_dom::node::NodeFlags::IN_STICKY_ROW)
-                            {
-                                cx.draw_sticky_row_background(scene, border_box);
-                            }
+                            cx.draw_row_background_of_positioned_cell(scene);
                             cx.swap_frame(&mut own_box);
                             cx.draw_background(scene);
                             cx.draw_inset_box_shadow(scene);
                             cx.swap_frame(&mut own_box);
+                            cx.draw_collapsed_borders_of_cell(scene);
                         }
                         cx.draw_table_row_backgrounds(scene);
                         cx.draw_table_borders(scene);
@@ -1176,35 +1172,6 @@ impl ElementCx<'_, '_> {
                     stroke_color.multiply_alpha(opacity),
                     None,
                     &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
-                    AntiAliasing::Enabled,
-                );
-            }
-        }
-    }
-
-    // Flattened sticky rows paint through their cells, above the body.
-    fn draw_sticky_row_background(&self, scene: &mut impl PaintScene, border_box: Rect) {
-        let row = self.node.parent_node();
-        for part in [row.and_then(Node::parent_node), row].into_iter().flatten() {
-            if !part.flags.contains(blitz_dom::node::NodeFlags::IS_STICKY) {
-                continue;
-            }
-            let shift = part.sticky_offset();
-            if shift.x == 0. && shift.y == 0. {
-                continue;
-            }
-            if let Some(style) = part.primary_styles() {
-                let color = style
-                    .get_background()
-                    .background_color
-                    .resolve_to_absolute(&style.clone_color())
-                    .as_srgb_color();
-                scene.fill(
-                    Fill::NonZero,
-                    self.transform,
-                    color,
-                    None,
-                    &border_box,
                     AntiAliasing::Enabled,
                 );
             }

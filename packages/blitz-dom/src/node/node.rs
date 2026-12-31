@@ -68,8 +68,6 @@ bitflags! {
         const HAS_STICKY_INLINES = 0b00010000;
         /// A cached constraint may refer to this node even if it is not sticky.
         const STICKY_DEPENDENCY = 0b01000000;
-        /// Cell painted in place of its flattened sticky row or row group.
-        const IN_STICKY_ROW = 0b10000000;
         /// An HTML image with no usable source or a failed request (not pending).
         const IMAGE_UNAVAILABLE = 1 << 8;
         /// Between a `::first-letter` rule's block and the text it styles, both ends included:
@@ -1587,9 +1585,25 @@ impl Node {
     }
 
     pub fn z_index(&self) -> i32 {
-        self.primary_styles()
-            .map(|s| s.clone_z_index().integer_or(0))
-            .unwrap_or(0)
+        // The cells stand for their positioned row group and row, whose stacking contexts are
+        // around them.
+        let of_row = self.row_and_group().filter_map(Node::stacking_z_index);
+        of_row.last().unwrap_or_else(|| {
+            self.primary_styles()
+                .map(|s| s.clone_z_index().integer_or(0))
+                .unwrap_or(0)
+        })
+    }
+
+    /// The `z-index` at which a positioned box is a stacking context because of its position
+    fn stacking_z_index(&self) -> Option<i32> {
+        let style = self.primary_styles()?;
+        let z_index = style.clone_z_index();
+        match style.clone_position() {
+            Position::Static => None,
+            Position::Sticky | Position::Fixed => Some(z_index.integer_or(0)),
+            _ => (!z_index.is_auto()).then(|| z_index.integer_or(0)),
+        }
     }
 
     // https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Stacking_context#features_creating_stacking_contexts
@@ -1598,7 +1612,10 @@ impl Node {
             return false;
         };
 
-        if self.flags.contains(NodeFlags::IN_STICKY_ROW) {
+        if self
+            .row_and_group()
+            .any(|part| part.stacking_z_index().is_some())
+        {
             return true;
         }
         let position = style.clone_position();
@@ -1868,21 +1885,18 @@ impl Node {
             let Some(child) = self.tree().get(*child_id) else {
                 continue;
             };
-            let child_position = child.position();
             let mut child_x = x;
             let mut child_y = y;
-            if child_position.is_absolutely_positioned() {
-                // Fixed-position children of the root element are positioned
-                // against the viewport and do not scroll with it. (A fixed box
-                // whose containing block is a transformed ancestor scrolls with
-                // that ancestor like any other out-of-flow box.)
-                if child.is_fixed_to_viewport() {
-                    child_x -= self.scroll_offset().x as f32;
-                    child_y -= self.scroll_offset().y as f32;
-                    let viewport_scroll = self.tree().viewport_scroll();
-                    child_x -= viewport_scroll.x as f32;
-                    child_y -= viewport_scroll.y as f32;
-                }
+            // Fixed-position children of the root element are positioned
+            // against the viewport and do not scroll with it. (A fixed box
+            // whose containing block is a transformed ancestor scrolls with
+            // that ancestor like any other out-of-flow box.)
+            if child.is_fixed_to_viewport() {
+                child_x -= self.scroll_offset().x as f32;
+                child_y -= self.scroll_offset().y as f32;
+                let viewport_scroll = self.tree().viewport_scroll();
+                child_x -= viewport_scroll.x as f32;
+                child_y -= viewport_scroll.y as f32;
             } else if let Some(offset) = child.lifted_paint_offset(self.id) {
                 child_x -= offset.x;
                 child_y -= offset.y;

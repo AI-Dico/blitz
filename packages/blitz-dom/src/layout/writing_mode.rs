@@ -461,6 +461,29 @@ mod tests {
     }
 }
 
+/// A rectangle in the coordinates of a box of physical size `size` that runs in `wm`, in physical
+/// coordinates
+pub(super) fn physical_rect_in(
+    rect: taffy::Rect<f32>,
+    wm: WritingMode,
+    size: Size<f32>,
+) -> taffy::Rect<f32> {
+    if !wm.is_vertical() {
+        return rect;
+    }
+    let (left, right) = if wm.is_vertical_lr() {
+        (rect.top, rect.bottom)
+    } else {
+        (size.width - rect.bottom, size.width - rect.top)
+    };
+    taffy::Rect {
+        left,
+        right,
+        top: rect.left,
+        bottom: rect.right,
+    }
+}
+
 /// `logical`, written by a placing algorithm running in `placer_wm` within a box of physical size
 /// `placer_size`, in physical coordinates.
 fn physical_layout(

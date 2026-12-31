@@ -9,12 +9,15 @@ use crate::node::NodeFlags;
 use crate::stylo::BlitzNode;
 use crate::tree::NodeTree;
 use crate::{
-    BaseDocument, net::ImageHandler, node::ImageResourceData, node::Status, util::ImageLayerKind,
+    BaseDocument, Node, net::ImageHandler, node::ImageResourceData, node::Status,
+    util::ImageLayerKind,
 };
+use smallvec::SmallVec;
 use style::matching::StyleChange;
 use style::properties::ComputedValues;
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::{PseudoElement, RestyleDamage};
+use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::StylesheetGuards;
 use style::url::ComputedUrl;
 use style::values::generics::image::Image as StyloImage;
@@ -176,10 +179,18 @@ impl BaseDocument {
             node.invalidate_layout_cache();
             invalidate_anonymous_ancestors = true;
             damage.remove(ONLY_RELAYOUT);
+            // Rows in an anonymous table have no layout parent that leads to it.
+            for id in node.anonymous_blocks.clone() {
+                if let Some(anonymous) = self.nodes.get_mut(id)
+                    && anonymous.flags.is_table_root()
+                {
+                    anonymous.invalidate_layout_cache();
+                }
+            }
         }
 
         // Store damage for current node
-        node.set_damage(damage);
+        self.nodes[node_id].set_damage(damage);
 
         // Anonymous boxes between this node and its nearest element ancestor
         // are not visited by the DOM walk, so invalidate them here by walking
@@ -233,26 +244,8 @@ impl BaseDocument {
             return RestyleDamage::empty();
         }
 
-        // Cascade once from the owner, sharing the result across its anonymous boxes. Those of
-        // a table, row group or row are cells, those of other containers blocks.
-        let is_cell = |id: &NodeId| {
-            let display = self.nodes.get(*id).and_then(|node| node.display_style());
-            display.is_some_and(|d| d.inside() == DisplayInside::TableCell)
-        };
-        let pseudo = if self.nodes[node_id].anonymous_blocks.iter().any(is_cell) {
-            PseudoElement::ServoAnonymousTableCell
-        } else {
-            PseudoElement::ServoAnonymousBox
-        };
-        let style = {
-            let Some(parent_style) = self.nodes[node_id].primary_styles() else {
-                return RestyleDamage::empty();
-            };
-            let read_guard = self.guard.read();
-            let guards = StylesheetGuards::same(&read_guard);
-            self.stylist
-                .style_for_anonymous::<BlitzNode>(&guards, &pseudo, &parent_style)
-        };
+        // Cascade once from the owner for each kind of anonymous box that it has.
+        let mut styles: SmallVec<[(PseudoElement, ServoArc<ComputedValues>); 2]> = SmallVec::new();
 
         // Inline roots also read non-inherited overflow properties from their owner.
         let owner_relayout = self.nodes[node_id]
@@ -263,6 +256,34 @@ impl BaseDocument {
         let anonymous_blocks = std::mem::take(&mut self.nodes[node_id].anonymous_blocks);
         let mut damage_for_parent = RestyleDamage::empty();
         for &anonymous_id in &anonymous_blocks {
+            let Some(display) = (self.nodes.get(anonymous_id)).and_then(Node::display_style) else {
+                continue;
+            };
+            let pseudo = match (display.outside(), display.inside()) {
+                (_, DisplayInside::TableCell) => PseudoElement::ServoAnonymousTableCell,
+                (DisplayOutside::Inline, DisplayInside::Table) => PseudoElement::ServoTableWrapper,
+                (_, DisplayInside::Table) => PseudoElement::ServoAnonymousTable,
+                _ => PseudoElement::ServoAnonymousBox,
+            };
+            let known = styles.iter().find(|(kind, _)| *kind == pseudo);
+            let style = match known {
+                Some((_, style)) => style.clone(),
+                None => {
+                    let Some(parent_style) = self.nodes[node_id].primary_styles() else {
+                        break;
+                    };
+                    let read_guard = self.guard.read();
+                    let guards = StylesheetGuards::same(&read_guard);
+                    let style = self.stylist.style_for_anonymous::<BlitzNode>(
+                        &guards,
+                        &pseudo,
+                        &parent_style,
+                    );
+                    drop(parent_style);
+                    styles.push((pseudo, style.clone()));
+                    style
+                }
+            };
             let (mut damage, changed) = {
                 // Skip boxes whose node, style data, or previous style is unavailable.
                 let Some(node) = self.nodes.get_mut(anonymous_id) else {

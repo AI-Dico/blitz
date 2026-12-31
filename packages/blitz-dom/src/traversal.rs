@@ -366,7 +366,7 @@ impl BaseDocument {
         let mut node = &self.nodes[node_id];
         while let Some(parent_id) = node.parent {
             let parent = &self.nodes[parent_id];
-            path.push(parent.index_of_child(node.id).unwrap_or(usize::MAX));
+            path.push(node.child_index().unwrap_or(usize::MAX));
             node = parent;
         }
         path.reverse();

@@ -73,6 +73,8 @@ pub(crate) struct LayoutChildren {
     /// These are recorded on the container node so they can be deallocated the
     /// next time it is reconstructed.
     pub(crate) anonymous_blocks: ThinVec<NodeId>,
+    /// The anonymous table that the next child goes into if it is a table part
+    anonymous_table_id: Option<NodeId>,
     /// The rendered legend of the container. It is not in line with the other children, and ends
     /// up before them.
     legend: Option<NodeId>,
@@ -85,7 +87,46 @@ impl LayoutChildren {
             return;
         }
         self.maybe_push_anon_block(doc);
+        self.anonymous_table_id = None;
         self.children.push(child_id);
+    }
+
+    /// CSS 2.1 17.2.1: consecutive table parts outside of a table share an anonymous one, whatever
+    /// white space is between them. Boxes without a place in the flow do not separate them.
+    /// Returns whether the child has been dealt with.
+    fn push_into_anonymous_table(
+        &mut self,
+        container_node_id: NodeId,
+        child_id: NodeId,
+        doc: &mut BaseDocument,
+    ) -> bool {
+        let child = &doc.nodes[child_id];
+        if is_table_part(child) {
+            self.maybe_push_anon_block(doc);
+            let table = self.anonymous_table_id.unwrap_or_else(|| {
+                let pseudo = PseudoElement::ServoAnonymousTable;
+                let table = doc.create_anonymous_box(container_node_id, &pseudo);
+                self.children.push(table);
+                self.anonymous_blocks.push(table);
+                table
+            });
+            self.anonymous_table_id = Some(table);
+            doc.nodes[table].children.push(child_id);
+            return true;
+        }
+        let Some(table) = self.anonymous_table_id else {
+            return false;
+        };
+        if child.is_whitespace_node() {
+            doc.nodes[table].children.push(child_id);
+            return true;
+        }
+        let is_hidden = child.display_style().is_some_and(|d| d.is_none());
+        if is_hidden || child.is_out_of_flow() {
+            self.children.push(child_id);
+            return true;
+        }
+        false
     }
 
     /// Append all layout children in `slice`.
@@ -125,6 +166,7 @@ impl LayoutChildren {
         child_id: NodeId,
         doc: &mut BaseDocument,
     ) {
+        self.anonymous_table_id = None;
         if self.anonymous_block_id.is_none() {
             self.create_anonymous_block(container_node_id, doc);
         }
@@ -261,6 +303,10 @@ fn push_hoisted_child(
         return;
     }
     if let Some(wrap_ctx) = wrap {
+        if out.push_into_anonymous_table(wrap_ctx.container_node_id, child_id, doc) {
+            return;
+        }
+        let child = &doc.nodes[child_id];
         let display_outside = if child.is_or_contains_block() {
             DisplayOutside::Block
         } else {
@@ -321,6 +367,8 @@ struct FlowClassification {
     all_inline: bool,
     all_out_of_flow: bool,
     has_contents: bool,
+    /// A table part, which needs a table around it
+    has_table_part: bool,
     /// An in-flow inline-level child that is laid out in an anonymous block (text, or an inline box without block content).
     has_inline_level: bool,
 }
@@ -332,6 +380,7 @@ impl Default for FlowClassification {
             all_inline: true,
             all_out_of_flow: true,
             has_contents: false,
+            has_table_part: false,
             has_inline_level: false,
         }
     }
@@ -406,9 +455,11 @@ fn classify_flow_children(
             classification.all_out_of_flow = false;
             match display.outside() {
                 DisplayOutside::None => {}
-                DisplayOutside::Block
-                | DisplayOutside::TableCaption
-                | DisplayOutside::InternalTable => classification.all_inline = false,
+                DisplayOutside::Block => classification.all_inline = false,
+                DisplayOutside::TableCaption | DisplayOutside::InternalTable => {
+                    classification.all_inline = false;
+                    classification.has_table_part = true;
+                }
                 DisplayOutside::Inline | DisplayOutside::InternalRuby => {
                     classification.all_block = false;
 
@@ -713,9 +764,8 @@ fn collect_layout_children_with_wrap(
         }
 
         // Flow, FlowRoot and TableCell, plus internal table displays (row,
-        // row group, column, ...) occurring outside of a table. Blitz does
-        // not yet generate anonymous table wrapper boxes for the latter, so
-        // they are laid out as flow containers, which crucially ensures
+        // row group, column, ...) without a table around them. The latter are
+        // laid out as flow containers, which crucially ensures
         // their text children get wrapped rather than being pushed as bare
         // layout children (text nodes carry no style and cannot be laid out
         // as block/flex/grid items).
@@ -770,7 +820,10 @@ fn collect_layout_children_with_wrap(
 
             // If the children are either all inline or all block then simply return the regular children
             // as the layout children
-            if classification.all_block & !classification.has_contents {
+            if classification.all_block
+                & !classification.has_contents
+                & !classification.has_table_part
+            {
                 return push_non_whitespace_children_and_pseudos(
                     &mut out.children,
                     &doc.nodes[container_node_id],
@@ -1163,6 +1216,11 @@ fn collect_complex_layout_children(
                 collect_layout_children_with_wrap(doc, child_id, out, wrap)
             }
         }
+        // A table part, or white space after one. Flex and grid items are never table parts.
+        else if child_flow == ChildFlow::Block
+            && out.push_into_anonymous_table(container_node_id, child_id, doc)
+        {
+        }
         // Push nodes that need wrapping into the current "anonymous block container".
         // If there is not an open one then we create one.
         else if needs_wrap(
@@ -1330,6 +1388,44 @@ fn create_checkbox_input(doc: &mut BaseDocument, input_element_id: NodeId) {
     }
 }
 
+/// Whether a node outside of a table needs an anonymous one around it
+fn is_table_part(node: &Node) -> bool {
+    let is_part = node.display_style().is_some_and(|display| {
+        matches!(
+            display.outside(),
+            DisplayOutside::TableCaption | DisplayOutside::InternalTable
+        )
+    });
+    is_part && node.element_data().is_some()
+}
+
+/// The last anonymous table in inline content, if no other box has come after it, and the white
+/// space and comments since its last part
+type OpenTable = Option<(NodeId, ThinVec<NodeId>)>;
+
+/// Put a table part in inline content into an anonymous inline-level table, which it shares with
+/// the parts before it.
+fn push_into_inline_table(
+    doc: &mut BaseDocument,
+    node_id: NodeId,
+    layout_children: &mut ThinVec<NodeId>,
+    open_table: &mut OpenTable,
+) {
+    let (table, gap) = open_table.get_or_insert_with(|| {
+        // The parent owns the table, as it does the anonymous cells of a table.
+        let parent_id = doc.nodes[node_id].parent.unwrap();
+        let table = doc.create_anonymous_box(parent_id, &PseudoElement::ServoTableWrapper);
+        doc.nodes[parent_id].anonymous_blocks.push(table);
+        // The new box carries damage, so the pass that clears it must come by.
+        doc.nodes[parent_id].mark_damaged();
+        layout_children.push(table);
+        (table, ThinVec::new())
+    });
+    let children = &mut doc.nodes[*table].children;
+    children.append(gap);
+    children.push(node_id);
+}
+
 /// Find and return the "layout_children" (inline boxes) for an inline layout
 /// without actually constructing the layout. This allows us to defer the expensive
 /// construction of the Parley layout (which invokes text shaping) to a paralell phase.
@@ -1341,6 +1437,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
     flush_inline_pseudos_recursive(doc, inline_context_root_node_id);
     let mut first_letter =
         letter_layout(&doc.nodes[inline_context_root_node_id]).map(|_| inline_context_root_node_id);
+    let mut open_table = None;
 
     iter_children_and_pseudos!(doc.nodes[inline_context_root_node_id], |child_id| {
         find_inline_layout_embedded_boxes_recursive(
@@ -1349,6 +1446,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
             child_id,
             layout_children,
             &mut first_letter,
+            &mut open_table,
         );
     });
 
@@ -1377,6 +1475,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         node_id: NodeId,
         layout_children: &mut ThinVec<NodeId>,
         first_letter: &mut Option<NodeId>,
+        open_table: &mut OpenTable,
     ) {
         let node = &mut doc.nodes[node_id];
 
@@ -1410,6 +1509,11 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                         if first_letter.is_some() && in_flow(node) {
                             *first_letter = None;
                         }
+                        if is_table_part(node) {
+                            push_into_inline_table(doc, node_id, layout_children, open_table);
+                            return;
+                        }
+                        *open_table = None;
                         layout_children.push(node_id);
                         return;
                     }
@@ -1418,6 +1522,7 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                 node.flags.remove(NodeFlags::ON_FIRST_LETTER_PATH);
                 doc.discard_layout_box(node_id);
                 if let Some(child_parent) = child_parent {
+                    *open_table = None;
                     iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
                         find_inline_layout_embedded_boxes_recursive(
                             doc,
@@ -1425,12 +1530,21 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                             child_id,
                             layout_children,
                             first_letter,
+                            open_table,
                         );
                     });
+                    *open_table = None;
                 }
             }
             NodeData::Comment { .. } | NodeData::Text(_) => {
                 node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
+                if matches!(node.data, NodeData::Comment { .. }) || node.is_whitespace_node() {
+                    if let Some((_, gap)) = open_table {
+                        gap.push(node_id);
+                    }
+                } else {
+                    *open_table = None;
+                }
                 if let Some(root) = *first_letter
                     && let NodeData::Text(data) = &doc.nodes[node_id].data
                 {

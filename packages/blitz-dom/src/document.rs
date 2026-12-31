@@ -3594,11 +3594,25 @@ impl BaseDocument {
     }
 
     fn client_box_rect(&self, node: &Node) -> Option<BoundingRect> {
-        if let Some(cells) = self.sticky_table_cells(node.id) {
-            return cells
-                .iter()
-                .filter_map(|&cell| self.client_box_rect(&self.nodes[cell]))
-                .reduce(BoundingRect::union);
+        if let Some((table, rect)) = self.table_part_rect(node.id) {
+            if !self.has_client_boxes(node) {
+                return None;
+            }
+            let (pos, _) = self.physical_unrounded_geometry(table);
+            let shift = self.sticky_shift_of_table_part(node.id);
+            let scroll = self.client_scroll_offset(&self.nodes[table]);
+            let transform = if self.in_sticky_subtree(node) {
+                self.client_transform(&self.nodes[table])
+            } else {
+                kurbo::Affine::IDENTITY
+            };
+            let origin = (
+                (pos.x + rect.left + shift.x) as f64 - scroll.x,
+                (pos.y + rect.top + shift.y) as f64 - scroll.y,
+            );
+            let size = (rect.right - rect.left, rect.bottom - rect.top);
+            let rect = kurbo::Rect::from_origin_size(origin, (size.0 as f64, size.1 as f64));
+            return Some(BoundingRect::transformed(rect, transform));
         }
         let (pos, layout) = self.physical_box_geometry(node)?;
         let size = layout.size;
@@ -3630,11 +3644,26 @@ impl BaseDocument {
     pub fn offset_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
         let node = self.get_node(node_id)?;
 
-        if let Some(cells) = self.sticky_table_cells(node_id) {
-            return cells
-                .iter()
-                .filter_map(|&cell| self.offset_rect(cell))
-                .reduce(BoundingRect::union);
+        if let Some((table_id, rect)) = self.table_part_rect(node_id) {
+            let table = &self.nodes[table_id];
+            let shift = self.sticky_shift_of_table_part(node_id);
+            // The layout location of a table with captions is that of its rows.
+            let captions = table.caption_insets();
+            let origin = if table.is_offset_parent() {
+                let border = table.final_layout().border;
+                crate::util::Point {
+                    x: -border.left,
+                    y: -border.top,
+                }
+            } else {
+                table.offset_top_left()
+            };
+            return Some(BoundingRect {
+                x: (origin.x + rect.left - captions.left + shift.x) as f64,
+                y: (origin.y + rect.top - captions.top + shift.y) as f64,
+                width: (rect.right - rect.left) as f64,
+                height: (rect.bottom - rect.top) as f64,
+            });
         }
 
         // Client rects include transforms and intervening scroll offsets.

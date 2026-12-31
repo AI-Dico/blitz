@@ -665,6 +665,16 @@ th {
     display: table-cell;
 }
 
+/* The table around parts that are not in one */
+*|*::-servo-anonymous-table {
+    display: table;
+}
+
+/* The same in inline content. Nothing else uses this pseudo-element. */
+*|*::-servo-table-wrapper {
+    display: inline-table;
+}
+
 table[bordercolor]>tbody,
 table[bordercolor]>thead,
 table[bordercolor]>tfoot,

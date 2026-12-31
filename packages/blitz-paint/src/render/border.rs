@@ -1,12 +1,16 @@
 use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
+use blitz_dom::Node;
 use blitz_dom::node::SpecialElementData;
 use kurbo::{BezPath, Cap, Circle, Insets, Join, PathEl, Point, Rect, Shape as _, Stroke, Vec2};
 use peniko::{BlendMode, Color, Fill};
 use smallvec::SmallVec;
 use style::{
-    computed_values::border_collapse::T as BorderCollapse,
-    values::computed::{BorderStyle, Color as StyloColor, OutlineStyle},
+    computed_values::{border_collapse::T as BorderCollapse, position::T as Position},
+    values::{
+        computed::{BorderStyle, Color as StyloColor, OutlineStyle},
+        specified::box_::DisplayInside,
+    },
 };
 
 use crate::{
@@ -616,6 +620,17 @@ impl ElementCx<'_, '_> {
             return;
         }
 
+        // A positioned row group takes its borders along: its cells paint them.
+        let moved_rows: Vec<bool> = table
+            .rows
+            .iter()
+            .map(|row| {
+                let group = row.group.and_then(|group| self.context.dom.get_node(group));
+                group.is_some_and(is_positioned)
+            })
+            .collect();
+        let is_moved = |row: usize| moved_rows.get(row).copied().unwrap_or(false);
+
         // The borders are laid out as the gutters between the tracks, and as the border
         // of the table around them. Track positions are relative to the table's border box.
         let border_width = table.style.gap.map(|gap| gap.into_raw().value() as f64);
@@ -638,18 +653,24 @@ impl ElementCx<'_, '_> {
 
         // Horizontal borders: the outer edges, then the gutters between adjacent row tracks.
         // The vertical borders are drawn between them so that no corner is painted twice.
-        if outer_border_style.border_top_style != BorderStyle::Hidden {
+        let last_row = moved_rows.len().saturating_sub(1);
+        if outer_border_style.border_top_style != BorderStyle::Hidden && !is_moved(0) {
             fill(left, top, right, top + border_width.height);
         }
-        if outer_border_style.border_bottom_style != BorderStyle::Hidden {
+        if outer_border_style.border_bottom_style != BorderStyle::Hidden && !is_moved(last_row) {
             fill(left, bottom - border_width.height, right, bottom);
         }
-        for (prev, next) in rows.iter().zip(rows.iter().skip(1)) {
-            fill(left, prev.end as f64, right, next.start as f64);
+        for (index, (prev, next)) in rows.iter().zip(rows.iter().skip(1)).enumerate() {
+            if !(is_moved(index) && is_moved(index + 1)) {
+                fill(left, prev.end as f64, right, next.start as f64);
+            }
         }
 
         // Vertical borders, one segment per row
-        for row in rows.iter() {
+        for (index, row) in rows.iter().enumerate() {
+            if is_moved(index) {
+                continue;
+            }
             let (y0, y1) = (row.start as f64, row.end as f64);
             if outer_border_style.border_left_style != BorderStyle::Hidden {
                 fill(left, y0, left + border_width.width, y1);
@@ -660,6 +681,61 @@ impl ElementCx<'_, '_> {
             for (prev, next) in cols.iter().zip(cols.iter().skip(1)) {
                 fill(prev.end as f64, y0, next.start as f64, y1);
             }
+        }
+    }
+
+    /// Paint the collapsed borders around a cell of a positioned row group. They are not where the
+    /// tracks of the table are.
+    pub(crate) fn draw_collapsed_borders_of_cell(&self, scene: &mut impl PaintScene) {
+        let mut parts = self.node.row_and_group();
+        if !parts.any(|part| is_positioned(part) && is_row_group(part)) {
+            return;
+        }
+        let dom = self.context.dom;
+        let Some((table_node, _)) = dom.table_of_cell(self.node) else {
+            return;
+        };
+        let Some(SpecialElementData::TableRoot(table)) = table_node
+            .element_data()
+            .map(|element| &element.special_data)
+        else {
+            return;
+        };
+        let Some(border) = table
+            .border_style
+            .as_deref()
+            .filter(|_| table.border_collapse == BorderCollapse::Collapse)
+        else {
+            return;
+        };
+        let current_color = table_node.primary_styles().unwrap().clone_color();
+        let color = border
+            .border_top_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        if color == Color::TRANSPARENT || border.border_top_style.none_or_hidden() {
+            return;
+        }
+        let gap = dom.table_gap(table_node);
+        let inner = self.frame.border_box;
+        let outer = inner.inflate(
+            gap.width as f64 * self.scale,
+            gap.height as f64 * self.scale,
+        );
+        for shape in [
+            Rect::new(outer.x0, outer.y0, outer.x1, inner.y0),
+            Rect::new(outer.x0, inner.y1, outer.x1, outer.y1),
+            Rect::new(outer.x0, inner.y0, inner.x0, inner.y1),
+            Rect::new(inner.x1, inner.y0, outer.x1, inner.y1),
+        ] {
+            scene.fill(
+                Fill::NonZero,
+                self.transform,
+                color,
+                None,
+                &shape,
+                AntiAliasing::Enabled,
+            );
         }
     }
 
@@ -687,4 +763,19 @@ impl ElementCx<'_, '_> {
         let frame = self.frame.outline_as_border(width, offset);
         self.draw_border_frame(scene, &frame, [BorderSide { style, color }; 4]);
     }
+}
+
+fn is_positioned(node: &Node) -> bool {
+    node.position() != Position::Static
+}
+
+fn is_row_group(node: &Node) -> bool {
+    node.display_style().is_some_and(|display| {
+        matches!(
+            display.inside(),
+            DisplayInside::TableRowGroup
+                | DisplayInside::TableHeaderGroup
+                | DisplayInside::TableFooterGroup
+        )
+    })
 }

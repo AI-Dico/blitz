@@ -146,9 +146,7 @@ impl BaseDocument {
         if !self.nodes[id].flags.contains(NodeFlags::STICKY_DEPENDENCY) {
             return;
         }
-        self.nodes[id]
-            .flags
-            .remove(NodeFlags::STICKY_DEPENDENCY | NodeFlags::IN_STICKY_ROW);
+        self.nodes[id].flags.remove(NodeFlags::STICKY_DEPENDENCY);
         self.sticky_by_scroller.remove(&Some(id));
         let mut entries = std::mem::take(&mut self.sticky_nodes);
         for (&other, entry) in &mut entries {
@@ -220,10 +218,6 @@ impl BaseDocument {
                 }
                 if let Some(root) = c.inline_root {
                     self.nodes[root].flags.insert(NodeFlags::HAS_STICKY_INLINES);
-                } else {
-                    for &cell in &c.shift_targets {
-                        self.nodes[cell].flags.insert(NodeFlags::IN_STICKY_ROW);
-                    }
                 }
             }
             true
@@ -312,18 +306,38 @@ impl BaseDocument {
             self.nodes[root].flags.remove(NodeFlags::HAS_STICKY_INLINES);
         }
         for target in &c.shift_targets {
-            self.nodes[*target].flags.remove(NodeFlags::IN_STICKY_ROW);
             if let Some(data) = self.nodes[*target].try_layout_data_mut() {
                 data.sticky_source = None;
             }
         }
     }
 
-    /// Rows have no independent layout box. Their cells are laid out directly
-    /// in the table, and carry the row's shift for paint and hit testing.
-    pub(crate) fn sticky_table_cells(&self, id: NodeId) -> Option<&[NodeId]> {
-        let c = self.sticky_nodes.get(&id)?.constraints.as_ref()?;
-        (c.inline_root.is_none() && !c.shift_targets.is_empty()).then_some(&c.shift_targets)
+    /// The shift of a row or row group, which have no layout box of their own, by its own sticky
+    /// position and by that of the row group around it
+    pub(crate) fn sticky_shift_of_table_part(&self, id: NodeId) -> crate::Point<f32> {
+        std::iter::successors(Some(&self.nodes[id]), |node| node.parent_node())
+            .take_while(|node| node.is_boxless_table_part() || !node.has_boxes())
+            .find(|node| node.flags.contains(NodeFlags::IS_STICKY))
+            .map_or(crate::Point { x: 0., y: 0. }, |node| {
+                node.layout_data().flattened_sticky_offset
+            })
+    }
+
+    /// The out-of-flow boxes that a row or row group carries along: those whose containing block
+    /// is in it, or is the part itself. Their layout is that of children of the table.
+    fn hoisted_boxes_of_part(&self, part: NodeId, table: NodeId, boxes: &mut Vec<NodeId>) {
+        for &id in self.nodes[table].hoisted_children.borrow().iter() {
+            let Some(node) = self.nodes.get(id) else {
+                continue;
+            };
+            let position = stylo_taffy::convert::position(node.position());
+            if self
+                .containing_table_part(id, position)
+                .is_some_and(|cb| cb == part || self.is_ancestor_of(part, cb))
+            {
+                boxes.push(id);
+            }
+        }
     }
 
     /// The layout-invariant part: where the box and its containing block sit
@@ -338,7 +352,7 @@ impl BaseDocument {
         let styles = node.primary_styles()?;
         let parent_id = node.parent?;
         let layout = node.final_layout();
-        let boxless = is_boxless_table_part(node);
+        let boxless = node.is_boxless_table_part();
         let mut shift_targets = Vec::new();
         let inline_root = if node.is_non_atomic_inline() {
             Some(node.inline_root_ancestor()?)
@@ -372,6 +386,8 @@ impl BaseDocument {
             )
         } else {
             let (x0, y0, x1, y1) = self.cells_extent(id, &mut shift_targets)?;
+            let table = self.nodes[*shift_targets.first()?].layout_parent.get()?;
+            self.hoisted_boxes_of_part(id, table, &mut shift_targets);
             (x0, y0, x1 - x0, y1 - y0, taffy::Rect::zero())
         };
 
@@ -397,7 +413,7 @@ impl BaseDocument {
                 let b = s.get_box();
                 let position = b.position;
                 if (scrolls(b.overflow_x) || scrolls(b.overflow_y))
-                    && !is_boxless_table_part(anc)
+                    && !anc.is_boxless_table_part()
                     && !anc.is_non_atomic_inline()
                     && self.canonical_scroll_target(ScrollTarget::Node(a)) != ScrollTarget::Viewport
                 {
@@ -429,7 +445,7 @@ impl BaseDocument {
         let mut parent_x = x - own_x;
         let mut parent_y = y - own_y;
         while cb_id != root
-            && (is_boxless_table_part(self.nodes.get(cb_id)?)
+            && (self.nodes.get(cb_id)?.is_boxless_table_part()
                 || self.nodes.get(cb_id)?.is_non_atomic_inline())
         {
             let Some(up) = self.layout_ancestor(cb_id) else {
@@ -511,14 +527,21 @@ impl BaseDocument {
     /// parts).
     fn layout_ancestor(&self, id: NodeId) -> Option<NodeId> {
         let node = self.nodes.get(id)?;
-        node.containing_block().or(node.parent)
+        // A table that has no element is not among the DOM ancestors.
+        let anonymous_table = || {
+            let table = self.table_of_part(id).filter(|table| table.is_anonymous());
+            table.map(|table| table.id)
+        };
+        (node.containing_block())
+            .or_else(|| anonymous_table().filter(|_| node.is_boxless_table_part()))
+            .or(node.parent)
     }
 
     fn skipped_sticky_ancestors(&self, id: NodeId, parent: NodeId, ancestors: &mut Vec<NodeId>) {
         let mut cur = self.nodes[id].parent;
         while let Some(a) = cur {
             let node = &self.nodes[a];
-            if a == parent || !(is_boxless_table_part(node) || node.is_non_atomic_inline()) {
+            if a == parent || !(node.is_boxless_table_part() || node.is_non_atomic_inline()) {
                 break;
             }
             if node.flags.contains(crate::node::NodeFlags::IS_STICKY) {
@@ -627,7 +650,7 @@ impl BaseDocument {
             if node.element_data().is_none() || !node.has_boxes() || node.is_out_of_flow() {
                 continue;
             }
-            if !is_boxless_table_part(node) {
+            if !node.is_boxless_table_part() {
                 cells.push(c);
                 let l = node.final_layout();
                 let (x0, y0) = (l.location.x, l.location.y);
@@ -642,23 +665,6 @@ impl BaseDocument {
         }
         extent
     }
-}
-
-/// Table parts that get no box of their own in Blitz: their cells are laid
-/// out directly in the table's grid (`layout/table.rs`).
-fn is_boxless_table_part(node: &crate::node::Node) -> bool {
-    use style::values::specified::box_::DisplayInside;
-    node.display_style().is_some_and(|display| {
-        matches!(
-            display.inside(),
-            DisplayInside::TableRow
-                | DisplayInside::TableRowGroup
-                | DisplayInside::TableHeaderGroup
-                | DisplayInside::TableFooterGroup
-                | DisplayInside::TableColumn
-                | DisplayInside::TableColumnGroup
-        )
-    })
 }
 
 /// Padding box in the scroll container's unscrolled coordinates.

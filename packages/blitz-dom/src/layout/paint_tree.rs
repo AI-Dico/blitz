@@ -10,6 +10,7 @@
 
 use blitz_traits::node_id::NodeId;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::range::Range;
 use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
@@ -298,7 +299,7 @@ impl BaseDocument {
             // and listed in tree order, directly after that child (CSS 2.1
             // Appendix E). Boxes whose layout-parent chain does not lead through
             // a layout child of this node come after all of them.
-            let mut hoisted_past_parent: Vec<(usize, NodeId)> = self.nodes[node_id]
+            let hoisted: Vec<NodeId> = self.nodes[node_id]
                 .hoisted_children
                 .borrow()
                 .iter()
@@ -308,10 +309,19 @@ impl BaseDocument {
                         .get(id)
                         .is_some_and(|n| n.layout_parent.get() != Some(node_id))
                 })
+                .collect();
+            // A long table can have a box in every row.
+            let child_indices: Option<HashMap<NodeId, usize>> = (hoisted.len() > 16)
+                .then(|| children.iter().enumerate().map(|(i, &c)| (c, i)).collect());
+            let mut hoisted_past_parent: Vec<(usize, NodeId)> = hoisted
+                .into_iter()
                 .map(|id| {
                     let anchor = self
                         .layout_child_containing(node_id, id)
-                        .and_then(|anchor| children.iter().position(|&c| c == anchor))
+                        .and_then(|anchor| match &child_indices {
+                            Some(indices) => indices.get(&anchor).copied(),
+                            None => children.iter().position(|&c| c == anchor),
+                        })
                         .unwrap_or(children.len());
                     (anchor, id)
                 })
@@ -324,6 +334,8 @@ impl BaseDocument {
             let keyed_base = self.scratch.keyed_children.len();
 
             for (index, &child_id) in children.iter().enumerate() {
+                let entries_base = entries.len();
+                let mut lifted_base = self.scratch.keyed_children.len();
                 if owned_here(self, child_id) {
                     let is_sc_root = self.nodes[child_id].is_stacking_context_root(is_flex_or_grid);
                     let first_entry = entries.len();
@@ -343,7 +355,9 @@ impl BaseDocument {
                     let paint_order = node_to_paint_order(child, is_flex_or_grid);
                     if is_sc_root && z_index != 0 {
                         entries.push(HoistedPaintChild::new(child_id, z_index))
-                    } else if !is_layer_root && child.is_in_flow_positioned() {
+                    } else if !is_layer_root
+                        && (child.is_in_flow_positioned() || child.is_out_of_flow())
+                    {
                         // Positioned boxes paint above all in-flow content of
                         // the nearest positioned (or clipping) ancestor, not just
                         // of their parent: lift them out of this static box.
@@ -351,6 +365,7 @@ impl BaseDocument {
                     } else {
                         self.scratch.keyed_children.push((paint_order, child_id));
                     }
+                    lifted_base = self.scratch.keyed_children.len();
 
                     // Positioned descendants lifted out of the static boxes of
                     // this child's subtree join this node's positioned paint
@@ -369,15 +384,35 @@ impl BaseDocument {
                     }
                 }
 
+                let lifted = (entries.len(), self.scratch.keyed_children.len());
                 while let Some(&(anchor, hoisted_id)) = hoisted_past_parent.get(next_hoisted)
                     && anchor == index
                 {
-                    self.attach_hoisted_past_parent(hoisted_id, is_flex_or_grid, &mut entries);
+                    self.attach_hoisted_past_parent(
+                        hoisted_id,
+                        is_flex_or_grid,
+                        is_layer_root,
+                        &mut entries,
+                    );
                     next_hoisted += 1;
+                }
+                // Both kinds of boxes come from the same subtree: put them in tree order.
+                if lifted.0 > entries_base && entries.len() > lifted.0 {
+                    entries[entries_base..].sort_by_cached_key(|e| self.paint_tree_path(e.node_id));
+                }
+                if lifted.1 > lifted_base && self.scratch.keyed_children.len() > lifted.1 {
+                    let mut boxes = self.scratch.keyed_children.split_off(lifted_base);
+                    boxes.sort_by_cached_key(|&(_, id)| self.paint_tree_path(id));
+                    self.scratch.keyed_children.append(&mut boxes);
                 }
             }
             for &(_, hoisted_id) in &hoisted_past_parent[next_hoisted..] {
-                self.attach_hoisted_past_parent(hoisted_id, is_flex_or_grid, &mut entries);
+                self.attach_hoisted_past_parent(
+                    hoisted_id,
+                    is_flex_or_grid,
+                    is_layer_root,
+                    &mut entries,
+                );
             }
 
             self.scratch.keyed_children[keyed_base..].sort_by_key(|&(paint_order, _)| paint_order);
@@ -411,6 +446,18 @@ impl BaseDocument {
         }
     }
 
+    /// The place of a box in tree order. An anonymous box is where its first child is.
+    fn paint_tree_path(&self, id: NodeId) -> Vec<usize> {
+        let node = &self.nodes[id];
+        let first = node.children.first().filter(|_| node.is_anonymous());
+        let mut path = self.tree_path(first.copied().unwrap_or(id));
+        if node.parent_node().and_then(Node::before) == Some(id) {
+            // Before all children, unlike `::after`
+            path.pop();
+        }
+        path
+    }
+
     /// The layout child of `node_id` whose subtree contains `id`, following
     /// `layout_parent`.
     fn layout_child_containing(&self, node_id: NodeId, id: NodeId) -> Option<NodeId> {
@@ -433,6 +480,7 @@ impl BaseDocument {
         &mut self,
         child_id: NodeId,
         is_flex_or_grid: bool,
+        is_layer_root: bool,
         entries: &mut ThinVec<HoistedPaintChild>,
     ) {
         self.build_paint_tree_impl(
@@ -444,7 +492,8 @@ impl BaseDocument {
         );
 
         let z_index = self.nodes[child_id].z_index();
-        if z_index != 0 {
+        // A static table owns the boxes that its positioned rows contain.
+        if z_index != 0 || !is_layer_root {
             entries.push(HoistedPaintChild::new(child_id, z_index));
         } else {
             let paint_order = node_to_paint_order(&self.nodes[child_id], is_flex_or_grid);
@@ -478,7 +527,7 @@ impl Node {
 
     /// Whether this is a `position: relative` or `sticky` box.
     fn is_in_flow_positioned(&self) -> bool {
-        if self.flags.contains(crate::node::NodeFlags::IN_STICKY_ROW) {
+        if self.is_in_positioned_row() {
             return true;
         }
         self.primary_styles().is_some_and(|style| {
@@ -529,7 +578,7 @@ fn node_to_paint_order(node: &Node, is_flex_or_grid: bool) -> (i32, i32) {
     let Some(style) = node.primary_styles() else {
         return (0, 0);
     };
-    if node.flags.contains(crate::node::NodeFlags::IN_STICKY_ROW) {
+    if node.is_in_positioned_row() {
         return (2, 0);
     }
     let position = style.clone_position();

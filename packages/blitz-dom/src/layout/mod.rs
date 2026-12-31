@@ -272,6 +272,8 @@ impl LayoutPassState<'_> {
         inputs: taffy::LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::LayoutOutput {
+        // Before the cache is asked: this depends on the styles of the cell and the table.
+        let inputs = self.scroll_container_in_cell_inputs(node_id, inputs);
         // Floats around a multi-column container do not affect it, so it is cached like any other
         // formatting context. It lays out its content for each measurement.
         #[cfg(feature = "floats")]
@@ -394,7 +396,12 @@ impl LayoutPassState<'_> {
             output.baselines = taffy::Baselines::new(first, last);
         }
         if inputs.run_mode == RunMode::PerformLayout {
+            let in_rows = self.layout_oof_boxes_in_rows(node_id, &mut output);
+            // This replaces the list of hoisted children.
             compute_oof_layout(self, node_id, &mut output);
+            if !in_rows.is_empty() {
+                self.add_hoisted_children(node_id, &in_rows);
+            }
         }
         output
     }
@@ -783,11 +790,14 @@ impl LayoutPassState<'_> {
                         grid_offset: 0.,
                         is_measured_by_parent,
                         style_override: None,
+                        cell_candidates: Vec::new(),
+                        moved_overflow: None,
                     };
                     let mut output = table_wrapper.layout(node_id, inputs);
 
                     // Absolutely positioned children take no part in the table grid. Their
                     // static position is the top-left of the table's content box.
+                    let moved_overflow = table_wrapper.moved_overflow;
                     let context = table_wrapper.ctx;
                     if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
                     {
@@ -817,13 +827,19 @@ impl LayoutPassState<'_> {
 
                     // HACK: Cap scrollable overflow at node size to prevent scrolling
                     let overflow = output.scrollable_overflow_rect;
+                    let mut rect = taffy::Rect {
+                        left: 0.0,
+                        top: 0.0,
+                        right: overflow.right().min(output.size.width),
+                        bottom: overflow.bottom().min(output.size.height),
+                    };
+                    if let Some(moved) = moved_overflow
+                        && !self.is_scroll_container(dom_node_id(node_id))
+                    {
+                        rect = rect.union(moved);
+                    }
                     output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-                        taffy::Rect {
-                            left: 0.0,
-                            top: 0.0,
-                            right: overflow.right().min(output.size.width),
-                            bottom: overflow.bottom().min(output.size.height),
-                        },
+                        rect,
                         output.scrollable_overflow_rect.is_reversed(),
                     );
 

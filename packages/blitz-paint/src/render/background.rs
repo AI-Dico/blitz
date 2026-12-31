@@ -1,4 +1,4 @@
-use super::{ALMOST_OPAQUE, ElementCx, to_image_quality, to_peniko_image};
+use super::{ALMOST_OPAQUE, ElementCx, insets_from_taffy_rect, to_image_quality, to_peniko_image};
 use crate::color::{Color, ToColorColor};
 use crate::gradient::to_peniko_gradient;
 use anyrender::{AntiAliasing, NonUniformRoundedRect, PaintScene, Pattern, Scene};
@@ -8,7 +8,6 @@ use blitz_dom::node::{ImageData, ImageResourceData, SpecialElementData};
 use kurbo::{self, Affine, Point, Rect, Shape, Size, Vec2};
 use peniko::{self, BlendMode, Compose, Fill, Mix};
 use style::{
-    computed_values::border_collapse::T as BorderCollapse,
     properties::{
         generated::longhands::{
             background_attachment::single_value::computed_value::T as StyloBackgroundAttachment,
@@ -283,17 +282,7 @@ impl ElementCx<'_, '_> {
             return;
         };
 
-        let background_color = |node_id: NodeId| -> Option<Color> {
-            let node = self.context.dom.get_node(node_id)?;
-            let style = node.primary_styles()?;
-            let current_color = style.clone_color();
-            let color = style
-                .get_background()
-                .background_color
-                .resolve_to_absolute(&current_color)
-                .as_srgb_color();
-            (color != Color::TRANSPARENT).then_some(color)
-        };
+        let background_color = |node_id| self.part_background_color(node_id);
 
         // Resolve the (group, track) background colors once per track rather than once per cell
         let column_colors: Vec<[Option<Color>; 2]> = table
@@ -322,35 +311,6 @@ impl ElementCx<'_, '_> {
             return;
         }
 
-        let cell_rect = |cell_id: NodeId| -> Option<Rect> {
-            let layout = self.context.dom.get_node(cell_id)?.final_layout();
-            Some(Rect::new(
-                layout.location.x as f64,
-                layout.location.y as f64,
-                (layout.location.x + layout.size.width) as f64,
-                (layout.location.y + layout.size.height) as f64,
-            ))
-        };
-
-        // In the collapsed borders model the borders are laid out as gutters between the
-        // cells, but a cell's border box (and so its background) extends to the middle of
-        // the borders around it. The gutter is split on a whole pixel so that the
-        // backgrounds of adjacent cells tile exactly.
-        let collapsed = table.border_collapse == BorderCollapse::Collapse;
-        let (gutter, bounds) = if collapsed {
-            let gap = table.style.gap.map(|gap| gap.into_raw().value() as f64);
-            let bounds = table
-                .cells
-                .iter()
-                .filter_map(|cell| cell_rect(cell.node_id))
-                .reduce(|a, b| a.union(b));
-            (Size::new(gap.width, gap.height), bounds)
-        } else {
-            (Size::ZERO, None)
-        };
-        let before = Size::new((gutter.width / 2.0).ceil(), (gutter.height / 2.0).ceil());
-        let after = gutter - before;
-
         for cell in &table.cells {
             let no_colors = [None, None];
             let column = column_colors
@@ -361,25 +321,78 @@ impl ElementCx<'_, '_> {
             if colors.peek().is_none() {
                 continue;
             }
-            let Some(mut rect) = cell_rect(cell.node_id) else {
+            let Some(node) = self.context.dom.get_node(cell.node_id) else {
                 continue;
             };
-            if let Some(bounds) = bounds {
-                rect = Rect::new(
-                    rect.x0 - before.width,
-                    rect.y0 - before.height,
-                    rect.x1 + after.width,
-                    rect.y1 + after.height,
-                )
-                .intersect(bounds);
+            if node.is_in_flow_positioned_cell() {
+                continue;
             }
-
-            let shape = rect.scale_from_origin(self.scale);
+            let layout = node.final_layout();
+            let outset = self.context.dom.table_cell_outset(self.node, cell);
+            let rect = Rect::from_origin_size(
+                (layout.location.x as f64, layout.location.y as f64),
+                (layout.size.width as f64, layout.size.height as f64),
+            );
+            let shape = (rect + insets_from_taffy_rect(outset.map(f64::from)))
+                .scale_from_origin(self.scale);
             for color in colors {
                 scene.fill(
                     Fill::NonZero,
                     self.transform,
                     *color,
+                    None,
+                    &shape,
+                    AntiAliasing::Enabled,
+                );
+            }
+        }
+    }
+
+    fn part_background_color(&self, node_id: NodeId) -> Option<Color> {
+        let node = self.context.dom.get_node(node_id)?;
+        let style = node.primary_styles()?;
+        let current_color = style.clone_color();
+        let color = style
+            .get_background()
+            .background_color
+            .resolve_to_absolute(&current_color)
+            .as_srgb_color();
+        (color != Color::TRANSPARENT).then_some(color)
+    }
+
+    /// Paint what [`Self::draw_table_row_backgrounds`] paints for the other cells: the backgrounds
+    /// around a positioned cell, or a cell of a positioned row, are painted along with it.
+    pub(super) fn draw_row_background_of_positioned_cell(&self, scene: &mut impl PaintScene) {
+        if !self.node.is_in_flow_positioned_cell() {
+            return;
+        }
+        let dom = self.context.dom;
+        let Some((table_node, cell)) = dom.table_of_cell(self.node) else {
+            return;
+        };
+        let Some(SpecialElementData::TableRoot(table)) = table_node
+            .element_data()
+            .map(|element| &element.special_data)
+        else {
+            return;
+        };
+        let column = table.columns.get(cell.column as usize);
+        let row = table.rows.get(cell.row as usize);
+        let parts = [
+            column.and_then(|column| column.group),
+            column.map(|column| column.node_id),
+            row.and_then(|row| row.group),
+            row.and_then(|row| row.node_id),
+        ];
+        let outset = dom.table_cell_outset(table_node, cell);
+        let shape = self.frame.border_box
+            + insets_from_taffy_rect(outset.map(|v| f64::from(v) * self.scale));
+        for part in parts.into_iter().flatten() {
+            if let Some(color) = self.part_background_color(part) {
+                scene.fill(
+                    Fill::NonZero,
+                    self.transform,
+                    color,
                     None,
                     &shape,
                     AntiAliasing::Enabled,

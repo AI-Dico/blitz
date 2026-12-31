@@ -2025,7 +2025,7 @@ fn auto_cell_height_with_limits() {
                 height(&doc, "div"),
                 match (container, css) {
                     (_, "min-height:100px") => 100.,
-                    ("table", "height:30px") => 90.,
+                    (_, "height:30px") => 90.,
                     _ => 30.,
                 },
                 "{container} {css}"

@@ -310,6 +310,10 @@ impl LayoutPassState<'_> {
                 DisplayInside::Flow | DisplayInside::FlowRoot
             )
         {
+            // The height of a cell is only for its children, not for theirs.
+            if self.cell_around(node).is_some() {
+                return (None, false);
+            }
             return (inputs.parent_size.height.or(self.quirks_basis), false);
         }
         if inputs.parent_size.height.is_none()

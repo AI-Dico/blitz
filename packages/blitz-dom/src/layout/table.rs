@@ -1,5 +1,6 @@
 use blitz_traits::node_id::NodeId;
-use std::{range, sync::Arc};
+use std::{collections::HashMap, range, sync::Arc};
+use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use stylo_taffy::{CopyStyleGetters, WritingModeExt};
@@ -25,9 +26,9 @@ use style::{
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
     AvailableSpace, Baselines, CalcHandle, CoreStyle as _, DetailedGridInfo, Layout, LayoutInput,
-    LayoutOutput, LayoutPartialTree as _, MaybeResolve as _, OofCandidates, Point, RequestedAxis,
-    RequestedBaselines, ResolveOrZero, RunMode, Size, TrackSizingFunction, compute_grid_layout,
-    style_helpers,
+    LayoutOutput, LayoutPartialTree as _, MaybeResolve as _, OofCandidate, OofCandidates,
+    OofPositioningArea, Point, RequestedAxis, RequestedBaselines, ResolveOrZero, RunMode, Size,
+    TrackSizingFunction, compute_grid_layout, compute_oof_layout_for_area, style_helpers,
 };
 
 use crate::layout::LayoutPassState;
@@ -48,6 +49,10 @@ pub struct TableTreeWrapper<'a, 'doc> {
     /// The table's style with column widths from the automatic table layout
     /// algorithm, when they could be computed (see [`Self::auto_layout_style`]).
     pub(crate) style_override: Option<taffy::Style<Atom>>,
+    /// The out-of-flow boxes in the cells, by the index of the cell, until the cells are in place
+    pub(super) cell_candidates: Vec<(usize, OofCandidates)>,
+    /// The area of the parts that `position: relative` moved, relative to the padding box
+    pub(super) moved_overflow: Option<taffy::Rect<f32>>,
 }
 
 impl TableTreeWrapper<'_, '_> {
@@ -676,6 +681,8 @@ pub struct TableContext {
     pub rows: Vec<TableRow>,
     pub columns: Vec<TableColumn>,
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
+    /// Where the last full layout moved the rows from their place in the grid
+    pub row_shifts: AtomicRefCell<Vec<RowShift>>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
     /// Whether the table uses the fixed table layout algorithm
@@ -689,7 +696,95 @@ pub struct TableContext {
     calc_values: Vec<LengthPercentage>,
 }
 
+/// How far a row is from its place in the grid, in the writing mode of the table
+#[derive(Debug, Clone, Copy)]
+pub struct RowShift {
+    /// By the `position: relative` of its row group, and by captions
+    pub group: Point<f32>,
+    /// That of the group and by the `position: relative` of the row
+    pub row: Point<f32>,
+}
+
+impl TableContext {
+    /// The indices of the first and the last row of a row or row group
+    fn rows_of_part(&self, part: NodeId) -> Option<(usize, usize)> {
+        let is_in_part = |row: &TableRow| row.node_id == Some(part) || row.group == Some(part);
+        let first = self.rows.iter().position(is_in_part)?;
+        let count = self.rows[first..].iter().take_while(|row| is_in_part(row));
+        Some((first, first + count.count() - 1))
+    }
+
+    /// The box of the rows from `first` to `last`, which are all rows of `part`, relative to the
+    /// border box of the table and in its writing mode
+    fn part_rect(&self, part: NodeId, (first, last): (usize, usize)) -> Option<taffy::Rect<f32>> {
+        let info = self.computed_grid_info.borrow();
+        let info = info.as_ref()?;
+        let shift = *self.row_shifts.borrow().get(first)?;
+        let shift = if self.rows[first].node_id == Some(part) {
+            shift.row
+        } else {
+            shift.group
+        };
+        // The columns of a right-to-left table are in reverse order.
+        let columns = &info.columns.positions;
+        let (a, b) = (columns.first()?, columns.last()?);
+        Some(taffy::Rect {
+            left: a.start.min(b.start) + shift.x,
+            right: a.end.max(b.end) + shift.x,
+            top: info.rows.positions.get(first)?.start + shift.y,
+            bottom: info.rows.positions.get(last)?.end + shift.y,
+        })
+    }
+}
+
 impl Node {
+    /// Whether this is a table part without a box of its own: the cells are laid out directly in
+    /// the grid of the table.
+    pub(crate) fn is_boxless_table_part(&self) -> bool {
+        self.display_style().is_some_and(|display| {
+            matches!(
+                display.inside(),
+                DisplayInside::TableRow
+                    | DisplayInside::TableRowGroup
+                    | DisplayInside::TableHeaderGroup
+                    | DisplayInside::TableFooterGroup
+                    | DisplayInside::TableColumn
+                    | DisplayInside::TableColumnGroup
+            )
+        })
+    }
+
+    /// The row and the row group of a cell that is laid out in a table
+    pub fn row_and_group(&self) -> impl Iterator<Item = &Node> {
+        let is_cell = self
+            .display_style()
+            .is_some_and(|display| display.inside() == DisplayInside::TableCell);
+        let first = self.parent_node().filter(|_| is_cell);
+        std::iter::successors(first, |node| node.parent_node())
+            .take_while(|node| {
+                node.is_boxless_table_part()
+                    || node
+                        .display_style()
+                        .is_some_and(|display| display.inside() == DisplayInside::Contents)
+            })
+            .filter(|node| node.is_boxless_table_part())
+    }
+
+    /// Whether this is a cell that is positioned, or whose row or row group is
+    pub fn is_in_flow_positioned_cell(&self) -> bool {
+        let is_cell = self
+            .display_style()
+            .is_some_and(|display| display.inside() == DisplayInside::TableCell);
+        is_cell && (self.position() != Position::Static || self.is_in_positioned_row())
+    }
+
+    /// Whether the row or the row group of a cell is positioned. The cells stand for these boxes
+    /// in painting.
+    pub fn is_in_positioned_row(&self) -> bool {
+        self.row_and_group()
+            .any(|part| part.position() != Position::Static)
+    }
+
     #[inline]
     pub(super) fn table_context(&self) -> Option<&TableContext> {
         if self.flags.is_table_root()
@@ -698,6 +793,12 @@ impl Node {
             return Some(table);
         }
         None
+    }
+
+    /// Physical offsets from the box of the table with its captions to that of its rows
+    pub(crate) fn caption_insets(&self) -> taffy::Rect<f32> {
+        self.captioned_table()
+            .map_or(taffy::Rect::ZERO, |table| *table.grid_insets.borrow())
     }
 
     pub(super) fn captioned_table(&self) -> Option<&TableContext> {
@@ -1137,6 +1238,7 @@ pub(crate) fn build_table_context(
             collect(
                 doc,
                 child_id,
+                DisplayInside::Table,
                 wm,
                 is_fixed,
                 border_collapse,
@@ -1388,6 +1490,7 @@ pub(crate) fn build_table_context(
             rows,
             columns,
             computed_grid_info: AtomicRefCell::new(None),
+            row_shifts: AtomicRefCell::new(Vec::new()),
             border_collapse,
             border_style: first_cell_border,
             is_fixed,
@@ -1521,8 +1624,14 @@ fn collect_columns(
 }
 
 /// Whether a child of a table, row group or row belongs in an anonymous cell because it is not a
-/// table part. `open` says that the child before it is in such a cell.
-fn goes_in_anonymous_cell(doc: &BaseDocument, node: &Node, open: bool) -> bool {
+/// table part, or not one that can be in the box `around` it. `open` says that the child before it
+/// is in such a cell.
+fn goes_in_anonymous_cell(
+    doc: &BaseDocument,
+    node: &Node,
+    around: DisplayInside,
+    open: bool,
+) -> bool {
     let Some(display) = node.display_style() else {
         // White space alone generates no cell, but is kept between the boxes in one
         // (https://drafts.csswg.org/css-tables-3/#fixup-algorithm).
@@ -1537,7 +1646,23 @@ fn goes_in_anonymous_cell(doc: &BaseDocument, node: &Node, open: bool) -> bool {
             has_table_part(doc, node, false) && !contents_hold_internal_box(doc, node)
         }
         _ if node.is_out_of_flow() => open,
-        _ => !is_internal_table_box(display),
+        _ => !is_internal_table_box(display) || is_misplaced_part(display, around),
+    }
+}
+
+/// Whether a table part is in a row or row group that cannot have it as a child. It goes into an
+/// anonymous cell, with an anonymous table of its own. Captions are given to the table instead.
+fn is_misplaced_part(display: Display, around: DisplayInside) -> bool {
+    match around {
+        _ if display.outside() == DisplayOutside::TableCaption => false,
+        DisplayInside::TableRow => display.inside() != DisplayInside::TableCell,
+        DisplayInside::TableRowGroup
+        | DisplayInside::TableHeaderGroup
+        | DisplayInside::TableFooterGroup => !matches!(
+            display.inside(),
+            DisplayInside::TableRow | DisplayInside::TableCell
+        ),
+        _ => false,
     }
 }
 
@@ -1579,6 +1704,7 @@ fn wrap_in_anonymous_cell(doc: &mut BaseDocument, child_id: NodeId) -> NodeId {
 fn collect_table_cells<const VERTICAL_ROWS: bool>(
     doc: &mut BaseDocument,
     node_id: NodeId,
+    around: DisplayInside,
     wm: WritingMode,
     is_fixed: bool,
     border_collapse: BorderCollapse,
@@ -1594,7 +1720,8 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
     percent_columns: &mut Vec<(u16, f32, f32)>,
 ) {
     // CSS 2.1 17.2.1: consecutive children that are not table parts share an anonymous cell.
-    let is_wrapped = goes_in_anonymous_cell(doc, &doc.nodes[node_id], cursor.open_cell.is_some());
+    let node = &doc.nodes[node_id];
+    let is_wrapped = goes_in_anonymous_cell(doc, node, around, cursor.open_cell.is_some());
     let mut node_id = node_id;
     if is_wrapped {
         if let Some(cell) = cursor.open_cell {
@@ -1648,11 +1775,13 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
             if is_group {
                 cursor.end_row_group(cells, rows);
             }
+            let around = if is_group { display.inside() } else { around };
             let first_row = rows.len();
             iter_children_and_pseudos!(doc.nodes[node_id], |child_id| {
                 collect_table_cells::<VERTICAL_ROWS>(
                     doc,
                     child_id,
+                    around,
                     wm,
                     is_fixed,
                     border_collapse,
@@ -1700,6 +1829,7 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
                 collect_table_cells::<VERTICAL_ROWS>(
                     doc,
                     child_id,
+                    DisplayInside::TableRow,
                     wm,
                     is_fixed,
                     border_collapse,
@@ -1818,6 +1948,8 @@ fn collect_table_cells<const VERTICAL_ROWS: bool>(
 
             // The margin properties do not apply to table-internal elements
             style.margin = taffy::Rect::ZERO.map(style_helpers::length);
+            // `move_relative_parts` applies them: percentages do not refer to the grid area.
+            style.inset = taffy::Rect::auto();
 
             style.grid_column = grid_column(col, colspan);
             // `end_row_group` sets the row
@@ -2004,6 +2136,117 @@ impl TableTreeWrapper<'_, '_> {
         self.style_override = Some(style);
     }
 
+    /// Lay out the grid, then apply the relative positions, which do not change it.
+    fn layout_and_move_grid(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> LayoutOutput {
+        self.cell_candidates.clear();
+        let mut output = self.layout_grid(id, inputs);
+        if inputs.run_mode == RunMode::PerformLayout {
+            self.move_relative_parts(inputs, &mut output);
+        }
+        output
+    }
+
+    /// Move the cells by the insets of their row groups, their rows and their own if these are
+    /// `position: relative`. Each refers to the box of the part around it.
+    fn move_relative_parts(&mut self, inputs: LayoutInput, output: &mut LayoutOutput) {
+        let ctx = Arc::clone(&self.ctx);
+        let style = &ctx.style;
+        let parent_width = inputs.parent_size.width;
+        let padding = (style.padding).resolve_or_zero(parent_width, resolve_calc_value);
+        let border = (style.border).resolve_or_zero(parent_width, resolve_calc_value);
+        let rows_size = output.size - (padding + border).sum_axes();
+        // The outer border spacing is part of the padding here, but not of what is around it.
+        let spacing = match ctx.border_collapse {
+            BorderCollapse::Separate => style.gap.map(|gap| gap.into_raw().value()),
+            BorderCollapse::Collapse => Size::ZERO,
+        };
+        let table_height = style.size.height;
+        let has_height = table_height.maybe_resolve(inputs.parent_size.height, resolve_calc_value);
+        let table_area = Size {
+            width: Some(rows_size.width + 2.0 * spacing.width),
+            height: has_height.map(|_| rows_size.height + 2.0 * spacing.height),
+        };
+        let part_area = |height: Option<f32>| Size {
+            width: Some(rows_size.width),
+            height,
+        };
+        let is_rtl = style.direction.is_rtl();
+        let above = Point {
+            x: 0.0,
+            y: self.grid_offset,
+        };
+
+        let mut shifts: Vec<RowShift> = Vec::with_capacity(ctx.rows.len());
+        let mut group = (None, above, None);
+        for row in &ctx.rows {
+            if row.group != group.0 || row.group.is_none() {
+                let shift = row.group.map_or(Point::ZERO, |id| {
+                    self.doc.relative_shift(id, table_area, is_rtl)
+                });
+                let height = row.group.and_then(|id| {
+                    let height = self
+                        .doc
+                        .child_layout_style(&self.doc.nodes[id])
+                        .size()
+                        .height;
+                    (height.tag() == taffy::CompactLength::LENGTH_TAG).then(|| height.value())
+                });
+                group = (row.group, above + shift, height);
+            }
+            let shift = row.node_id.map_or(Point::ZERO, |id| {
+                self.doc.relative_shift(id, part_area(group.2), is_rtl)
+            });
+            shifts.push(RowShift {
+                group: group.1,
+                row: group.1 + shift,
+            });
+        }
+
+        for cell in &ctx.cells {
+            let Some(shift) = shifts.get(cell.row as usize) else {
+                continue;
+            };
+            let area = part_area(ctx.rows[cell.row as usize].height);
+            let own = self.doc.relative_shift(cell.node_id, area, is_rtl);
+            let shift = Point {
+                x: shift.row.x + own.x,
+                y: shift.row.y - self.grid_offset + own.y,
+            };
+            if shift != Point::ZERO {
+                let layout = self.doc.nodes[cell.node_id].unrounded_layout_mut();
+                layout.location = layout.location + shift;
+                let layout = *layout;
+                self.note_moved_box(&layout, border);
+            }
+        }
+        *ctx.row_shifts.borrow_mut() = shifts;
+
+        self.cell_candidates.sort_by_key(|&(index, _)| index);
+        for (index, mut candidates) in std::mem::take(&mut self.cell_candidates) {
+            let cell = &self.doc.nodes[ctx.cells[index].node_id];
+            let mut location = cell.unrounded_layout().location;
+            location.y -= self.grid_offset;
+            candidates.translate(location);
+            output.oof_candidates.append(&mut candidates);
+        }
+    }
+
+    /// Count a box that has been moved as overflow of the table.
+    fn note_moved_box(&mut self, layout: &Layout, border: taffy::Rect<f32>) {
+        let (x, y) = (
+            layout.location.x - border.left,
+            layout.location.y - border.top,
+        );
+        let rect = taffy::Rect {
+            left: x,
+            right: x + layout.size.width,
+            top: y,
+            bottom: y + layout.size.height,
+        };
+        let moved = self.moved_overflow.unwrap_or(taffy::Rect::ZERO);
+        self.moved_overflow = Some(moved.union(rect));
+    }
+
     fn wrapper_width(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> f32 {
         // Measure the grid independently: only the captions' outer min-content
         // widths, never their max-content widths, contribute to auto sizing.
@@ -2053,7 +2296,7 @@ impl TableTreeWrapper<'_, '_> {
 
     pub(super) fn layout(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
         if self.ctx.captions.is_empty() {
-            return self.layout_grid(id, inputs);
+            return self.layout_and_move_grid(id, inputs);
         }
 
         let width = self.wrapper_width(id, inputs);
@@ -2068,14 +2311,16 @@ impl TableTreeWrapper<'_, '_> {
             .height
             .maybe_resolve(inputs.parent_size.height, resolve_calc_value);
         let (top, bottom) = self.ctx.captions.split_at(self.ctx.top_caption_count);
+        let is_rtl = self.ctx.style.direction.is_rtl();
         let (above, mut candidates) =
-            layout_captions(self.doc, top, 0, width, height, inputs.run_mode);
+            layout_captions(self.doc, top, 0, width, height, is_rtl, inputs.run_mode);
         let (below, mut trailing) = layout_captions(
             self.doc,
             bottom,
             top.len() + self.ctx.cells.len(),
             width,
             height,
+            is_rtl,
             inputs.run_mode,
         );
         self.grid_offset = above;
@@ -2091,7 +2336,7 @@ impl TableTreeWrapper<'_, '_> {
                 .height
                 .map(|h| (h - caption_height).max(0.))
         };
-        let mut output = self.layout_grid(id, inputs);
+        let mut output = self.layout_and_move_grid(id, inputs);
         let grid_end = above + output.size.height;
         output.size.height = (grid_end + below).max(0.);
         output.baselines = Baselines::new(
@@ -2108,6 +2353,15 @@ impl TableTreeWrapper<'_, '_> {
             for &caption in &self.ctx.captions[self.ctx.top_caption_count..] {
                 self.doc.nodes[caption].unrounded_layout_mut().location.y += grid_end;
             }
+            let border = (self.ctx.style.border)
+                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+            for index in 0..self.ctx.captions.len() {
+                let caption = &self.doc.nodes[self.ctx.captions[index]];
+                if caption.position() == Position::Relative {
+                    let layout = *caption.unrounded_layout();
+                    self.note_moved_box(&layout, border);
+                }
+            }
             output.oof_candidates.translate(Point { x: 0., y: above });
             trailing.translate(Point { x: 0., y: grid_end });
             candidates.append(&mut output.oof_candidates);
@@ -2121,6 +2375,301 @@ impl TableTreeWrapper<'_, '_> {
     }
 }
 
+impl LayoutPassState<'_> {
+    /// How far `position: relative` moves a table part in a containing block of the size `area`.
+    /// The table's direction decides which of two insets counts, not that of the part around.
+    fn relative_shift(&self, part: NodeId, area: Size<Option<f32>>, is_rtl: bool) -> Point<f32> {
+        let node = &self.nodes[part];
+        if node.position() != Position::Relative {
+            return Point::ZERO;
+        }
+        let inset = self.child_layout_style(node).inset();
+        let resolve = |inset: taffy::LengthPercentageAuto, basis: Option<f32>| {
+            inset.maybe_resolve(basis, resolve_calc_value)
+        };
+        let left = resolve(inset.left, area.width);
+        let right = resolve(inset.right, area.width).map(|right| -right);
+        let top = resolve(inset.top, area.height);
+        let bottom = resolve(inset.bottom, area.height).map(|bottom| -bottom);
+        let x = if is_rtl {
+            right.or(left)
+        } else {
+            left.or(right)
+        };
+        Point {
+            x: x.unwrap_or(0.0),
+            y: top.or(bottom).unwrap_or(0.0),
+        }
+    }
+
+    /// Lay out the out-of-flow boxes in the table whose containing block is a row or row group.
+    /// These have no layout node, so the boxes become hoisted children of the table: the caller
+    /// has to add them.
+    pub(super) fn layout_oof_boxes_in_rows(
+        &mut self,
+        table: taffy::NodeId,
+        output: &mut LayoutOutput,
+    ) -> Vec<taffy::NodeId> {
+        let mut hoisted = Vec::new();
+        if output.oof_candidates.is_empty() {
+            return hoisted;
+        }
+        let table_id = crate::dom_node_id(table);
+        let Some(SpecialElementData::TableRoot(ctx)) = self.nodes[table_id]
+            .element_data()
+            .filter(|_| self.nodes[table_id].flags.is_table_root())
+            .map(|element| &element.special_data)
+        else {
+            return hoisted;
+        };
+        let ctx = Arc::clone(ctx);
+
+        // Successive boxes with the same containing block are laid out together.
+        let mut runs: Vec<(NodeId, Vec<OofCandidate>)> = Vec::new();
+        let mut unclaimed = OofCandidates::new();
+        for candidate in output.oof_candidates.take().as_slice() {
+            let node = crate::dom_node_id(candidate.node);
+            match self.containing_table_part(node, candidate.position) {
+                Some(part) if runs.last().is_some_and(|run| run.0 == part) => {
+                    runs.last_mut().unwrap().1.push(*candidate);
+                }
+                Some(part) => runs.push((part, vec![*candidate])),
+                None => unclaimed.push(*candidate),
+            }
+        }
+        if runs.is_empty() {
+            output.oof_candidates = unclaimed;
+            return hoisted;
+        }
+
+        let mut rows_of_part: HashMap<NodeId, (usize, usize)> = HashMap::new();
+        for (index, row) in ctx.rows.iter().enumerate() {
+            for part in [row.node_id, row.group].into_iter().flatten() {
+                rows_of_part.entry(part).or_insert((index, index)).1 = index;
+            }
+        }
+        let border = ctx.style.border.resolve_or_zero(None, resolve_calc_value);
+        for (part, candidates) in runs {
+            let rows = rows_of_part.get(&part);
+            let Some(rect) = rows.and_then(|&rows| ctx.part_rect(part, rows)) else {
+                candidates.into_iter().for_each(|c| unclaimed.push(c));
+                continue;
+            };
+            let area = OofPositioningArea {
+                size: Size {
+                    width: rect.right - rect.left,
+                    height: rect.bottom - rect.top,
+                },
+                offset: Point {
+                    x: rect.left,
+                    y: rect.top,
+                },
+            };
+            let style = self.child_layout_style(&self.nodes[part]);
+            let (direction, claims) = (style.direction(), style.is_containing_block());
+            drop(style);
+            let mut result =
+                compute_oof_layout_for_area(self, table, &candidates, area, direction, claims);
+            hoisted.append(&mut result.hoisted);
+            unclaimed.append(&mut result.unclaimed);
+            if !self.is_scroll_container(table_id) {
+                // It is relative to the area, the overflow of the table to its padding box.
+                let overflow = output.scrollable_overflow_rect;
+                let offset = Point {
+                    x: area.offset.x - border.left,
+                    y: area.offset.y - border.top,
+                };
+                let rect = result.scrollable_overflow_rect;
+                let rect = taffy::Rect {
+                    left: rect.left + offset.x,
+                    right: rect.right + offset.x,
+                    top: rect.top + offset.y,
+                    bottom: rect.bottom + offset.y,
+                };
+                output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
+                    overflow.rect().union(rect),
+                    overflow.is_reversed(),
+                );
+            }
+        }
+        output.oof_candidates = unclaimed;
+        hoisted
+    }
+
+    /// The table cell that a box is a child of
+    pub(super) fn cell_around(&self, node: &Node) -> Option<&Node> {
+        let parent = &self.nodes[node.layout_parent.get()?];
+        let display = parent.display_style()?;
+        (display.inside() == DisplayInside::TableCell).then_some(parent)
+    }
+
+    /// While the rows of a table are measured, the percentage heights of scroll containers in the
+    /// cells count as zero, so that these fill the row and scroll instead of making it taller. As in
+    /// browsers that is only if the cell or the table has a height
+    /// (<https://drafts.csswg.org/css-tables-3/#row-layout>).
+    pub(super) fn scroll_container_in_cell_inputs(
+        &self,
+        node_id: taffy::NodeId,
+        mut inputs: LayoutInput,
+    ) -> LayoutInput {
+        if inputs.known_dimensions.height.is_some() || inputs.parent_size.height.is_some() {
+            return inputs;
+        }
+        let node = &self.nodes[crate::dom_node_id(node_id)];
+        if node.primary_styles().is_none() {
+            return inputs;
+        }
+        let Some(cell) = self.cell_around(node) else {
+            return inputs;
+        };
+        let style = self.child_layout_style(node);
+        if style.size().height.tag() != taffy::CompactLength::PERCENT_TAG
+            || !style.overflow().y.is_scroll_container()
+            || style.position().is_out_of_flow()
+        {
+            return inputs;
+        }
+        let table = cell.layout_parent.get().map(|table| &self.nodes[table]);
+        let has_height = |node: &Node| !self.child_layout_style(node).size().height.is_auto();
+        if !has_height(cell) && !table.is_some_and(has_height) {
+            return inputs;
+        }
+        let width = inputs.parent_size.width;
+        let padding = (style.padding()).resolve_or_zero(width, resolve_calc_value);
+        let border = (style.border()).resolve_or_zero(width, resolve_calc_value);
+        let edges = (padding + border).sum_axes().height;
+        let min = (style.min_size().height)
+            .maybe_resolve(None, resolve_calc_value)
+            .unwrap_or(0.0);
+        inputs.known_dimensions.height = Some(match style.box_sizing() {
+            taffy::BoxSizing::ContentBox => min + edges,
+            taffy::BoxSizing::BorderBox => min.max(edges),
+        });
+        inputs
+    }
+
+    pub(super) fn is_scroll_container(&self, node: NodeId) -> bool {
+        let overflow = self.nodes[node].layout_style().overflow();
+        overflow.x.is_scroll_container() || overflow.y.is_scroll_container()
+    }
+}
+
+impl BaseDocument {
+    /// The table that a row or row group is laid out in
+    pub(crate) fn table_of_part(&self, part: NodeId) -> Option<&Node> {
+        let around = std::iter::successors(self.nodes[part].parent_node(), |n| n.parent_node())
+            .find(|node| !node.is_boxless_table_part() && node.has_boxes())?;
+        if around.table_context().is_some() {
+            return Some(around);
+        }
+        let tables = around.anonymous_blocks.iter();
+        tables.filter_map(|&id| self.nodes.get(id)).find(|table| {
+            table
+                .table_context()
+                .is_some_and(|ctx| ctx.rows_of_part(part).is_some())
+        })
+    }
+
+    /// The row or row group that is the containing block of an out-of-flow box that no box below
+    /// the row contains
+    pub(crate) fn containing_table_part(
+        &self,
+        node: NodeId,
+        position: taffy::Position,
+    ) -> Option<NodeId> {
+        let first = self.nodes[node].parent_node();
+        std::iter::successors(first, |node| node.parent_node())
+            .take_while(|node| !node.flags.is_table_root())
+            .find(|node| {
+                node.is_boxless_table_part()
+                    && node.primary_styles().is_some_and(|style| {
+                        stylo_taffy::convert::containing_block_claims(&style).for_position(position)
+                    })
+            })
+            .map(|node| node.id)
+    }
+
+    /// The table around a cell, and the entry of the cell in it
+    pub fn table_of_cell(&self, cell: &Node) -> Option<(&Node, &TableCell)> {
+        let table = &self.nodes[cell.layout_parent.get()?];
+        let ctx = table.table_context()?;
+        let index = cell.final_layout().order as usize;
+        let entry = ctx.cells.get(index.saturating_sub(ctx.top_caption_count));
+        let is_cell = |entry: &&TableCell| entry.node_id == cell.id;
+        let entry = entry
+            .filter(is_cell)
+            .or_else(|| ctx.cells.iter().find(is_cell))?;
+        Some((table, entry))
+    }
+
+    /// The space between the columns and between the rows of a table, in physical directions
+    pub fn table_gap(&self, table: &Node) -> Size<f32> {
+        let gap = table.table_context().map_or(Size::ZERO, |ctx| {
+            ctx.style.gap.map(|gap| gap.into_raw().value())
+        });
+        if table_wm(self, table.id).is_vertical() {
+            Size {
+                width: gap.height,
+                height: gap.width,
+            }
+        } else {
+            gap
+        }
+    }
+
+    /// How far the background of a cell reaches into the collapsed borders around it: to their
+    /// middle, and not at all into the outer borders of the table. The borders are split on a whole
+    /// pixel so that the backgrounds of adjacent cells tile exactly.
+    pub fn table_cell_outset(&self, table: &Node, cell: &TableCell) -> taffy::Rect<f32> {
+        let Some(ctx) = table
+            .table_context()
+            .filter(|ctx| ctx.border_collapse == BorderCollapse::Collapse)
+        else {
+            return taffy::Rect::ZERO;
+        };
+        let inner = |is_inner: bool| if is_inner { 1.0 } else { 0.0 };
+        let last_column = cell.column as usize + cell.colspan as usize;
+        let start = inner(cell.column > 0);
+        let columns = ctx.style.grid_template_columns.as_track_list();
+        let end = inner(columns.is_some_and(|columns| last_column < columns.len()));
+        let is_rtl = ctx.style.direction.is_rtl();
+        let (left, right) = if is_rtl { (end, start) } else { (start, end) };
+        let sides = table_wm(self, table.id).physical_rect(taffy::Rect {
+            left,
+            right,
+            top: inner(cell.row > 0),
+            bottom: inner(((cell.row + cell.rowspan) as usize) < ctx.rows.len()),
+        });
+        let gap = self.table_gap(table);
+        let before = gap.map(|gap| (gap / 2.0).ceil());
+        taffy::Rect {
+            left: sides.left * before.width,
+            right: sides.right * (gap.width - before.width),
+            top: sides.top * before.height,
+            bottom: sides.bottom * (gap.height - before.height),
+        }
+    }
+
+    /// The table of a row or row group, and the box of that part relative to the border box of the
+    /// table, unrounded and in physical directions. Sticky positions are left out.
+    pub(crate) fn table_part_rect(&self, part: NodeId) -> Option<(NodeId, taffy::Rect<f32>)> {
+        let node = &self.nodes[part];
+        if !node.is_boxless_table_part() || !node.flags.is_in_document() {
+            return None;
+        }
+        let table = self.table_of_part(part)?;
+        let ctx = table.table_context()?;
+        let rect = ctx.part_rect(part, ctx.rows_of_part(part)?)?;
+        #[cfg(feature = "writing-mode")]
+        let rect = {
+            let (_, layout) = self.physical_unrounded_geometry(table.id);
+            let wm = table.layout_data().writing_mode;
+            super::writing_mode::physical_rect_in(rect, wm, layout.size)
+        };
+        Some((table.id, rect))
+    }
+}
+
 /// Lay out a stack relative to its own start until the grid height is known.
 fn layout_captions(
     doc: &mut LayoutPassState<'_>,
@@ -2128,6 +2677,7 @@ fn layout_captions(
     order: usize,
     width: f32,
     height: Option<f32>,
+    is_rtl: bool,
     run_mode: RunMode,
 ) -> (f32, OofCandidates) {
     let parent_size = Size {
@@ -2174,7 +2724,8 @@ fn layout_captions(
                 (false, true) => margin.right = free,
                 _ => {}
             }
-            let location = Point { x: margin.left, y };
+            let location =
+                Point { x: margin.left, y } + doc.relative_shift(caption, parent_size, is_rtl);
             *doc.nodes[caption].unrounded_layout_mut() = Layout {
                 location,
                 size: child.size,
@@ -2254,7 +2805,8 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
         node_id: taffy::NodeId,
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
-        let cell = &self.ctx.cells[usize::from(node_id)];
+        let index = usize::from(node_id);
+        let cell = &self.ctx.cells[index];
         let node_id = crate::taffy_node_id(cell.node_id);
         if let Some(height) = cell.height
             && inputs.run_mode == RunMode::ComputeSize
@@ -2292,7 +2844,15 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
                 .max(edges);
             return output;
         }
-        self.doc.compute_child_layout(node_id, inputs)
+        let mut output = self.doc.compute_child_layout(node_id, inputs);
+        if inputs.run_mode == RunMode::PerformLayout {
+            self.cell_candidates.retain(|&(other, _)| other != index);
+            if !output.oof_candidates.is_empty() {
+                self.cell_candidates
+                    .push((index, output.oof_candidates.take()));
+            }
+        }
+        output
     }
 }
 
