@@ -292,10 +292,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
-        let mut claims = convert::containing_block_claims(&self.style);
-        claims.absolute |= self.flags.contains(StyleFlags::SPAN_ABSOLUTE_CB);
-        claims.fixed |= self.flags.contains(StyleFlags::SPAN_FIXED_CB);
-        claims
+        convert::containing_block_claims(&self.style)
     }
 
     #[inline]
@@ -494,6 +491,29 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
             .unwrap_or(taffy::AlignItems::NORMAL)
     }
+
+    fn empty_line_position(&self, area: taffy::Line<f32>, width: f32) -> f32 {
+        use stylo::TextAlign;
+        let is_rtl = taffy::CoreStyle::direction(self) == taffy::Direction::Rtl;
+        let left_is_end = self.layout_wm().line_left_is_bottom();
+        let position = match self.style.clone_text_align() {
+            TextAlign::Center | TextAlign::MozCenter => (area.start + area.end) / 2.0,
+            TextAlign::Left | TextAlign::MozLeft if left_is_end => area.end,
+            TextAlign::Left | TextAlign::MozLeft => area.start,
+            TextAlign::Right | TextAlign::MozRight if left_is_end => area.start,
+            TextAlign::Right | TextAlign::MozRight => area.end,
+            TextAlign::End if is_rtl => area.start,
+            TextAlign::End => area.end,
+            TextAlign::Start | TextAlign::Justify if is_rtl => area.end,
+            TextAlign::Start | TextAlign::Justify => area.start,
+        };
+        let indent = self.style.slow_clone_text_indent();
+        if indent.hanging {
+            return position;
+        }
+        let indent = indent.length.resolve(stylo::CSSPixelLength::new(width));
+        position + if is_rtl { -indent.px() } else { indent.px() }
+    }
 }
 
 impl<T: Deref<Target = ComputedValues>> TaffyStyloStyle<T> {
@@ -639,6 +659,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
             align.get_or_insert(taffy::AlignItems::START);
         }
         align
+    }
+
+    #[inline]
+    fn is_inline_level(&self) -> bool {
+        self.style.get_box().original_display.outside() == stylo::DisplayOutside::Inline
     }
 
     #[inline]

@@ -229,7 +229,7 @@ impl BaseDocument {
         }
     }
 
-    fn clear_hoisted_children(&self, containing_block: &Node) {
+    pub(crate) fn clear_hoisted_children(&self, containing_block: &Node) {
         let mut hoisted = containing_block.hoisted_children.borrow_mut();
         for &hoisted_id in hoisted.iter() {
             // A box which has since been claimed by another containing block
@@ -397,11 +397,11 @@ impl LayoutPassState<'_> {
         }
         if inputs.run_mode == RunMode::PerformLayout {
             let in_rows = self.layout_oof_boxes_in_rows(node_id, &mut output);
+            let in_spans = self.compute_inline_oof_layout(node_id, &inputs, &mut output);
             // This replaces the list of hoisted children.
             compute_oof_layout(self, node_id, &mut output);
-            if !in_rows.is_empty() {
-                self.add_hoisted_children(node_id, &in_rows);
-            }
+            self.add_hoisted_children(node_id, &in_rows);
+            self.add_hoisted_children(node_id, &in_spans);
         }
         output
     }

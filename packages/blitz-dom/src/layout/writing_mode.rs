@@ -23,7 +23,7 @@
 use super::{BlockContext, LayoutPassState, resolve_calc_value};
 use crate::document::BaseDocument;
 use crate::dom_node_id;
-use crate::node::Node;
+use crate::node::{Node, NodeFlags};
 use stylo_taffy::WritingMode;
 use stylo_taffy::WritingModeExt;
 use taffy::{
@@ -258,6 +258,7 @@ impl LayoutPassState<'_> {
         self.physicalise_and_round_inner(root, root_wm, viewport, Point::ZERO, Point::ZERO, scale);
     }
 
+    /// Returns whether the box or one that it holds has changed.
     fn physicalise_and_round_inner(
         &mut self,
         node_id: NodeId,
@@ -266,8 +267,9 @@ impl LayoutPassState<'_> {
         parent_pos: Point<f32>,
         rounded_parent_device_pos: Point<f32>,
         scale: f32,
-    ) {
+    ) -> bool {
         let node = &self.doc.nodes[dom_node_id(node_id)];
+        let old = *node.final_layout();
         let overflow = node.layout_style().overflow();
         let is_scroll_container =
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
@@ -294,10 +296,11 @@ impl LayoutPassState<'_> {
         let node = self.node_from_id_mut(node_id);
         node.layout_data_mut().writing_mode = wm;
         super::round::set_content_box_subpixel_offset(node, rounded.content_box_subpixel_offset);
+        let mut is_changed = super::round::has_new_size(&old, &rounded.layout);
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {
-                self.physicalise_and_round_inner(
+                is_changed |= self.physicalise_and_round_inner(
                     child,
                     wm,
                     size,
@@ -309,7 +312,7 @@ impl LayoutPassState<'_> {
         }
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
-            self.physicalise_and_round_inner(
+            is_changed |= self.physicalise_and_round_inner(
                 child,
                 wm,
                 size,
@@ -318,6 +321,11 @@ impl LayoutPassState<'_> {
                 scale,
             );
         }
+        if is_changed {
+            let flags = &mut self.node_from_id_mut(node_id).flags;
+            flags.insert(NodeFlags::GEOMETRY_CHANGED);
+        }
+        is_changed || old.location != rounded.layout.location
     }
 }
 

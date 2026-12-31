@@ -619,8 +619,15 @@ impl BaseDocument {
                     // corresponding edge of the containing block's padding box.
                     Position::Absolute | Position::Fixed => {
                         if let Some(pl) = parent_layout {
-                            let cb_width = pl.size.width - pl.border.left - pl.border.right;
-                            let cb_height = pl.size.height - pl.border.top - pl.border.bottom;
+                            let cb = self.inline_containing_block_area(node);
+                            let cb = cb.unwrap_or(taffy::OofPositioningArea {
+                                size: pl.size - pl.border.sum_axes(),
+                                offset: taffy::Point {
+                                    x: pl.border.left,
+                                    y: pl.border.top,
+                                },
+                            });
+                            let (cb_width, cb_height) = (cb.size.width, cb.size.height);
 
                             let pos_styles = styles.get_position();
                             let (inset, basis) = match property_name {
@@ -636,9 +643,9 @@ impl BaseDocument {
 
                             let layout = node.final_layout();
                             let margin_box_top =
-                                layout.location.y - layout.margin.top - pl.border.top;
+                                layout.location.y - layout.margin.top - cb.offset.y;
                             let margin_box_left =
-                                layout.location.x - layout.margin.left - pl.border.left;
+                                layout.location.x - layout.margin.left - cb.offset.x;
                             let margin_box_width =
                                 layout.margin.left + layout.size.width + layout.margin.right;
                             let margin_box_height =

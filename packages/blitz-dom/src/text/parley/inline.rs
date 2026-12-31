@@ -27,7 +27,7 @@ pub struct TextLayout {
     /// box, as applied by `align-content`.
     pub block_offset: f32,
     /// The out-of-flow positions for which some inline span with an inline box below it is a
-    /// containing block (as `SPAN_*_CB` flags). The inline root claims those boxes in its place.
+    /// containing block (as `SPAN_*_CB` flags). The inline root lays those boxes out in its place.
     /// Set by each `RunMode::PerformLayout` run of inline layout.
     pub span_cb_flags: stylo_taffy::StyleFlags,
     /// Offset (in physical CSS px) of the unrounded content box origin from the rounded one in

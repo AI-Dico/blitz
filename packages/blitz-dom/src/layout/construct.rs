@@ -167,12 +167,51 @@ impl LayoutChildren {
         doc: &mut BaseDocument,
     ) {
         self.anonymous_table_id = None;
+        let starts_content =
+            !self.has_open_anon_block(doc) && !doc.nodes[child_id].is_collapsible_whitespace_node();
         if self.anonymous_block_id.is_none() {
             self.create_anonymous_block(container_node_id, doc);
         }
-        doc.nodes[self.anonymous_block_id.unwrap()]
-            .children
-            .push(child_id);
+        let anon_id = self.anonymous_block_id.unwrap();
+        if starts_content {
+            self.wrap_preceding_out_of_flow(container_node_id, anon_id, doc);
+        }
+        doc.nodes[anon_id].children.push(child_id);
+    }
+
+    /// Move the absolutely positioned boxes that directly precede the inline content of `anon_id`
+    /// into it: its first line has the static position of those that would have been inline-level.
+    fn wrap_preceding_out_of_flow(
+        &mut self,
+        container_node_id: NodeId,
+        anon_id: NodeId,
+        doc: &mut BaseDocument,
+    ) {
+        let is_flex_or_grid = |node: &Node| {
+            node.display_style().is_some_and(|display| {
+                matches!(
+                    display.inside(),
+                    DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+                )
+            })
+        };
+        let is_absolute = |id: &NodeId| {
+            doc.nodes[*id]
+                .primary_styles()
+                .is_some_and(|style| style.clone_position().is_absolutely_positioned())
+        };
+        let Some(end) = self.children.iter().rposition(|id| *id == anon_id) else {
+            return;
+        };
+        let start = self.children[..end]
+            .iter()
+            .rposition(|id| !is_absolute(id))
+            .map_or(0, |last| last + 1);
+        if start < end && !is_flex_or_grid(&doc.nodes[container_node_id]) {
+            let mut children: ThinVec<NodeId> = self.children.drain(start..end).collect();
+            children.append(&mut doc.nodes[anon_id].children);
+            doc.nodes[anon_id].children = children;
+        }
     }
 
     fn create_anonymous_block(&mut self, container_node_id: NodeId, doc: &mut BaseDocument) {
@@ -1006,6 +1045,9 @@ pub(super) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 (None, None) => {}
             }
 
+            // The text of the pseudo-element is built again, so that it has to be laid out. The
+            // node can be an undamaged box in the inline content of the one being constructed.
+            doc.nodes[node_id].invalidate_layout_cache();
             doc.nodes[pe_node_id].record_out_of_flow(&pe_style);
             let mut node_styles = doc.nodes[pe_node_id]
                 .try_stylo_element_data_mut()
