@@ -213,9 +213,9 @@ fn edge() -> InlineBox {
     }
 }
 
-/// `text` with `|` for the four characters of each edge.
+/// `text` with `|` for the five characters of each edge.
 fn plain(text: &str) -> String {
-    text.replace("\u{FFFC}\u{FFFC}\u{FFFC}\u{FFFC}", "|")
+    text.replace("\u{FFFC}\u{FFFC}\u{FFFC}\u{FFFC}\u{FFFC}", "|")
 }
 
 #[test]
@@ -272,6 +272,33 @@ fn an_end_edge_goes_before_the_break_that_ends_the_span() {
     });
     assert_eq!(plain(&text), "a|\nc");
     assert_eq!(map.layout_offset(1, 2), Some(text.len() - 1));
+
+    // With white space after the break, which is removed
+    let (text, _, map) = build(CaseTransform::NONE, |b| {
+        b.push_span(TextStyle::default(), CaseTransform::NONE);
+        b.push_text(1, "a\n");
+        b.push_span(normal(), CaseTransform::NONE);
+        b.push_text(2, " ");
+        b.pop_span();
+        b.push_end_edge(edge(), false);
+        b.pop_span();
+        b.push_text(3, "c");
+    });
+    assert_eq!(plain(&text), "a|\nc");
+    let offsets = [(1, 0), (1, 1), (1, 2), (2, 0), (2, 1), (3, 0)];
+    let break_at = text.find('\n').unwrap();
+    assert_eq!(
+        offsets.map(|(node, at)| map.layout_offset(node, at)),
+        [
+            0,
+            break_at,
+            break_at + 1,
+            break_at + 1,
+            break_at + 1,
+            break_at + 1
+        ]
+        .map(Some)
+    );
 }
 
 #[test]
@@ -367,30 +394,51 @@ fn the_parent_wraps_beside_the_edges_of_a_span_that_does_not() {
 }
 
 /// Boxes at all places of many short texts. The edges must leave the order of the text alone, and be
-/// beside the content of their own box.
+/// beside the content of their own box. An edge that cannot is left out.
 #[test]
 fn edges_stay_beside_their_content_in_bidirectional_text() {
     let mut font_cx = FontContext::new();
-    let alphabet = [
+    let mut layout_cx = LayoutContext::new();
+    let mut scratch = InlineBuilderScratch::default();
+    let characters = [
         "a", "b", "א", "ב", "ع", "1", "2", " ", " ", ".", "(", ")", "%", ",",
+    ];
+    let numbers = [
+        "1,234.50", "12:30", "-5", "+972-3", "12%", "$12", "₪3", "12€", "%", "$", "7", " ", " ",
+        " ",
+    ];
+    let latin = ["ab", "c", "rd", " ", ".", "(", ")"];
+    let hebrew = ["אב", "ג", "ع", " ", ".", "(", ")"];
+    let kinds: [&[&[&str]]; 6] = [
+        &[&characters],
+        &[&numbers, &latin],
+        &[&numbers, &hebrew],
+        &[&numbers, &latin, &hebrew],
+        &[&latin, &hebrew],
+        &[&numbers],
     ];
     let mut state = 1u32;
     let mut random = |n: usize| {
         state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         (state >> 16) as usize % n
     };
-    let (mut count, mut torn_numbers) = (0, 0);
-    for round in 0..500 {
-        let chars: Vec<&str> = (0..7).map(|_| alphabet[random(alphabet.len())]).collect();
-        let base_direction = [BaseDirection::Ltr, BaseDirection::Rtl][round % 2];
+    let (mut edges_left, mut edges_left_out) = (0, 0);
+    for round in 0..12_000 {
+        let kinds = kinds[round % kinds.len()];
+        let mut paragraph = String::new();
+        for _ in 0..if kinds.len() == 1 { 7 } else { 5 } {
+            let words = kinds[random(kinds.len())];
+            paragraph += words[random(words.len())];
+        }
+        let chars: Vec<String> = paragraph.chars().map(String::from).collect();
+        let base_direction =
+            [BaseDirection::Ltr, BaseDirection::Rtl, BaseDirection::Auto][random(3)];
         // An outer box and one in it, either of which can be empty
-        let mut at = [random(8), random(8), random(8), random(8)];
+        let mut at = [(); 4].map(|()| random(chars.len() + 1));
         at.sort();
         let [start, inner_start, inner_end, end] = at;
-        let lay_out = |font_cx: &mut FontContext, with_edges: bool| {
-            let mut layout_cx = LayoutContext::new();
-            let mut scratch = InlineBuilderScratch::default();
-            let runs = layout_cx.style_run_builder(font_cx, 1.0, true);
+        let mut lay_out = |with_edges: bool| {
+            let runs = layout_cx.style_run_builder(&mut font_cx, 1.0, true);
             let style = TextStyle::default();
             let mut b = InlineBuilder::new(
                 runs,
@@ -438,9 +486,11 @@ fn edges_stay_beside_their_content_in_bidirectional_text() {
                     .flat_map(|run| run.visual_clusters().collect::<Vec<_>>())
                 {
                     let at = cluster.text_range().start;
-                    let edge = edges.iter().position(|&(start, _): &(usize, bool)| {
-                        (start..start + EDGE_LEN).contains(&at)
-                    });
+                    let edge = edges
+                        .iter()
+                        .position(|&(start, _): &(usize, Option<bool>)| {
+                            (start..start + EDGE_LEN).contains(&at)
+                        });
                     match edge {
                         Some(edge) => {
                             if layout.inline_boxes().any(|it| it.index == at) {
@@ -459,24 +509,14 @@ fn edges_stay_beside_their_content_in_bidirectional_text() {
             }
             order
         };
-        let expected = order(&lay_out(&mut font_cx, false));
-        let laid_out = lay_out(&mut font_cx, true);
+        let expected = order(&lay_out(false));
+        let laid_out = lay_out(true);
         let actual = order(&laid_out);
         let name = format!("{base_direction:?} {chars:?} {at:?} {actual:?}");
-        count += 1;
-        if actual.iter().filter(|it| it.is_ok()).ne(expected.iter()) {
-            torn_numbers += 1;
-            // Only where a box starts or ends right beside a number, with no space there
-            let is_number = |at: usize| {
-                let [before, after] = [at.wrapping_sub(1), at].map(|at| chars.get(at));
-                (before.zip(after)).is_some_and(|(before, after)| {
-                    [before, after].into_iter().any(|c| "12%,.".contains(*c))
-                        && [before, after].into_iter().all(|c| *c != " ")
-                })
-            };
-            assert!(at.into_iter().any(is_number), "{name} {expected:?}");
-            continue;
-        }
+        assert!(
+            actual.iter().filter(|it| it.is_ok()).eq(expected.iter()),
+            "{name} {expected:?}"
+        );
         // The edges in the text are those of the outer start, inner start, inner end and outer end,
         // unless the inner box is empty at the end of the outer one
         assert_eq!(laid_out.3.len(), 4);
@@ -486,8 +526,12 @@ fn edges_stay_beside_their_content_in_bidirectional_text() {
             (2, inner_start..inner_end),
             (3, start..end),
         ] {
-            let position = actual.iter().position(|it| *it == Err(edge)).unwrap();
-            let is_left = laid_out.3[edge].1;
+            let Some(position) = actual.iter().position(|it| *it == Err(edge)) else {
+                edges_left_out += 1;
+                continue;
+            };
+            edges_left += 1;
+            let is_left = laid_out.3[edge].1.unwrap();
             let beside = if is_left {
                 actual[position..].iter().find_map(|it| it.ok())
             } else {
@@ -501,5 +545,139 @@ fn edges_stay_beside_their_content_in_bidirectional_text() {
             }
         }
     }
-    println!("{torn_numbers} of {count} tear a number apart");
+    println!("{edges_left} edges, {edges_left_out} left out");
+    assert!(edges_left_out * 10 < edges_left);
+}
+
+/// Parley has a table of at most 65,536 styles. An edge needs one of its own beside letter spacing.
+#[test]
+fn many_spans_with_edges_do_not_fill_the_style_table() {
+    for count in [32_768, 65_535, 70_000] {
+        let (text, layout, map) = build(CaseTransform::NONE, |b| {
+            for node in 0..count {
+                let style = TextStyle {
+                    letter_spacing: 1.0,
+                    ..normal()
+                };
+                b.push_span(style, CaseTransform::NONE);
+                b.push_start_edge(edge());
+                b.push_text(node, "x");
+                b.push_end_edge(edge(), false);
+                b.pop_span();
+            }
+        });
+        assert_eq!(plain(&text).len(), 3 * count as usize);
+        assert_eq!(layout.inline_boxes().len(), 2 * count as usize);
+        // The text has its own style as long as there is room for that
+        assert_eq!(layout.styles().len(), (2 * count as usize + 1).min(65_536));
+        assert!(map.layout_offset(count - 1, 1).is_some());
+    }
+}
+
+/// Random spans, breaks and boxes. An end edge can go before a break that is in the text already, and
+/// all offsets after it have to follow.
+#[test]
+fn offsets_follow_the_edges_that_go_before_a_break() {
+    let mut font_cx = FontContext::new();
+    let mut state = 7u32;
+    let mut random = |n: usize| {
+        state = state.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (state >> 16) as usize % n
+    };
+    let capitalize = CaseTransform::new(
+        TextTransform {
+            case: TextCase::Capitalize,
+            ..TextTransform::NONE
+        },
+        WhiteSpaceCollapse::PreserveBreaks,
+        "",
+    );
+    let style = || TextStyle {
+        white_space_collapse: WhiteSpaceCollapse::PreserveBreaks,
+        word_break: WordBreak::BreakAll,
+        ..TextStyle::default()
+    };
+    let pieces = ["ab", "c ", " d", "e\n", "\n", " ", "fg\n ", "\u{5d0}\n"];
+    for _ in 0..6_000 {
+        let mut content = Vec::new();
+        for node in 0..8u64 {
+            content.push((node, random(12), random(4), random(pieces.len())));
+        }
+        let mut boxes = Vec::new();
+        let (text, layout, map) = build_with(&mut font_cx, capitalize.clone(), |b| {
+            b.push_span(style(), capitalize.clone());
+            let mut open = vec![false];
+            for &(node, kind, edges, piece) in &content {
+                match kind {
+                    0..5 => b.push_text(node, pieces[piece]),
+                    5 => b.push_line_break(node),
+                    6..9 => {
+                        b.push_span(style(), capitalize.clone());
+                        if edges & 1 != 0 {
+                            b.push_start_edge(edge());
+                        }
+                        open.push(edges & 2 != 0);
+                    }
+                    9 => {
+                        // White space that is still pending can go before it later
+                        let is_pending = b.has_pending_whitespace();
+                        let index = b.push_out_of_flow_box(node);
+                        if !is_pending {
+                            boxes.push((node, index));
+                        }
+                    }
+                    10 => boxes.push((node, b.push_inline_box(node, inline_box(node)))),
+                    _ => {
+                        if open.len() > 1 {
+                            if open.pop() == Some(true) {
+                                b.push_end_edge(edge(), true);
+                            }
+                            b.pop_span();
+                        }
+                    }
+                }
+            }
+            for has_end in open.into_iter().rev() {
+                if has_end {
+                    b.push_end_edge(edge(), true);
+                }
+                b.pop_span();
+            }
+        });
+        let mut last_end = 0;
+        for &(node, kind, _, piece) in &content {
+            if kind < 5 {
+                // Also for nodes that are only white space
+                let length = pieces[piece].len();
+                let [start, end] = [0, length].map(|at| map.layout_offset(node, at).unwrap());
+                assert!(
+                    last_end <= start && start <= end,
+                    "{content:?} {text:?} {node}"
+                );
+                last_end = end;
+                for (at, c) in pieces[piece].char_indices().filter(|(_, c)| *c != ' ') {
+                    let offset = map.layout_offset(node, at).unwrap();
+                    let actual = text[offset..].chars().next().unwrap();
+                    assert!(actual.to_lowercase().eq([c]), "{content:?} {text:?} {c:?}");
+                }
+            } else if kind == 5 {
+                let offset = map.layout_offset(node, 0).unwrap();
+                assert!(text[offset..].starts_with('\n'), "{content:?} {text:?}");
+            }
+        }
+        for (node, index) in boxes {
+            assert_eq!(
+                map.layout_offset(node, 0),
+                Some(index),
+                "{content:?} {text:?}"
+            );
+        }
+        // Each edge has five characters of its own
+        let edges = layout
+            .inline_boxes()
+            .filter(|it| it.id == 9 && it.width == 0.0);
+        for edge in edges {
+            assert!(text[edge.index - 6..].starts_with(&"\u{fffc}".repeat(5)));
+        }
+    }
 }

@@ -267,15 +267,34 @@ impl TextOffsetMapBuilder {
             .push(Unit::new(UnitKind::Identity, source_len, layout));
     }
 
-    /// The index that the next unit will have.
-    pub(super) fn next_unit(&self) -> usize {
-        self.map.units.len()
-    }
-
     /// Moves the units from `first` onwards `delta` bytes later in the layout text.
     pub(super) fn shift(&mut self, first: usize, delta: usize) {
         for unit in &mut self.map.units[first..] {
             unit.layout += delta as u32;
+        }
+    }
+
+    /// Tells that `len` bytes have been inserted in the layout text before the character at `at`.
+    pub(super) fn text_moved(&mut self, at: usize, len: usize) {
+        let TextOffsetMap { nodes, units, .. } = &mut self.map;
+        // Units before this can be empty at the same offset. They stay.
+        let mut index = units.partition_point(|unit| unit.layout() <= at);
+        if let Some(unit) = index.checked_sub(1).map(|last| units[last]) {
+            if unit.layout() == at {
+                index -= 1;
+            } else if unit.kind().is_identity() {
+                let source = unit.source() + at - unit.layout();
+                units.insert(index, Unit::new(unit.kind(), source, at));
+                for (_, first) in nodes.iter_mut().rev() {
+                    if (*first as usize) < index {
+                        break;
+                    }
+                    *first += 1;
+                }
+            }
+        }
+        for unit in &mut units[index..] {
+            unit.layout += len as u32;
         }
     }
 

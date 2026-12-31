@@ -204,7 +204,8 @@ pub(crate) fn inline_fragments(
             }
         }
     }
-    move_sides_to_edges(&mut fragments, &sides);
+    let left_out = text.edges.iter().filter(|edge| edge.is_left_out);
+    move_sides_to_edges(&mut fragments, &sides, left_out.map(|edge| edge.node_id));
     for fragment in &mut fragments {
         let node = root.with(fragment.node_id);
         let (ascent, descent) = metrics
@@ -307,8 +308,12 @@ fn close_sides(fragments: &mut [InlineFragment]) {
 }
 
 /// The direction of the content can put an edge on the other side than that of the box. The side that
-/// is drawn has to be where the room for it is.
-fn move_sides_to_edges(fragments: &mut [InlineFragment], sides: &[(usize, bool, bool)]) {
+/// is drawn has to be where the room for it is. The boxes `left_out` have an edge without any.
+fn move_sides_to_edges(
+    fragments: &mut [InlineFragment],
+    sides: &[(usize, bool, bool)],
+    left_out: impl Iterator<Item = NodeId>,
+) {
     let is_moved = |&(index, is_end, is_left): &(usize, bool, bool)| {
         let fragment = &fragments[index];
         let has_side = if is_left {
@@ -320,6 +325,7 @@ fn move_sides_to_edges(fragments: &mut [InlineFragment], sides: &[(usize, bool, 
     };
     let moved: HashSet<NodeId> = (sides.iter().filter(|side| is_moved(side)))
         .map(|side| fragments[side.0].node_id)
+        .chain(left_out)
         .collect();
     if moved.is_empty() {
         return;
