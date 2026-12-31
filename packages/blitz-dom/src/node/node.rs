@@ -87,6 +87,9 @@ bitflags! {
         /// blocks and on split inline boxes, by the construction of the box around them.
         const STARTS_SPLIT_INLINE = 1 << 12;
         const ENDS_SPLIT_INLINE = 1 << 13;
+        /// The box is hidden and has nothing visible in it, so painting and hit testing skip it. Set
+        /// with the paint lists.
+        const HIDES_SUBTREE = 1 << 14;
     }
 }
 
@@ -1619,6 +1622,13 @@ impl Node {
             .is_some_and(|s| style_is_out_of_flow(&s))
     }
 
+    /// Whether `visibility` hides the box itself. What is in it can still be visible, unless
+    /// [`NodeFlags::HIDES_SUBTREE`] is set.
+    pub fn is_hidden(&self) -> bool {
+        self.primary_styles()
+            .is_some_and(|style| style.clone_visibility() != Visibility::Visible)
+    }
+
     /// Whether this child of a flex container is a collapsed flex item. Nothing of it is rendered,
     /// not even its descendants with `visibility: visible`.
     pub(crate) fn is_collapsed_flex_item(&self) -> bool {
@@ -1803,21 +1813,17 @@ impl Node {
     ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
 
-        // Don't hit on visbility:hidden elements
-        if let Some(style) = self.primary_styles() {
-            if matches!(
-                style.clone_visibility(),
-                Visibility::Hidden | Visibility::Collapse
-            ) {
-                return None;
-            }
+        if self.flags.contains(NodeFlags::HIDES_SUBTREE) {
+            return None;
         }
+        let is_hidden = self.is_hidden();
 
-        // pointer-events:none makes this element transparent to hits, but its
+        // pointer-events:none and visibility:hidden make this element transparent to hits, but its
         // descendants are still tested (one may restore pointer-events:auto).
-        let pointer_events_none = self
-            .primary_styles()
-            .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
+        let pointer_events_none = is_hidden
+            || self
+                .primary_styles()
+                .is_some_and(|style| style.clone_pointer_events() == PointerEvents::None);
 
         let visual = self.visual_location();
         let mut x = x - visual.x;
@@ -1902,6 +1908,7 @@ impl Node {
         // Descendants overwrite, so the innermost scroll container's thumb
         // wins. Thumb coords are border-box relative (unscrolled).
         if matches_self
+            && !is_hidden
             && let Some(sb) = self.scrollbar_at_local(
                 (x - self.scroll_offset().x as f32) as f64,
                 (y - self.scroll_offset().y as f32) as f64,

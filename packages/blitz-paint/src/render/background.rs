@@ -283,11 +283,13 @@ impl ElementCx<'_, '_> {
         };
 
         let background_color = |node_id| self.part_background_color(node_id);
+        let paints_columns = !self.node.is_hidden();
 
         // Resolve the (group, track) background colors once per track rather than once per cell
         let column_colors: Vec<[Option<Color>; 2]> = table
             .columns
             .iter()
+            .filter(|_| paints_columns)
             .map(|col| {
                 [
                     col.group.and_then(background_color),
@@ -324,7 +326,8 @@ impl ElementCx<'_, '_> {
             let Some(node) = self.context.dom.get_node(cell.node_id) else {
                 continue;
             };
-            if node.is_in_flow_positioned_cell() {
+            // What is behind a cell is painted if the cell is visible, as in browsers
+            if node.is_in_flow_positioned_cell() || node.is_hidden() {
                 continue;
             }
             let layout = node.final_layout();
@@ -376,7 +379,7 @@ impl ElementCx<'_, '_> {
         else {
             return;
         };
-        let column = table.columns.get(cell.column as usize);
+        let column = (table.columns.get(cell.column as usize)).filter(|_| !table_node.is_hidden());
         let row = table.rows.get(cell.row as usize);
         let parts = [
             column.and_then(|column| column.group),

@@ -16,6 +16,7 @@ use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
+use crate::node::NodeFlags;
 use crate::tree::NodeTree;
 use crate::{BaseDocument, Node};
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -489,6 +490,30 @@ impl BaseDocument {
             node.sc_contribution_cache.borrow_mut().clear();
             node.stacking_context = Some(Box::new(StackingContext::from_children(entries)));
         }
+        let hides_subtree = self.hides_subtree(node_id);
+        let node = &mut self.nodes[node_id];
+        node.flags.set(NodeFlags::HIDES_SUBTREE, hides_subtree);
+    }
+
+    /// Whether a box is hidden, and so is all that is painted along with it
+    fn hides_subtree(&self, node_id: NodeId) -> bool {
+        let node = &self.nodes[node_id];
+        if !node.is_hidden() {
+            return false;
+        }
+        let is_visible = |id: NodeId| (self.nodes.get(id)).is_some_and(|node| !node.is_hidden());
+        let text = (node.element_data()).and_then(|element| element.inline_layout_data.as_ref());
+        if text.is_some_and(|text| (text.layout.styles().iter()).any(|s| is_visible(s.brush.id))) {
+            return false;
+        }
+        let paint_children = node.paint_children.borrow();
+        let hoisted = node.stacking_context.iter().flat_map(|it| &it.children);
+        (paint_children.iter().flatten().copied())
+            .chain(hoisted.map(|child| child.node_id))
+            .map(|id| &self.nodes[id])
+            .all(|node| {
+                node.element_data().is_none() || node.flags.contains(NodeFlags::HIDES_SUBTREE)
+            })
     }
 
     /// The place of a box in tree order, or in order-modified document order below flex and grid

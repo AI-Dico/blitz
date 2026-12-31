@@ -23,8 +23,8 @@ use crate::text::{DrawTextContext, TextPaintOptions};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{AntiAliasing, PaintScene, Scene};
 use blitz_dom::node::{
-    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, RasterImageData, TextInputData,
-    TextLayout, TextNodeData, TextOverflowCut,
+    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, NodeFlags, RasterImageData,
+    TextInputData, TextLayout, TextNodeData, TextOverflowCut,
 };
 use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
 use blitz_traits::devtools::DevtoolSettings;
@@ -432,7 +432,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
         if styles.clone_display().outside() == DisplayOutside::None
             || (!root && node.is_out_of_flow())
-            || styles.get_inherited_box().visibility != StyloVisibility::Visible
+            || node.flags.contains(NodeFlags::HIDES_SUBTREE)
             || node.element_data().is_none()
         {
             return;
@@ -552,10 +552,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
 
-        // Hide elements with a visibility style other than visible
-        if styles.get_inherited_box().visibility != StyloVisibility::Visible {
+        // A hidden box paints nothing of its own, but there can be visible ones in it
+        if node.flags.contains(NodeFlags::HIDES_SUBTREE) {
             return;
         }
+        let is_visible = styles.get_inherited_box().visibility == StyloVisibility::Visible;
 
         let effects = styles.get_effects();
         let opacity = effects.opacity;
@@ -732,9 +733,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
         );
 
-        let paints_own_box = !node.is_split_inline();
+        let paints_own_box = is_visible && !node.is_split_inline();
 
-        cx.draw_outline(scene);
+        if is_visible {
+            cx.draw_outline(scene);
+        }
         if paints_own_box {
             cx.swap_frame(&mut own_box);
             cx.draw_outset_box_shadow(scene);
@@ -804,7 +807,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                             cx.draw_collapsed_borders_of_cell(scene);
                         }
                         cx.draw_table_row_backgrounds(scene);
-                        cx.draw_table_borders(scene);
+                        if is_visible {
+                            cx.draw_table_borders(scene);
+                        }
                         if paints_own_box {
                             cx.swap_frame(&mut own_box);
                             let gap = legend.map(|legend| legend.gap);
@@ -877,7 +882,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         #[cfg(feature = "scrollbars")]
                         {
                             cx.transform = unscrolled_transform;
-                            cx.draw_scrollbars(scene);
+                            if is_visible {
+                                cx.draw_scrollbars(scene);
+                            }
                         }
                     },
                 );

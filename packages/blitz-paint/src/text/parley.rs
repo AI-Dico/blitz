@@ -55,6 +55,9 @@ pub(crate) fn draw_first_letter_background<'a>(
             let node_id = node.id;
             // The letter goes with its span, so it has the sticky offset of that.
             if let Some(node) = brush.first_letter.and_then(|id| doc.get_node(id)) {
+                if node.is_hidden() {
+                    continue;
+                }
                 let Some(styles) = node.primary_styles() else {
                     continue;
                 };
