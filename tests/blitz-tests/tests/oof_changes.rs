@@ -16,10 +16,10 @@ const HEAD: &str = "<!DOCTYPE html><style>body { margin: 0; font-size: 10px; lin
                     #n4, #n10 { background: #0cc } #n5, #n11 { background: #c0c }</style>";
 
 /// An element (or, with `texts`, a text node) before and after the change. Children follow
-/// their parent. `None` as the style: the node is not in the document.
+/// their parents. `None` as the style: the node is not in the document.
 #[derive(Clone, Debug)]
 struct Item {
-    parent: Option<usize>,
+    parents: [Option<usize>; 2],
     tag: &'static str,
     texts: [&'static str; 2],
     class: &'static str,
@@ -44,12 +44,13 @@ struct Change {
 impl Change {
     fn exists(&self, index: usize, state: usize) -> bool {
         let item = &self.items[index];
-        item.styles[state].is_some() && item.parent.is_none_or(|parent| self.exists(parent, state))
+        item.styles[state].is_some()
+            && item.parents[state].is_none_or(|parent| self.exists(parent, state))
     }
 
     fn children(&self, parent: Option<usize>, state: usize) -> impl Iterator<Item = usize> + '_ {
         (0..self.items.len())
-            .filter(move |&i| self.items[i].parent == parent && self.exists(i, state))
+            .filter(move |&i| self.items[i].parents[state] == parent && self.exists(i, state))
     }
 
     fn markup(&self, index: usize, state: usize) -> String {
@@ -92,19 +93,24 @@ impl Change {
         let mut nodes: Vec<Option<NodeId>> = vec![None; self.items.len()];
         let body = page.node("body");
         self.find_nodes(&page, None, body, &mut nodes);
-        for index in 0..self.items.len() {
+        let is_moved = |item: &Item| item.parents[0] != item.parents[1];
+        let has_moves = self.items.iter().any(is_moved);
+        // A node can move out of one that is removed
+        let steps = (0..self.items.len()).map(|index| (index, false));
+        let removals = (0..self.items.len()).map(|index| (index, true));
+        for (index, only_removals) in steps.chain(removals.filter(|_| has_moves)) {
             let item = &self.items[index];
             let exists = [self.exists(index, 0), self.exists(index, 1)];
-            let parent = item.parent.map_or(Some(body), |parent| nodes[parent]);
+            let parent = item.parents[1].map_or(Some(body), |parent| nodes[parent]);
             let mut doc = page.base_mut();
             let mut dom = doc.mutate();
             match exists {
-                [true, false] => {
-                    if item.parent.is_none_or(|parent| self.exists(parent, 1)) {
+                [true, false] if only_removals == has_moves => {
+                    if item.parents[0].is_none_or(|parent| self.exists(parent, 1)) {
                         dom.remove_and_drop_node(nodes[index].unwrap());
                     }
                 }
-                [_, true] => {
+                [_, true] if !only_removals => {
                     let style = item.styles[1].as_ref().unwrap().join("; ");
                     if !exists[0] {
                         let node = if !item.is_text() {
@@ -129,10 +135,10 @@ impl Change {
                     if item.is_text() && item.texts[0] != item.texts[1] {
                         dom.set_node_text(node, item.texts[1]);
                     }
-                    if !exists[0] {
+                    if !exists[0] || is_moved(item) {
                         // Later siblings that will be removed are still there
                         let next = (index + 1..self.items.len())
-                            .filter(|&i| self.items[i].parent == item.parent)
+                            .filter(|&i| self.items[i].parents[0] == item.parents[1])
                             .find_map(|i| self.exists(i, 0).then(|| nodes[i].unwrap()));
                         match next {
                             Some(next) => dom.insert_nodes_before(next, &[node]),
@@ -198,10 +204,14 @@ impl Change {
         Some(format!("another colour at {x}, {y}"))
     }
 
-    fn check(mut self, name: &str) {
-        let Some(mut difference) = self.difference() else {
-            return;
-        };
+    fn check(self, name: &str) {
+        if let Some(failure) = self.failure(name) {
+            panic!("{failure}");
+        }
+    }
+
+    fn failure(mut self, name: &str) -> Option<String> {
+        let mut difference = self.difference()?;
         // Leave out all that does not matter
         let mut progress = true;
         while progress {
@@ -230,11 +240,22 @@ impl Change {
                 let mut next = self.clone();
                 next.items[i].styles[0] = next.items[i].styles[1].clone();
                 smaller.push(next);
+                for state in 0..2 {
+                    let mut next = self.clone();
+                    next.items[i].parents = [next.items[i].parents[state]; 2];
+                    smaller.push(next);
+                }
             }
             let mut next = self.clone();
             next.widths[0] = next.widths[1];
             smaller.push(next);
-            let size = |change: &Self| format!("{:?}", change.items).len();
+            let moves = |change: &Self| {
+                let items = change.items.iter();
+                items
+                    .filter(|item| item.parents[0] != item.parents[1])
+                    .count()
+            };
+            let size = |change: &Self| (moves(change), format!("{:?}", change.items).len());
             for next in smaller {
                 if (size(&next), next.widths[0]) != (size(&self), self.widths[0])
                     && size(&next) <= size(&self)
@@ -245,13 +266,13 @@ impl Change {
                 }
             }
         }
-        panic!(
+        Some(format!(
             "{name}\n before: {}\n  after: {}\n widths: {:?}, one by one: {}\n{difference}",
             self.body(0),
             self.body(1),
             self.widths,
             self.one_by_one
-        );
+        ))
     }
 }
 
@@ -270,7 +291,12 @@ fn geometry(page: &Harness) -> Vec<String> {
         let layout = doc.get_node(node).unwrap().final_layout();
         let overflow = layout.scrollable_overflow_rect;
         let boxes = page.layout_rect_of(node);
-        result.push(format!("{} {boxes:?} {overflow:?} {rects:?}", name(node)));
+        let element = doc.get_node(node).unwrap().element_data().unwrap();
+        let marker = element.list_item_data.as_ref().map(|item| &item.marker);
+        result.push(format!(
+            "{} {boxes:?} {overflow:?} {rects:?} {marker:?}",
+            name(node)
+        ));
     }
     for y in 0..15 {
         for x in 0..20 {
@@ -409,7 +435,7 @@ impl Rng {
             let parent = (index > 0 && self.below(6) > 0)
                 .then(|| self.below(index))
                 .filter(|&parent| !items[parent].is_text() && items[parent].tag != "br");
-            let previous = items.iter().rev().find(|item| item.parent == parent);
+            let previous = (items.iter().rev()).find(|item| item.parents[0] == parent);
             let can_be_text = previous.is_none_or(|item| !item.is_text());
             let (tag, text) = match self.below(8) {
                 0 | 1 if can_be_text => ("", self.pick(&["aa ", "bb cc", " d", " "])),
@@ -428,7 +454,7 @@ impl Rng {
                 ""
             };
             items.push(Item {
-                parent,
+                parents: [parent; 2],
                 tag,
                 texts: [text; 2],
                 class,
@@ -462,10 +488,21 @@ impl Rng {
         }
         // Without its separator, two texts would be one node
         let widths = [400, if self.below(8) == 0 { 250 } else { 400 }];
+        let one_by_one = self.below(2) == 0;
+        for _ in 0..self.below(3) {
+            let index = self.below(items.len());
+            let parent = (index > 0).then(|| self.below(index));
+            let parent = parent.filter(|_| self.below(5) > 0);
+            let is_container = |parent: usize| ["div", "span"].contains(&items[parent].tag);
+            // Only elements, as above
+            if !items[index].is_text() && parent.is_none_or(is_container) {
+                items[index].parents[1] = parent;
+            }
+        }
         Change {
             items,
             widths,
-            one_by_one: self.below(2) == 0,
+            one_by_one,
         }
     }
 }
@@ -474,17 +511,19 @@ impl Rng {
 #[test]
 fn random_changes() {
     let seed = |name, default| std::env::var(name).map_or(default, |n| n.parse().unwrap());
+    let mut failures = Vec::new();
     for seed in seed("OOF_FROM", 1)..=seed("OOF_SEEDS", 60) {
         let mut rng = Rng(u64::wrapping_mul(seed, 0x9E37_79B9_7F4A_7C15));
-        rng.change().check(&format!("seed {seed}"));
+        failures.extend(rng.change().failure(&format!("seed {seed}")));
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
 /// `items`: the index of the parent, and the style before and after. "-" is not in the document.
 fn assert_change(name: &str, items: &[(Option<usize>, &str, &str)]) {
     let style = |style: &str| (style != "-").then(|| vec![style.to_string()]);
     let item = |&(parent, before, after): &(Option<usize>, &str, &str)| Item {
-        parent,
+        parents: [parent; 2],
         tag: "div",
         texts: [""; 2],
         class: "",
@@ -618,7 +657,7 @@ fn generated_text_stays_when_the_content_around_it_changes() {
             ("", "display: inline-block", "display: none"),
         ] {
             change.items.push(Item {
-                parent: None,
+                parents: [None; 2],
                 tag: "span",
                 texts: [""; 2],
                 class,
@@ -639,7 +678,7 @@ fn an_anonymous_containing_block_goes_away() {
     };
     let mut push = |parent, tag, before: &str, after: &str| {
         change.items.push(Item {
-            parent,
+            parents: [parent; 2],
             tag,
             texts: [""; 2],
             class: "",

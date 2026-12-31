@@ -91,6 +91,8 @@ impl BaseDocument {
                 && self.nodes[node_id].position() == Position::Sticky
                 && self.nodes[node_id].has_boxes();
             self.note_sticky(node_id, sticky);
+            let display = self.nodes[node_id].display_style();
+            self.has_list_items |= display.is_some_and(|display| display.is_list_item());
         }
 
         let mut damage_from_children = RestyleDamage::empty();
@@ -389,6 +391,9 @@ impl BaseDocument {
                 if let Some(data) = node.try_stylo_element_data_mut() {
                     data.take();
                 }
+                if let Some(element) = node.element_data_mut() {
+                    element.list_item_data = None;
+                }
                 self.discard_layout_box(id);
                 self.clear_hidden_descendants(id, all || styled);
             }
@@ -635,7 +640,7 @@ impl BaseDocument {
                 continue;
             };
 
-            if element.inline_layout_data.is_some() {
+            if element.inline_layout_data.is_some() || element.list_item_data.is_some() {
                 if node.is_anonymous() {
                     anon_nodes.push(node.id);
                 } else {

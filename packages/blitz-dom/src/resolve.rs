@@ -122,7 +122,13 @@ impl BaseDocument {
         }
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
-        let damage = self.propagate_damage_flags(root_node_id);
+        let mut damage = self.propagate_damage_flags(root_node_id);
+        if self.has_list_items
+            && damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
+            && self.number_list_items(root_node_id)
+        {
+            damage |= self.propagate_damage_flags(root_node_id);
+        }
         timer.record_time("damage");
 
         // Fix up tree for layout (insert anonymous blocks as necessary, etc)
