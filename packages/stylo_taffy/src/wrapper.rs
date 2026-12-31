@@ -303,6 +303,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn is_containing_block(&self) -> taffy::ContainingBlockClaims {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return convert::inline_containing_block_claims(&self.style);
+        }
         convert::containing_block_claims(&self.style)
     }
 

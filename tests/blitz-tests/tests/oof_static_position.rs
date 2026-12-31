@@ -320,7 +320,7 @@ fn a_fixed_box_goes_on_to_an_outer_inline_containing_block() {
     let content = "<span class=i></span><span style='filter: blur(0px)'><span class=i></span>\
         <span class=s><span class=i></span><span class=a style='right: 0; top: 0'>\
         <span id=a class=a style='position: fixed; left: 0; top: 0'></span></span></span></span>";
-    assert_eq!(position("", content), (20., 0.));
+    assert_eq!(position("", content), (20., -1.));
 }
 
 /// Only the line of a block container takes boxes in, not an item of a flex container
@@ -357,7 +357,7 @@ fn boxes_in_an_inline_containing_block_can_be_scrolled_to() {
             "ltr" => assert_eq!(overflow.left(), 0.),
             _ => assert_eq!(overflow.right(), 100.),
         }
-        assert_eq!(layout.scroll_height(), 74.);
+        assert_eq!(layout.scroll_height(), 73.);
     }
 }
 
@@ -439,14 +439,14 @@ fn an_inline_level_box_shares_the_line_after_hidden_elements_and_floats() {
 fn overflow_from_an_inline_containing_block_is_reachable_from_the_scroll_container() {
     // (insets, for `overflow: hidden`, for `overflow: visible`)
     let cases = [
-        ("START: -30px; top: 60px", (100., 70.), (100., 70.)),
-        ("START: -45px; top: 60px", (100., 70.), (100., 70.)),
+        ("START: -30px; top: 60px", (100., 69.), (100., 69.)),
+        ("START: -45px; top: 60px", (100., 69.), (100., 69.)),
         // Ahead of the start edge or the top of the scroll container
-        ("START: -60px; top: 60px", (100., 20.), (100., 70.)),
+        ("START: -60px; top: 60px", (100., 20.), (100., 69.)),
         ("START: 10px; top: -30px", (100., 20.), (100., 20.)),
-        ("START: 200px; top: 60px", (250., 70.), (250., 70.)),
+        ("START: 200px; top: 60px", (250., 69.), (250., 69.)),
         ("END: -200px; top: 0", (260., 20.), (260., 20.)),
-        ("END: 30px; top: 50px", (100., 60.), (100., 60.)),
+        ("END: 30px; top: 50px", (100., 59.), (100., 59.)),
     ];
     for (direction, start, end) in [("ltr", "left", "right"), ("rtl", "right", "left")] {
         for (insets, hidden, visible) in cases {
@@ -520,6 +520,10 @@ fn many_boxes_take_linear_time() {
             start.elapsed()
         );
     }
+    let start = std::time::Instant::now();
+    let part = "<b class=i></b><div class=b><i class=a style='right: 0'></i></div>";
+    page(&format!("<span class=s>{}</span>", part.repeat(count)));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 #[test]
@@ -545,5 +549,218 @@ fn nested_boxes_take_linear_time() {
             "{open}: {:?}",
             start.elapsed()
         );
+    }
+}
+
+/// Lines are 20px high. `III` is a 20px wide atomic inline.
+fn line_page(style: &str, content: &str, probes: &str) -> Harness {
+    page(&format!(
+        "<style>.c {{ font: 10px/20px monospace }} .i {{ height: 20px }}</style>\
+         <div class=c style='{style}'>{}</div>",
+        content
+            .replace("III", "<b class=i></b>")
+            .replace("PROBES", probes)
+    ))
+}
+
+/// The padding box of the first and last fragment, with margins, borders and padding, also of an
+/// inline box that is split by a block. `[x, y, width, height]` are Chrome's: vertically they depend
+/// on the font.
+#[test]
+fn an_inline_containing_block_has_padding_and_can_be_split() {
+    #[rustfmt::skip]
+    let cases = [
+        ("direction:ltr", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>IIIPROBES</span>", [31., 1., 35., 19.]),
+        ("direction:ltr", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>PROBES</span>", [31., 1., 15., 19.]),
+        ("direction:ltr", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px'>IIIIII<br>IIIIIIIIIPROBES</span>", [24., 1., 46., 39.]),
+        ("direction:ltr", "<span class=s style='padding:0 5px'>III<span class=s id=s style='padding:0 7px'>IIIPROBES</span></span>", [25., 4., 34., 12.]),
+        ("direction:ltr", "<span class=s id=s>III<span style='padding:0 7px'>IIIPROBES</span></span>", [0., 4., 54., 12.]),
+        ("direction:ltr", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [0., 4., 40., 12.]),
+        ("direction:ltr;padding:7px;border:3px solid", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [10., 14., 40., 12.]),
+        ("direction:rtl", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>IIIPROBES</span>", [37., 1., 35., 19.]),
+        ("direction:rtl", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>PROBES</span>", [57., 1., 15., 19.]),
+        ("direction:rtl", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px'>IIIIII<br>IIIIIIIIIPROBES</span>", [35., 1., 43., 39.]),
+        ("direction:rtl", "<span class=s style='padding:0 5px'>III<span class=s id=s style='padding:0 7px'>IIIPROBES</span></span>", [41., 4., 34., 12.]),
+        ("direction:rtl", "<span class=s id=s>III<span style='padding:0 7px'>IIIPROBES</span></span>", [46., 4., 54., 12.]),
+        ("direction:rtl", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [60., 4., 40., 12.]),
+        ("direction:rtl;padding:7px;border:3px solid", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [70., 14., 40., 12.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>IIIPROBES<div class=b id=blk style='margin:0 9px'></div>IIIIII</span>", [0., 11., 45., 48.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:3px 5px'>IIIPROBES<div class=b id=blk style='margin:0 9px'></div>IIIIII</span>", [55., 11., 45., 48.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>PROBES<div class=b id=blk></div></span>", [0., 11., 5., 48.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'>PROBES</div>IIIIII</span>", [0., 11., 45., 48.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'>PROBES</div>IIIIII</span>", [55., 11., 45., 48.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'><div class=b id=blk>PROBES</div></span>", [0., 11., 5., 48.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'></div>IIIIIIPROBES</span>", [0., 11., 45., 48.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'></div>IIIIIIPROBES</span>", [55., 11., 45., 48.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'><div class=b id=blk></div>PROBES</span>", [0., 11., 5., 48.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s>PROBES<div class=b></div></span>", [0., 10., 0., 0.]),
+        ("direction:ltr", "<div class=b></div><span class=s>III<div class=b style='margin:0 9px 0 4px'></div>PROBES</span>", [0., 14., 20., 12.]),
+        ("direction:rtl", "<div class=b></div><span class=s><div class=b style='margin:0 9px 0 4px'></div>IIIPROBES</span>", [80., 10., 20., 26.]),
+        ("direction:ltr", "<div class=b></div><span class=s><span><div class=b style='margin:0 9px 0 4px'></div></span>PROBES</span>", [0., 10., 0., 0.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s>III<div class=b></div>PROBES</span>", [0., 14., 20., 12.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s><div class=b></div>IIIPROBES</span>", [0., 10., 20., 26.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s style='padding:0 5px'><span id=u style='padding:0 7px'>III<div class=b></div>IIIPROBES</span></span>", [0., 14., 32., 42.]),
+        ("direction:ltr", "<div class=b></div><span style='padding:0 5px'><span class=s id=s style='padding:0 7px'>III<div class=b></div>IIIIIIPROBES</span>III</span>", [5., 14., 42., 42.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s style='padding:0 5px'><span>III<div class=b>PROBES</div></span>IIIIII</span>", [0., 14., 45., 42.]),
+        ("direction:ltr", "<div class=s style='height:70px'><div class=b></div><span id=s style='transform:translate(0);contain:layout'>III<div class=b>PROBES</div>III</span></div>", [0., 0., 100., 70.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s style='border:solid;border-width:1px 2px 3px 4px'>IIIPROBES<div class=b></div>IIIIII</span>", [4., 14., 36., 42.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s>PROBES<div class=b></div></span>", [100., 10., 0., 0.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s>III<div class=b></div>PROBES</span>", [80., 14., 20., 12.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s><div class=b></div>IIIPROBES</span>", [80., 10., 20., 26.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:0 5px'><span id=u style='padding:0 7px'>III<div class=b></div>IIIPROBES</span></span>", [68., 14., 32., 42.]),
+        ("direction:rtl", "<div class=b></div><span style='padding:0 5px'><span class=s id=s style='padding:0 7px'>III<div class=b></div>IIIIIIPROBES</span>III</span>", [53., 14., 42., 42.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:0 5px'><span>III<div class=b>PROBES</div></span>IIIIII</span>", [55., 14., 45., 42.]),
+        ("direction:rtl", "<div class=s style='height:70px'><div class=b></div><span id=s style='transform:translate(0);contain:layout'>III<div class=b>PROBES</div>III</span></div>", [0., 0., 100., 70.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='border:solid;border-width:1px 2px 3px 4px'>IIIPROBES<div class=b></div>IIIIII</span>", [60., 14., 38., 42.]),
+        ("direction:ltr", "<div class=b></div><span class=s>III<div class=b></div>IIIIII<div class=b></div>PROBES</span>", [0., 14., 40., 42.]),
+        ("direction:ltr", "<div class=b></div><span class=s>PROBES<div class=b></div>III<div class=b></div></span>", [0., 10., 20., 26.]),
+        ("direction:ltr", "<div class=b></div><span class=s><div class=b></div><div class=b></div>IIIPROBES</span>", [0., 10., 20., 36.]),
+        ("direction:ltr", "<div class=b></div><span class=s><span><div class=b></div>III</span><div class=b></div>PROBES</span>", [0., 10., 20., 26.]),
+        ("direction:ltr", "<div class=b></div><span class=s><span>III<div class=b></div></span><div class=b></div><span><div class=b></div>III</span>PROBES</span>", [0., 14., 20., 62.]),
+        ("direction:ltr", "<div class=b></div><span class=s style='padding:3px 5px'><div class=b></div>PROBES</span>", [0., 11., 5., 48.]),
+        ("direction:ltr", "<div class=b></div><span class=s style='padding-right:5px'><div class=b></div>PROBES</span>", [0., 10., 5., 26.]),
+        ("direction:ltr", "<div class=b></div><span class=s style='padding-left:5px'>PROBES<div class=b></div></span>", [0., 14., 5., 12.]),
+        ("direction:ltr", "<div class=b></div><span class=s><div class=b style='margin-top:6px'></div>IIIPROBES</span>", [0., 16., 20., 26.]),
+        ("direction:ltr", "<div class=b></div><span class=s><div>IIIIII</div>PROBES</span>", [0., 10., 0., 0.]),
+        ("direction:rtl", "<div class=b></div><span class=s>III<div class=b></div>IIIIII<div class=b></div>PROBES</span>", [60., 14., 40., 42.]),
+        ("direction:rtl", "<div class=b></div><span class=s>PROBES<div class=b></div>III<div class=b></div></span>", [80., 10., 20., 26.]),
+        ("direction:rtl", "<div class=b></div><span class=s><div class=b></div><div class=b></div>IIIPROBES</span>", [80., 10., 20., 36.]),
+        ("direction:rtl", "<div class=b></div><span class=s><span><div class=b></div>III</span><div class=b></div>PROBES</span>", [80., 10., 20., 26.]),
+        ("direction:rtl", "<div class=b></div><span class=s><span>III<div class=b></div></span><div class=b></div><span><div class=b></div>III</span>PROBES</span>", [80., 14., 20., 62.]),
+        ("direction:rtl", "<div class=b></div><span class=s style='padding:3px 5px'><div class=b></div>PROBES</span>", [95., 11., 5., 48.]),
+        ("direction:rtl", "<div class=b></div><span class=s style='padding-right:5px'><div class=b></div>PROBES</span>", [95., 14., 5., 12.]),
+        ("direction:rtl", "<div class=b></div><span class=s style='padding-left:5px'>PROBES<div class=b></div></span>", [95., 10., 5., 26.]),
+        ("direction:rtl", "<div class=b></div><span class=s><div class=b style='margin-top:6px'></div>IIIPROBES</span>", [80., 16., 20., 26.]),
+        ("direction:rtl", "<div class=b></div><span class=s><div>IIIIII</div>PROBES</span>", [100., 10., 0., 0.]),
+        ("", "<span class=s style='padding-top:4px;border:solid;border-width:9px 0 7px'>IIIPROBES</span>", [0., 1., 20., 16.]),
+    ];
+    let probes = "<i id=l class=a style='left: 0; top: 0'></i>\
+                  <i id=r class=a style='right: 0; bottom: 0'></i>\
+                  <i id=z style='position: absolute; inset: 0'></i><i id=st class=a></i>";
+    let mut wrong = Vec::new();
+    for (style, content, [x, y, width, height]) in cases {
+        let page = line_page(style, content, probes);
+        let (left, right) = (page.layout_rect("#l"), page.layout_rect("#r"));
+        let both = page.layout_rect("#z");
+        assert_eq!((both.x, both.y), (left.x, left.y), "{content}");
+        assert_eq!(both.x + both.width, right.x + 6., "{content}");
+        let is_close = |a: f32, b: f32| (a - b).abs() <= 2.;
+        let bottom = both.y + both.height;
+        if (both.x, both.width) != (x, width)
+            || !is_close(both.y, y)
+            || !is_close(bottom, y + height)
+        {
+            wrong.push(format!(
+                "{style} {content}\n  {both:?}, not {:?}",
+                [x, y, width, height]
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The edges of inline boxes are before or after the box like in the source
+#[test]
+fn an_inline_level_box_is_next_to_the_edges_of_inline_boxes() {
+    #[rustfmt::skip]
+    let cases = [
+        ("direction:ltr", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>IIIPROBES</span>", [56., 0.]),
+        ("direction:ltr", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>PROBES</span>", [36., 0.]),
+        ("direction:ltr", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px'>IIIIII<br>IIIIIIIIIPROBES</span>", [60., 20.]),
+        ("direction:ltr", "<span class=s style='padding:0 5px'>III<span class=s id=s style='padding:0 7px'>IIIPROBES</span></span>", [52., 0.]),
+        ("direction:ltr", "<span class=s id=s>III<span style='padding:0 7px'>IIIPROBES</span></span>", [47., 0.]),
+        ("direction:ltr", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [30., 0.]),
+        ("direction:ltr;padding:7px;border:3px solid", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [40., 10.]),
+        ("direction:rtl", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>IIIPROBES</span>", [36., 0.]),
+        ("direction:rtl", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px;margin:0 6px 0 7px'>PROBES</span>", [56., 0.]),
+        ("direction:rtl", "III<span class=s id=s style='padding:3px 10px 4px 5px;border:solid;border-width:1px 2px 3px 4px'>IIIIII<br>IIIIIIIIIPROBES</span>", [34., 20.]),
+        ("direction:rtl", "<span class=s style='padding:0 5px'>III<span class=s id=s style='padding:0 7px'>IIIPROBES</span></span>", [42., 0.]),
+        ("direction:rtl", "<span class=s id=s>III<span style='padding:0 7px'>IIIPROBES</span></span>", [47., 0.]),
+        ("direction:rtl", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [64., 0.]),
+        ("direction:rtl;padding:7px;border:3px solid", "<span class=s id=s style='padding:0 10%'>IIIPROBES</span>", [74., 10.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>IIIPROBES<div class=b id=blk style='margin:0 9px'></div>IIIIII</span>", [25., 10.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:3px 5px'>IIIPROBES<div class=b id=blk style='margin:0 9px'></div>IIIIII</span>", [69., 10.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>PROBES<div class=b id=blk></div></span>", [5., 10.]),
+        ("", "<span class=s id=s>PROBES<div class=b id=blk></div>III</span>", [0., 0.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'>PROBES</div>IIIIII</span>", [9., 30.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'>PROBES</div>IIIIII</span>", [85., 30.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'><div class=b id=blk>PROBES</div></span>", [0., 30.]),
+        ("", "<span class=s id=s><div class=b id=blk>PROBES</div>III</span>", [0., 0.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'></div>IIIIIIPROBES</span>", [40., 40.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:3px 5px'>III<div class=b id=blk style='margin:0 9px'></div>IIIIIIPROBES</span>", [54., 40.]),
+        ("", "<div class=b></div><span class=s id=s style='padding:3px 5px'><div class=b id=blk></div>PROBES</span>", [0., 40.]),
+        ("", "<span class=s id=s><div class=b id=blk></div>IIIPROBES</span>", [20., 10.]),
+        ("", "<span style='padding-left:20px'>PROBES</span>", [20., 0.]),
+        ("", "<span style='padding-left:20px'>PROBESIII</span>", [20., 0.]),
+        ("", "<span style='padding-left:20px'>III</span>PROBES", [40., 0.]),
+        ("", "PROBES<span style='padding-left:20px'>III</span>", [0., 0.]),
+        ("", "<span style='padding-right:20px'>IIIPROBES</span>", [20., 0.]),
+        ("", "<span style='padding-right:20px'>III</span>PROBES", [40., 0.]),
+        ("", "<span style='padding-right:20px'>III</span>PROBESIII", [40., 0.]),
+        ("", "<span style='padding:0 5px'><span style='padding:0 7px'>PROBESIII</span></span>", [12., 0.]),
+        ("", "<span style='margin-left:-5px;padding-left:20px'>PROBESIII</span>", [15., 0.]),
+        ("text-align:center", "<span style='padding-left:20px'>PROBESIII</span>", [50., 0.]),
+        ("direction:rtl", "<span style='padding-right:20px'>PROBESIII</span>", [74., 0.]),
+        ("direction:rtl", "<span style='padding-left:20px'>IIIPROBES</span>", [74., 0.]),
+        ("direction:rtl", "<span style='padding-left:20px'>III</span>PROBES", [54., 0.]),
+        ("", "<span style='padding-left:20px'>BLOCKIII</span>", [0., 20.]),
+        ("", "<div class=b></div><span style='padding-left:20px'>PROBES</span>", [20., 10.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s>PROBES<div class=b></div></span>", [0., 10.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s>III<div class=b></div>PROBES</span>", [0., 40.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s><div class=b></div>IIIPROBES</span>", [20., 20.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s style='padding:0 5px'><span id=u style='padding:0 7px'>III<div class=b></div>IIIPROBES</span></span>", [20., 40.]),
+        ("direction:ltr", "<div class=b></div><span style='padding:0 5px'><span class=s id=s style='padding:0 7px'>III<div class=b></div>IIIIIIPROBES</span>III</span>", [40., 40.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s style='padding:0 5px'><span>III<div class=b>PROBES</div></span>IIIIII</span>", [0., 30.]),
+        ("direction:ltr", "<div class=s style='height:70px'><div class=b></div><span id=s style='transform:translate(0);contain:layout'>III<div class=b>PROBES</div>III</span></div>", [0., 30.]),
+        ("direction:ltr", "<div class=b></div><span class=s id=s style='border:solid;border-width:1px 2px 3px 4px'>IIIPROBES<div class=b></div>IIIIII</span>", [24., 10.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s>PROBES<div class=b></div></span>", [94., 10.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s>III<div class=b></div>PROBES</span>", [94., 40.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s><div class=b></div>IIIPROBES</span>", [74., 20.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:0 5px'><span id=u style='padding:0 7px'>III<div class=b></div>IIIPROBES</span></span>", [74., 40.]),
+        ("direction:rtl", "<div class=b></div><span style='padding:0 5px'><span class=s id=s style='padding:0 7px'>III<div class=b></div>IIIIIIPROBES</span>III</span>", [54., 40.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='padding:0 5px'><span>III<div class=b>PROBES</div></span>IIIIII</span>", [94., 30.]),
+        ("direction:rtl", "<div class=s style='height:70px'><div class=b></div><span id=s style='transform:translate(0);contain:layout'>III<div class=b>PROBES</div>III</span></div>", [94., 30.]),
+        ("direction:rtl", "<div class=b></div><span class=s id=s style='border:solid;border-width:1px 2px 3px 4px'>IIIPROBES<div class=b></div>IIIIII</span>", [72., 10.]),
+        ("", "<span style='padding:0 10px'></span>BLOCK", [0., 20.]),
+        ("", "<span style='padding-left:20px'></span>BLOCKIII", [0., 20.]),
+        ("", "<span style='padding-left:20px'>IIIBLOCK</span>", [0., 20.]),
+        ("", "x<span style='padding-left:20px'>BLOCKIII</span>", [0., 20.]),
+        ("", "III<br><span style='padding-left:20px'>BLOCKIII</span>", [0., 40.]),
+        ("", "<div class=b></div><span style='padding:3px 5px'>BLOCK<div class=b></div></span>", [0., 30.]),
+        ("", "<div class=b></div><span style='padding:3px 5px'><div class=b></div>BLOCK</span>", [0., 40.]),
+        ("direction:rtl", "<div class=b></div><span style='padding:3px 5px'>PROBES<div class=b></div></span>", [89., 10.]),
+        ("", "<div class=b></div><span style='padding:3px 5px'><span style='padding:0 7px'>PROBES<div class=b></div></span></span>", [12., 10.]),
+        ("", "<div class=b></div><span style='padding:3px 5px'><i class=a></i>PROBES<div class=b></div></span>", [5., 10.]),
+    ];
+    let probe = "<i id=st class=a></i>";
+    let mut wrong = Vec::new();
+    for (style, content, [x, y]) in cases {
+        let content = content.replace("BLOCK", "<i id=st class=a style='display: block'></i>");
+        let rect = line_page(style, &content, probe).layout_rect("#st");
+        if (rect.x, rect.y) != (x, y) {
+            wrong.push(format!(
+                "{style} {content}\n  {}, {}, not {x}, {y}",
+                rect.x, rect.y
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// `left` and `right` as `getComputedStyle` gives them in Chrome
+#[test]
+fn the_used_insets_refer_to_the_padding_box_of_the_inline_box() {
+    let padded = "III<span class=s style='padding: 0 10px 0 5px; border: solid; \
+                  border-width: 1px 2px 3px 4px; margin: 0 6px 0 7px'>IIIPROBES</span>";
+    let split = "<div class=b></div><span class=s style='padding: 3px 5px'>IIIPROBES\
+                 <div class=b></div>IIIIII</span>";
+    let probes = "<i id=l class=a style='left: 0'></i><i id=r class=a style='right: 0'></i>\
+                  <i id=st class=a></i>";
+    for (content, room, before) in [(padded, "29px", "25px"), (split, "39px", "25px")] {
+        let page = line_page("", content, probes);
+        let value = |id, name| page.base().resolved_style_value(page.node(id), name);
+        assert_eq!(value("#l", "right"), room, "{content}");
+        assert_eq!(value("#r", "left"), room, "{content}");
+        assert_eq!(value("#st", "left"), before, "{content}");
     }
 }
