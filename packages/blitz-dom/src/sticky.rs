@@ -32,6 +32,7 @@
 //! [`LayoutData::sticky_offset`]: crate::node::LayoutData::sticky_offset
 
 use blitz_traits::node_id::NodeId;
+use std::collections::HashMap;
 use style::computed_values::direction::T as Direction;
 use style::computed_values::position::T as Position;
 use style::logical_geometry::WritingModeProperty as WritingMode;
@@ -187,6 +188,7 @@ impl BaseDocument {
         }
         let mut groups = std::mem::take(&mut self.sticky_by_scroller);
         groups.clear();
+        let mut boxes_in_tables = HashMap::new();
         entries.retain(|&id, entry| {
             let n = &mut self.nodes[id];
             if !n.has_boxes() || n.position() != Position::Sticky {
@@ -199,7 +201,8 @@ impl BaseDocument {
                 entry.depth += 1;
                 parent = self.nodes[p].parent;
             }
-            entry.constraints = self.constraints_for(id, self.root_node_id, viewport_size);
+            entry.constraints =
+                self.constraints_for(id, self.root_node_id, viewport_size, &mut boxes_in_tables);
             if let Some(c) = &entry.constraints {
                 groups.entry(c.container).or_default().push(id);
                 for dependency in [
@@ -323,21 +326,24 @@ impl BaseDocument {
             })
     }
 
-    /// The out-of-flow boxes that a row or row group carries along: those whose containing block
-    /// is in it, or is the part itself. Their layout is that of children of the table.
-    fn hoisted_boxes_of_part(&self, part: NodeId, table: NodeId, boxes: &mut Vec<NodeId>) {
+    /// The out-of-flow boxes that each row and row group of `table` carries along: those whose
+    /// containing block is in it, or is the part itself. Their layout is that of children of the
+    /// table.
+    fn hoisted_boxes_of_parts(&self, table: NodeId) -> BoxesOfParts {
+        let mut boxes = BoxesOfParts::new();
         for &id in self.nodes[table].hoisted_children.borrow().iter() {
             let Some(node) = self.nodes.get(id) else {
                 continue;
             };
             let position = stylo_taffy::convert::position(node.position());
-            if self
-                .containing_table_part(id, position)
-                .is_some_and(|cb| cb == part || self.is_ancestor_of(part, cb))
-            {
-                boxes.push(id);
+            if let Some(part) = self.containing_table_part(table, id, position) {
+                boxes.entry(part).or_default().push(id);
+                for around in self.nodes[part].parts_around() {
+                    boxes.entry(around.id).or_default().push(id);
+                }
             }
         }
+        boxes
     }
 
     /// The layout-invariant part: where the box and its containing block sit
@@ -347,6 +353,7 @@ impl BaseDocument {
         id: NodeId,
         root: NodeId,
         viewport_size: (f32, f32),
+        boxes_in_tables: &mut HashMap<NodeId, BoxesOfParts>,
     ) -> Option<StickyConstraints> {
         let node = &self.nodes[id];
         let styles = node.primary_styles()?;
@@ -387,7 +394,10 @@ impl BaseDocument {
         } else {
             let (x0, y0, x1, y1) = self.cells_extent(id, &mut shift_targets)?;
             let table = self.nodes[*shift_targets.first()?].layout_parent.get()?;
-            self.hoisted_boxes_of_part(id, table, &mut shift_targets);
+            let boxes = boxes_in_tables
+                .entry(table)
+                .or_insert_with(|| self.hoisted_boxes_of_parts(table));
+            shift_targets.extend(boxes.get(&id).into_iter().flatten());
             (x0, y0, x1 - x0, y1 - y0, taffy::Rect::zero())
         };
 
@@ -653,8 +663,11 @@ impl BaseDocument {
             if !node.is_boxless_table_part() {
                 cells.push(c);
                 let l = node.final_layout();
-                let (x0, y0) = (l.location.x, l.location.y);
-                let (x1, y1) = (x0 + l.size.width, y0 + l.size.height);
+                // The place of the row does not depend on where its cells are moved to.
+                let (own, row) = self.cell_in_part(node, id).unwrap_or_default();
+                let size = row.map_or(l.size, |row| l.size.f32_min(row));
+                let (x0, y0) = (l.location.x - own.x, l.location.y - own.y);
+                let (x1, y1) = (x0 + size.width, y0 + size.height);
                 extent = Some(match extent {
                     None => (x0, y0, x1, y1),
                     Some(e) => (e.0.min(x0), e.1.min(y0), e.2.max(x1), e.3.max(y1)),
@@ -666,6 +679,9 @@ impl BaseDocument {
         extent
     }
 }
+
+/// Out-of-flow boxes by the table row or row group that they move with
+type BoxesOfParts = HashMap<NodeId, Vec<NodeId>>;
 
 /// Padding box in the scroll container's unscrolled coordinates.
 fn scrollport_of(node: &crate::node::Node) -> Rect {

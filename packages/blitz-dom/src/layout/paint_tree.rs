@@ -20,7 +20,7 @@ use crate::tree::NodeTree;
 use crate::{BaseDocument, Node};
 use style::properties::generated::longhands::position::computed_value::T as Position;
 use style::selector_parser::RestyleDamage;
-use style::values::computed::Float;
+use style::values::computed::{Display, Float};
 use style::values::specified::box_::DisplayInside;
 use taffy::{Point, Rect};
 
@@ -73,6 +73,9 @@ pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: Nod
 pub struct HoistedPaintChild {
     pub node_id: NodeId,
     pub z_index: i32,
+    /// The box whose place in tree order this has: the node itself, or the positioned table row or
+    /// row group that it is painted for
+    place: NodeId,
     /// `(geometry generation, offset from the stacking-context root)`, see
     /// [`Self::position`]. Generation `0` is never current.
     position: Cell<(u64, Point<f32>)>,
@@ -83,6 +86,7 @@ impl HoistedPaintChild {
         Self {
             node_id,
             z_index,
+            place: node_id,
             position: Cell::new((0, Point::ZERO)),
         }
     }
@@ -333,11 +337,18 @@ impl BaseDocument {
                 stacking_context.is_none() || self.nodes[node_id].is_paint_layer_root();
             let keyed_base = self.scratch.keyed_children.len();
             let is_flex = display.inside() == DisplayInside::Flex;
+            let is_table = self.nodes[node_id].flags.is_table_root();
+            let mut parts = PositionedParts::default();
 
             for (index, &child_id) in children.iter().enumerate() {
                 let entries_base = entries.len();
                 let mut lifted_base = self.scratch.keyed_children.len();
-                if owned_here(self, child_id) {
+                if !owned_here(self, child_id) {
+                } else if is_table
+                    && let Some(part) = self.positioned_part_around(node_id, child_id)
+                {
+                    self.build_in_positioned_part(child_id, part, &mut parts);
+                } else {
                     let is_sc_root = self.nodes[child_id].is_stacking_context_root(is_flex_or_grid);
                     let first_entry = entries.len();
                     self.build_paint_tree_impl(
@@ -375,7 +386,8 @@ impl BaseDocument {
                         // of their parent: lift them out of this static box.
                         entries.push(HoistedPaintChild::new(child_id, 0))
                     } else {
-                        self.scratch.keyed_children.push((paint_order, child_id));
+                        let child = HoistedPaintChild::new(child_id, 0);
+                        self.scratch.keyed_children.push((paint_order, child));
                     }
                     lifted_base = self.scratch.keyed_children.len();
 
@@ -388,7 +400,7 @@ impl BaseDocument {
                             if entry.z_index == 0 {
                                 self.scratch
                                     .keyed_children
-                                    .push(((2, paint_order.1), entry.node_id));
+                                    .push(((2, paint_order.1), entry));
                             } else {
                                 entries.push(entry);
                             }
@@ -400,21 +412,26 @@ impl BaseDocument {
                 while let Some(&(anchor, hoisted_id)) = hoisted_past_parent.get(next_hoisted)
                     && anchor == index
                 {
+                    next_hoisted += 1;
+                    if is_table && let Some(part) = self.positioned_part_around(node_id, hoisted_id)
+                    {
+                        self.build_in_positioned_part(hoisted_id, part, &mut parts);
+                        continue;
+                    }
                     self.attach_hoisted_past_parent(
                         hoisted_id,
                         is_flex_or_grid,
                         is_layer_root,
                         &mut entries,
                     );
-                    next_hoisted += 1;
                 }
                 // Both kinds of boxes come from the same subtree: put them in tree order.
                 if lifted.0 > entries_base && entries.len() > lifted.0 {
-                    entries[entries_base..].sort_by_cached_key(|e| self.paint_tree_path(e.node_id));
+                    entries[entries_base..].sort_by_cached_key(|e| self.paint_tree_path(e.place));
                 }
                 if lifted.1 > lifted_base && self.scratch.keyed_children.len() > lifted.1 {
                     let mut boxes = self.scratch.keyed_children.split_off(lifted_base);
-                    boxes.sort_by_cached_key(|&(_, id)| self.paint_tree_path(id));
+                    boxes.sort_by_cached_key(|(_, e)| self.paint_tree_path(e.place));
                     self.scratch.keyed_children.append(&mut boxes);
                 }
             }
@@ -428,6 +445,22 @@ impl BaseDocument {
             }
 
             self.scratch.keyed_children[keyed_base..].sort_by_key(|&(paint_order, _)| paint_order);
+            if !parts.order.is_empty() {
+                // The rows and row groups come between the other positioned boxes of the table.
+                for entry in self.paint_order_of_parts(parts) {
+                    if entry.z_index == 0 && is_layer_root {
+                        self.scratch.keyed_children.push(((2, 0), entry));
+                    } else {
+                        entries.push(entry);
+                    }
+                }
+                entries.sort_by_cached_key(|e| self.paint_tree_path(e.place));
+                let keyed = &self.scratch.keyed_children[keyed_base..];
+                let in_flow = keyed.partition_point(|&((level, _), _)| level < 2);
+                let mut boxes = self.scratch.keyed_children.split_off(keyed_base + in_flow);
+                boxes.sort_by_cached_key(|(_, e)| self.paint_tree_path(e.place));
+                self.scratch.keyed_children.append(&mut boxes);
+            }
 
             let mut paint_children = self.nodes[node_id]
                 .paint_children
@@ -439,7 +472,7 @@ impl BaseDocument {
                 self.scratch
                     .keyed_children
                     .drain(keyed_base..)
-                    .map(|(_, id)| id),
+                    .map(|(_, child)| child.node_id),
             );
 
             let node = &self.nodes[node_id];
@@ -458,16 +491,129 @@ impl BaseDocument {
         }
     }
 
-    /// The place of a box in tree order. An anonymous box is where its first child is.
-    fn paint_tree_path(&self, id: NodeId) -> Vec<usize> {
+    /// The place of a box in tree order, or in order-modified document order below flex and grid
+    /// containers. An anonymous box is where its first child is.
+    fn paint_tree_path(&self, id: NodeId) -> Vec<(i32, usize)> {
         let node = &self.nodes[id];
         let first = node.children.first().filter(|_| node.is_anonymous());
-        let mut path = self.tree_path(first.copied().unwrap_or(id));
-        if node.parent_node().and_then(Node::before) == Some(id) {
-            // Before all children, unlike `::after`
-            path.pop();
+        let mut node = first.map_or(node, |&id| &self.nodes[id]);
+        let mut path = Vec::with_capacity(16);
+        // The `order` of the item that the path goes through. An item can be in elements without
+        // a box, which then have to be sorted by its order.
+        let mut order = 0;
+        while let Some(parent) = node.parent_node() {
+            let is_contents = |display: Display| display.inside() == DisplayInside::Contents;
+            if !node.display_style().is_some_and(is_contents) {
+                order = node.order();
+            }
+            let container = std::iter::successors(Some(parent), |node| node.parent_node())
+                .find_map(|node| node.display_style().filter(|&d| !is_contents(d)));
+            let is_item = container.is_some_and(|display| {
+                matches!(
+                    display.inside(),
+                    DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+                )
+            });
+            // `::before` comes before all children, and `::after` after them.
+            let index = if parent.before() == Some(node.id) {
+                0
+            } else {
+                node.child_index().map_or(usize::MAX, |index| index + 1)
+            };
+            path.push((if is_item { order } else { 0 }, index));
+            node = parent;
         }
+        path.reverse();
         path
+    }
+
+    /// The innermost positioned row or row group of `table` that a cell of it is in, or that an
+    /// out-of-flow box laid out by it is in
+    fn positioned_part_around(&self, table: NodeId, child: NodeId) -> Option<NodeId> {
+        let child = &self.nodes[child];
+        let is_positioned = |part: &&Node| part.position() != Position::Static;
+        if !child.is_out_of_flow() {
+            return child.row_and_group().find(is_positioned).map(|p| p.id);
+        }
+        let position = stylo_taffy::convert::position(child.position());
+        let part = &self.nodes[self.containing_table_part(table, child.id, position)?];
+        std::iter::once(part)
+            .chain(part.parts_around())
+            .find(is_positioned)
+            .map(|part| part.id)
+    }
+
+    /// Visit a child of a table for the positioned row or row group that it is in, which has no
+    /// box that could hold the lists of its content.
+    fn build_in_positioned_part(
+        &mut self,
+        child_id: NodeId,
+        part: NodeId,
+        parts: &mut PositionedParts,
+    ) {
+        let lists = parts.lists_of(part);
+        let is_sc_root = self.nodes[child_id].is_stacking_context_root(false);
+        self.build_paint_tree_impl(child_id, (!is_sc_root).then_some(&mut lists.lifted));
+        let child = &self.nodes[child_id];
+        let is_positioned = child.is_positioned();
+        let z_index = if is_positioned { child.z_index() } else { 0 };
+        let entry = HoistedPaintChild::new(child_id, z_index);
+        if is_sc_root || is_positioned {
+            lists.lifted.push(entry);
+        } else {
+            lists.cells.push(entry);
+        }
+    }
+
+    /// Put the content of the positioned rows and row groups of a table in painting order (CSS 2.1
+    /// Appendix E). That of a stacking context gets its `z-index` and its place in the tree.
+    fn paint_order_of_parts(&self, mut parts: PositionedParts) -> Vec<HoistedPaintChild> {
+        let mut result = Vec::new();
+        let group_of = |part: NodeId| {
+            let mut around = self.nodes[part].parts_around();
+            around.find(|part| part.position() != Position::Static)
+        };
+        for &part in &parts.order.clone() {
+            if let Some(group) = group_of(part) {
+                parts.lists_of(group.id);
+            }
+        }
+        // Rows first, as their boxes go into the lists of their group.
+        let order = std::mem::take(&mut parts.order);
+        let (rows, groups): (Vec<_>, Vec<_>) = order
+            .into_iter()
+            .partition(|&part| group_of(part).is_some());
+        for part in rows.into_iter().chain(groups) {
+            let Some(lists) = parts.lists.remove(&part) else {
+                continue;
+            };
+            let PartLists { cells, mut lifted } = lists;
+            lifted.sort_by_cached_key(|e| self.paint_tree_path(e.place));
+            let z_index = self.nodes[part].stacking_z_index();
+            let below = if z_index.is_some() {
+                lifted.sort_by_key(|e| e.z_index);
+                lifted.partition_point(|e| e.z_index < 0)
+            } else {
+                0
+            };
+            let mut above = lifted.split_off(below);
+            let mut painted = lifted;
+            painted.extend(cells.into_iter().map(|cell| HoistedPaintChild {
+                place: part,
+                ..cell
+            }));
+            painted.append(&mut above);
+            if let Some(z_index) = z_index {
+                for entry in &mut painted {
+                    (entry.z_index, entry.place) = (z_index, part);
+                }
+            }
+            match group_of(part) {
+                Some(group) => parts.lists_of(group.id).lifted.append(&mut painted),
+                None => result.extend(painted),
+            }
+        }
+        result
     }
 
     /// The layout child of `node_id` whose subtree contains `id`, following
@@ -509,8 +655,34 @@ impl BaseDocument {
             entries.push(HoistedPaintChild::new(child_id, z_index));
         } else {
             let paint_order = node_to_paint_order(&self.nodes[child_id], is_flex_or_grid);
-            self.scratch.keyed_children.push((paint_order, child_id));
+            let child = HoistedPaintChild::new(child_id, 0);
+            self.scratch.keyed_children.push((paint_order, child));
         }
+    }
+}
+
+/// What the positioned rows and row groups of a table contain
+#[derive(Default)]
+struct PositionedParts {
+    lists: HashMap<NodeId, PartLists>,
+    /// The rows and row groups in the order in which they were found
+    order: Vec<NodeId>,
+}
+
+#[derive(Default)]
+struct PartLists {
+    /// Static cells, which are painted first
+    cells: ThinVec<HoistedPaintChild>,
+    /// Boxes with a stacking level of their own
+    lifted: ThinVec<HoistedPaintChild>,
+}
+
+impl PositionedParts {
+    fn lists_of(&mut self, part: NodeId) -> &mut PartLists {
+        self.lists.entry(part).or_insert_with(|| {
+            self.order.push(part);
+            PartLists::default()
+        })
     }
 }
 
@@ -543,9 +715,6 @@ impl Node {
 
     /// Whether this is a `position: relative` or `sticky` box.
     fn is_in_flow_positioned(&self) -> bool {
-        if self.is_in_positioned_row() {
-            return true;
-        }
         self.primary_styles().is_some_and(|style| {
             matches!(
                 style.clone_position(),
@@ -594,9 +763,6 @@ fn node_to_paint_order(node: &Node, is_flex_or_grid: bool) -> (i32, i32) {
     let Some(style) = node.primary_styles() else {
         return (0, 0);
     };
-    if node.is_in_positioned_row() {
-        return (2, 0);
-    }
     let position = style.clone_position();
     if is_flex_or_grid {
         match position {
