@@ -11,7 +11,7 @@ use crate::net::{
 use crate::node::scrollbar::ScrollbarFade;
 use crate::node::{ImageData, NodeFlags, RasterImageData, SpecialElementData, Status, TextBrush};
 use crate::scrolling::{ScrollAnimationState, ScrollTarget};
-use crate::selection::TextSelection;
+use crate::selection::{SelectionEndpoint, TextSelection};
 use crate::stylo::{BlitzNode, UserAgentStylesheet, init_stylo_prefs};
 use crate::stylo::{DeviceChanges, make_device, make_media_data};
 use crate::stylo_to_cursor_icon::stylo_to_cursor_icon;
@@ -39,6 +39,7 @@ use cursor_icon::CursorIcon;
 use linebender_resource_handle::Blob;
 use markup5ever::{LocalName, local_name};
 use parley::FontContext;
+use parley_web::Affinity;
 use parley_web::{InlineBuilderScratch, TextEditorDriver};
 use selectors::matching::QuirksMode;
 use smallvec::SmallVec;
@@ -3979,6 +3980,7 @@ impl BaseDocument {
         if let (Some(parent), Some(idx)) = self.anonymous_block_location(focus_node) {
             selection.focus.set_anonymous(parent, idx, focus_offset);
         }
+        self.set_selection_sources(&mut selection);
         if selection != self.text_selection {
             self.text_selection = selection;
             self.queue_selectionchange(self.root_node_id, self.frame_time());
@@ -4033,16 +4035,21 @@ impl BaseDocument {
 
     /// Update the selection focus point (used during mouse drag to extend selection).
     pub fn update_selection_focus(&mut self, focus_node: NodeId, focus_offset: usize) {
-        let previous = self.text_selection.focus.clone();
+        let mut selection = self.text_selection.clone();
+        // The text before the anchor may have changed since it was set
+        if let Some((_, offset)) = self.selection_endpoint(&selection.anchor) {
+            selection.anchor.offset = offset;
+        }
         // For anonymous blocks, store parent+sibling_index; otherwise store node directly
         if let (Some(parent), Some(idx)) = self.anonymous_block_location(focus_node) {
-            self.text_selection
-                .focus
-                .set_anonymous(parent, idx, focus_offset);
+            selection.focus.set_anonymous(parent, idx, focus_offset);
         } else {
-            self.text_selection.set_focus(focus_node, focus_offset);
+            selection.set_focus(focus_node, focus_offset);
         }
-        if self.text_selection.focus != previous {
+        self.set_selection_sources(&mut selection);
+        let has_moved = selection.focus != self.text_selection.focus;
+        self.text_selection = selection;
+        if has_moved {
             self.queue_selectionchange(self.root_node_id, self.frame_time());
         }
     }
@@ -4079,6 +4086,59 @@ impl BaseDocument {
             .filter(|&&child_id| self.get_node(child_id).is_some_and(|n| n.is_anonymous()))
             .nth(target_index)
             .copied()
+    }
+
+    /// Remember which text the ends of a selection are at. Between two text nodes they are in the
+    /// one that is selected.
+    fn set_selection_sources(&self, selection: &mut TextSelection) {
+        let [anchor, focus] =
+            [&selection.anchor, &selection.focus].map(|end| self.selection_endpoint(end));
+        let (Some(anchor), Some(focus)) = (anchor, focus) else {
+            return;
+        };
+        let is_forward = if anchor.0 == focus.0 {
+            anchor.1 <= focus.1
+        } else {
+            self.collect_inline_roots_in_range(anchor.0, focus.0)
+                .first()
+                == Some(&anchor.0)
+        };
+        let source = |(root, offset): (NodeId, usize), is_start: bool| {
+            let layout = self
+                .get_node(root)?
+                .element_data()?
+                .inline_layout_data
+                .as_ref()?;
+            let affinity = if is_start {
+                Affinity::Downstream
+            } else {
+                Affinity::Upstream
+            };
+            let (node, offset) = layout.offset_map.source_position(offset, affinity)?;
+            Some((NodeId::from_u64(node), offset))
+        };
+        selection.anchor.source = source(anchor, is_forward);
+        // An empty selection is at one position
+        selection.focus.source = source(focus, !is_forward || anchor == focus);
+    }
+
+    /// The inline root that an end of the selection is in, and its offset in the text of that
+    fn selection_endpoint(&self, end: &SelectionEndpoint) -> Option<(NodeId, usize)> {
+        let in_source = || {
+            let (node, offset) = end.source?;
+            let node = (self.get_node(node)).filter(|node| node.flags.is_in_document())?;
+            let root = node.inline_root_ancestor()?;
+            let layout = root.element_data()?.inline_layout_data.as_ref()?;
+            let (map, id) = (&layout.offset_map, node.id.as_u64());
+            // The text may be shorter now
+            let end = || Some(map.layout_range(id)?.end);
+            let offset = map.layout_offset(id, offset).or_else(end)?;
+            Some((root.id, offset))
+        };
+        in_source().or_else(|| {
+            let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
+            Some((end.resolve_node_id(lookup)?, end.offset))
+        })
     }
 
     /// Check if there is an active (non-empty) text selection
@@ -4127,15 +4187,12 @@ impl BaseDocument {
     /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
     /// Returns empty vec if no selection.
     pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
-        let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
-
-        let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-            Some(id) => id,
-            None => return Vec::new(),
-        };
-        let focus_node = match self.text_selection.focus.resolve_node_id(lookup) {
-            Some(id) => id,
-            None => return Vec::new(),
+        let [anchor, focus] = [&self.text_selection.anchor, &self.text_selection.focus]
+            .map(|end| self.selection_endpoint(end));
+        let (Some((anchor_node, anchor_offset)), Some((focus_node, focus_offset))) =
+            (anchor, focus)
+        else {
+            return Vec::new();
         };
 
         // Guard against stale selection endpoints: nodes may have been removed from
@@ -4151,16 +4208,8 @@ impl BaseDocument {
 
         // Single node selection
         if anchor_node == focus_node {
-            let start = self
-                .text_selection
-                .anchor
-                .offset
-                .min(self.text_selection.focus.offset);
-            let end = self
-                .text_selection
-                .anchor
-                .offset
-                .max(self.text_selection.focus.offset);
+            let start = anchor_offset.min(focus_offset);
+            let end = anchor_offset.max(focus_offset);
 
             if start == end {
                 return Vec::new();
@@ -4181,20 +4230,10 @@ impl BaseDocument {
         let (first_node, first_offset, last_node, last_offset) =
             if first_in_roots == anchor_node || (first_in_roots != focus_node) {
                 // anchor is first (or neither endpoint is in roots, which shouldn't happen)
-                (
-                    anchor_node,
-                    self.text_selection.anchor.offset,
-                    focus_node,
-                    self.text_selection.focus.offset,
-                )
+                (anchor_node, anchor_offset, focus_node, focus_offset)
             } else {
                 // focus is first
-                (
-                    focus_node,
-                    self.text_selection.focus.offset,
-                    anchor_node,
-                    self.text_selection.anchor.offset,
-                )
+                (focus_node, focus_offset, anchor_node, anchor_offset)
             };
 
         let mut ranges = Vec::with_capacity(inline_roots.len());

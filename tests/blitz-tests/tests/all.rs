@@ -76,6 +76,7 @@ mod inline_bfc_padding;
 mod inline_box_baseline;
 mod inline_box_bidi;
 mod inline_box_edges;
+mod inline_box_interaction;
 mod inline_box_scrollable_overflow;
 mod inline_float_layout;
 mod inline_fragment_rects;

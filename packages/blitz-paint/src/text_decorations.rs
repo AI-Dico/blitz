@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use style::properties::generated::longhands::direction::computed_value::T as Direction;
 use style::properties::generated::longhands::text_decoration_style::computed_value::T as TextDecorationStyle;
+use style::properties::generated::longhands::visibility::computed_value::T as Visibility;
 use style::values::computed::{
     Length, LengthPercentage, TextDecorationLength, TextDecorationLine, TextUnderlinePosition,
 };
@@ -128,6 +129,8 @@ pub(crate) struct DecorationStackEntry {
     /// This node's (inherited) text fill colour, used for the glyphs of runs whose
     /// innermost node is this one.
     pub(crate) fill_color: Color,
+    /// Whether this node's (inherited) `visibility` hides its text.
+    pub(crate) is_hidden: bool,
     /// The decoration this node introduces as a decorating box, if any.
     pub(crate) decoration: Option<ResolvedDecoration>,
     /// This node's (inherited) `text-shadow` list, or `None` for `text-shadow: none`.
@@ -162,6 +165,7 @@ pub(crate) fn resolve_decoration_entry(
         return DecorationStackEntry {
             node_id,
             fill_color: Color::BLACK,
+            is_hidden: false,
             decoration: None,
             text_shadows: None,
         };
@@ -242,6 +246,7 @@ pub(crate) fn resolve_decoration_entry(
     DecorationStackEntry {
         node_id,
         fill_color,
+        is_hidden: styles.get_inherited_box().visibility != Visibility::Visible,
         decoration,
         text_shadows,
     }
@@ -316,7 +321,8 @@ pub(crate) struct LineDecoration {
     pub(crate) first: Option<DecorationRunGeometry>,
 }
 
-/// An image, inline block and so on, and where its margin box starts and ends on the line.
+/// An image, inline block and so on, and where its margin box starts and ends on the line, or
+/// hidden text, which is not decorated either.
 pub(crate) struct AtomicInline {
     pub(crate) node_id: NodeId,
     pub(crate) min_x: f64,

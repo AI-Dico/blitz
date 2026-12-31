@@ -2035,6 +2035,7 @@ impl Node {
                     if let Some(text_node) = self.tree().get(node_id).map(Node::inline_text_owner)
                         && !text_node.primary_styles().is_some_and(|style| {
                             style.clone_pointer_events() == PointerEvents::None
+                                || style.clone_visibility() != Visibility::Visible
                         })
                     {
                         return Some(HitResult {
@@ -2059,6 +2060,7 @@ impl Node {
                             && (rect.top..=rect.bottom).contains(&y);
                         let takes_events = node.primary_styles().is_none_or(|style| {
                             style.clone_pointer_events() != PointerEvents::None
+                                && style.clone_visibility() == Visibility::Visible
                         });
                         if is_hit && takes_events {
                             return Some(HitResult {

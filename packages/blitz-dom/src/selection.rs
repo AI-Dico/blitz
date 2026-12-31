@@ -21,6 +21,9 @@ pub struct SelectionEndpoint {
     /// For anonymous blocks only: index among anonymous siblings.
     /// When Some, node_or_parent is a parent ID requiring lookup.
     pub(crate) sibling_index: Option<usize>,
+    /// The text node that the offset is in and the offset in its content, which stay the same when
+    /// the inline root is built again
+    pub(crate) source: Option<(NodeId, usize)>,
 }
 
 impl SelectionEndpoint {
@@ -30,6 +33,7 @@ impl SelectionEndpoint {
             node_or_parent: Some(node),
             offset,
             sibling_index: None,
+            source: None,
         }
     }
 
@@ -43,6 +47,7 @@ impl SelectionEndpoint {
         self.node_or_parent = None;
         self.offset = 0;
         self.sibling_index = None;
+        self.source = None;
     }
 
     /// Resolve the node ID, using a lookup function for anonymous blocks.
@@ -62,6 +67,7 @@ impl SelectionEndpoint {
         self.node_or_parent = Some(node);
         self.offset = offset;
         self.sibling_index = None;
+        self.source = None;
     }
 
     /// Set as an anonymous block reference
@@ -69,6 +75,7 @@ impl SelectionEndpoint {
         self.node_or_parent = Some(parent);
         self.offset = offset;
         self.sibling_index = Some(sibling_index);
+        self.source = None;
     }
 }
 

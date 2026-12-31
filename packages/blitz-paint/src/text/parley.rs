@@ -526,7 +526,8 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
             let shadows = shadows.filter(|_| brush_override.is_none());
             line_has_shadows |= shadows.is_some();
             let sticky_offset = inline_offset(doc, run_node_id, inline_root_id, scale);
-            let glyphs = visible.clone();
+            let is_hidden = stack.last().is_some_and(|entry| entry.is_hidden);
+            let glyphs = if is_hidden { 0..0 } else { visible.clone() };
             if visible.start > 0 || (visible.end != usize::MAX && visible.end > 0) {
                 let count = glyph_run.glyphs().take(visible.end).count();
                 visible.start = visible.start.saturating_sub(count);
@@ -540,6 +541,15 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                 fill_color,
                 shadows,
             });
+            if is_hidden {
+                let x = glyph_run.offset() as f64;
+                atomic_inlines.push(AtomicInline {
+                    node_id: run_node_id,
+                    min_x: x,
+                    max_x: x + glyph_run.advance() as f64,
+                });
+                continue;
+            }
 
             // Accumulate this run's contribution to each decorating box on its ancestor
             // path. The decoration is drawn once per box after the whole line has been
