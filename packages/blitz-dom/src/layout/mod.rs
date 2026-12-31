@@ -229,7 +229,7 @@ impl BaseDocument {
         }
     }
 
-    fn clear_hoisted_children(&self, containing_block: &Node) {
+    pub(crate) fn clear_hoisted_children(&self, containing_block: &Node) {
         let mut hoisted = containing_block.hoisted_children.borrow_mut();
         for &hoisted_id in hoisted.iter() {
             // A box which has since been claimed by another containing block
@@ -394,7 +394,9 @@ impl LayoutPassState<'_> {
             output.baselines = taffy::Baselines::new(first, last);
         }
         if inputs.run_mode == RunMode::PerformLayout {
+            let hoisted = self.compute_inline_oof_layout(node_id, &inputs, &mut output);
             compute_oof_layout(self, node_id, &mut output);
+            self.add_hoisted_children(node_id, &hoisted);
         }
         output
     }

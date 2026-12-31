@@ -34,7 +34,7 @@ use crate::{
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         inline::build_inline_layout_into,
     },
-    node::TextBrush,
+    node::{NodeFlags, TextBrush},
 };
 
 impl BaseDocument {
@@ -217,11 +217,18 @@ impl BaseDocument {
         }
 
         let scale = self.viewport.scale_f64();
+        let is_changed = self.nodes[node_id]
+            .flags
+            .contains(NodeFlags::GEOMETRY_CHANGED);
+        self.nodes[node_id]
+            .flags
+            .remove(NodeFlags::GEOMETRY_CHANGED);
 
         // Anonymous boxes are never skipped: damage marking walks the DOM
         // parent chain, which bypasses them, so a damaged descendant may be
         // reachable only through an undamaged anonymous box.
         if !resolve_all
+            && !is_changed
             && !self.nodes[node_id].is_anonymous()
             && !self.nodes[node_id]
                 .damage()
@@ -380,8 +387,6 @@ impl BaseDocument {
     /// anonymous boxes.
     #[cfg(debug_assertions)]
     fn assert_layout_parents_consistent(&self) {
-        use crate::node::NodeFlags;
-
         for (parent_id, node) in self.nodes.iter() {
             if !node.flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 continue;

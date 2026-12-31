@@ -1498,6 +1498,11 @@ impl BaseDocument {
                 }
             }
         }
+        // The same goes for the boxes it is the containing block of. One that is no longer out of
+        // flow would not get a new one.
+        if let Some(node) = self.nodes.get(node_id) {
+            self.clear_hoisted_children(node);
+        }
         self.quirks_bases.remove(&node_id);
         self.parser_form_owners.remove(&node_id);
         self.nodes.remove(node_id)

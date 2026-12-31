@@ -78,6 +78,9 @@ bitflags! {
         /// Negative margins may bring content of the block above its top. Set by layout, for
         /// blocks that take part in the block formatting context of an ancestor.
         const CONTENT_MAY_REACH_UP = 1 << 10;
+        /// Layout changed the size of the box, or the geometry of a box that it holds. Set by
+        /// rounding, as such a box can be undamaged, for `resolve_transforms`.
+        const GEOMETRY_CHANGED = 1 << 11;
     }
 }
 

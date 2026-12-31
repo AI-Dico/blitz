@@ -7,6 +7,8 @@ use taffy::{NodeId, RoundTree as _, TraversePartialTree as _};
 #[cfg(not(feature = "writing-mode"))]
 use super::LayoutPassState;
 use crate::node::Node;
+#[cfg(not(feature = "writing-mode"))]
+use crate::node::NodeFlags;
 
 pub(crate) struct RoundedNodeLayout {
     pub layout: Layout,
@@ -113,6 +115,11 @@ pub(crate) fn round_node_layout(
     }
 }
 
+/// Whether the transform or the overflow of the box itself has to be computed again
+pub(crate) fn has_new_size(old: &Layout, new: &Layout) -> bool {
+    old.size != new.size || old.border != new.border || old.padding != new.padding
+}
+
 pub(crate) fn set_content_box_subpixel_offset(node: &mut Node, offset: Point<f32>) {
     if let Some(element) = node.element_data_mut() {
         if let Some(inline_layout) = element.inline_layout_data.as_mut() {
@@ -135,13 +142,15 @@ impl LayoutPassState<'_> {
         self.round_layout_inner(root, Point::ZERO, Point::ZERO, scale);
     }
 
+    /// Returns whether the box or one that it holds has changed.
     fn round_layout_inner(
         &mut self,
         node_id: NodeId,
         parent_pos: Point<f32>,
         rounded_parent_device_pos: Point<f32>,
         scale: f32,
-    ) {
+    ) -> bool {
+        let old = *self.node_from_id(node_id).final_layout();
         let unrounded = self.get_unrounded_layout(node_id);
         let rounded = round_node_layout(
             self.node_from_id(node_id),
@@ -156,15 +165,23 @@ impl LayoutPassState<'_> {
             rounded.content_box_subpixel_offset,
         );
 
+        let mut is_changed = has_new_size(&old, &rounded.layout);
         for index in 0..self.child_count(node_id) {
             let child = self.get_child_id(node_id, index);
             if !self.is_out_of_flow(child) {
-                self.round_layout_inner(child, rounded.pos, rounded.rounded_device_pos, scale);
+                is_changed |=
+                    self.round_layout_inner(child, rounded.pos, rounded.rounded_device_pos, scale);
             }
         }
         for index in 0..self.hoisted_child_count(node_id) {
             let child = self.get_hoisted_child_id(node_id, index);
-            self.round_layout_inner(child, rounded.pos, rounded.rounded_device_pos, scale);
+            is_changed |=
+                self.round_layout_inner(child, rounded.pos, rounded.rounded_device_pos, scale);
         }
+        if is_changed {
+            let flags = &mut self.node_from_id_mut(node_id).flags;
+            flags.insert(NodeFlags::GEOMETRY_CHANGED);
+        }
+        is_changed || old.location != rounded.layout.location
     }
 }
