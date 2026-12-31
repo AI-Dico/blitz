@@ -357,7 +357,7 @@ fn edges_keep_the_opportunities_to_wrap() {
                     }
                     // Neither edge is alone at the other side of a break
                     for line in &actual {
-                        assert!(line.trim_end().trim_matches('|') != "", "{actual:?}");
+                        assert!(!line.trim_end().trim_matches('|').is_empty(), "{actual:?}");
                     }
                 }
             }
