@@ -41,6 +41,8 @@ mod first_letter;
 mod fixed_position;
 mod fixed_position_client_rect;
 mod flex_br;
+mod flex_collapsed_item;
+mod flex_grid_auto_sizes;
 mod flex_grid_order;
 mod float_layout_cache;
 mod float_line_wrap;

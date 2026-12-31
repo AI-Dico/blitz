@@ -181,8 +181,9 @@ impl TableTreeWrapper<'_, '_> {
         let mut max_width = border_box_width(max_width).unwrap_or(f32::INFINITY);
         // The table's border-box width if it is known or specified; otherwise
         // (`width: auto`) it is clamped to the columns' content widths below.
+        let is_flex_minimum = self.is_flex_minimum(inputs);
         let specified = inputs.known_dimensions.width.or_else(|| {
-            if intrinsic.is_some() && !has_length_width {
+            if intrinsic.is_some() && !has_length_width || is_flex_minimum {
                 return None;
             }
             let width = style
@@ -372,6 +373,9 @@ impl TableTreeWrapper<'_, '_> {
             available = limit(available + extras + gaps) - extras - gaps;
         }
         let mut style = self.ctx.style.clone();
+        if is_flex_minimum {
+            style.size.width = style_helpers::auto();
+        }
         let box_sizing_width = |border_box: f32| match self.ctx.style.box_sizing {
             taffy::BoxSizing::ContentBox => border_box - extras,
             taffy::BoxSizing::BorderBox => border_box,
@@ -401,6 +405,15 @@ impl TableTreeWrapper<'_, '_> {
         let widths = distribute_auto_table_width(available, &min, &max, &columns, &percent_extras);
         style.grid_template_columns = widths.into_iter().map(style_helpers::length).collect();
         Some(style)
+    }
+
+    /// Whether a flex container measures the minimum size of this item: that of its columns and
+    /// captions, whatever its `width` is
+    fn is_flex_minimum(&self, inputs: LayoutInput) -> bool {
+        inputs.sizing_mode == taffy::SizingMode::ContentSize
+            && inputs.known_dimensions.width.is_none()
+            && inputs.available_space.width == AvailableSpace::MinContent
+            && !self.ctx.is_fixed
     }
 
     fn is_flex_or_grid_item(&self, id: taffy::NodeId) -> bool {
@@ -2268,7 +2281,8 @@ impl TableTreeWrapper<'_, '_> {
                     | taffy::CompactLength::MIN_CONTENT_TAG
                     | taffy::CompactLength::MAX_CONTENT_TAG
                     | taffy::CompactLength::FIT_CONTENT_KEYWORD_TAG
-            ) {
+            ) || self.is_flex_minimum(inputs)
+            {
                 for &caption in &self.ctx.captions {
                     let margin = self
                         .doc

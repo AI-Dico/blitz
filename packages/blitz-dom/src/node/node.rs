@@ -1410,6 +1410,9 @@ impl Node {
             if el.is_button_input() {
                 flags |= stylo_taffy::StyleFlags::IS_BUTTON_INPUT;
             }
+            if el.checkbox_input_checked().is_some() {
+                flags |= stylo_taffy::StyleFlags::IS_CHECKBOX_OR_RADIO;
+            }
             if self.is_fieldset() {
                 flags |= stylo_taffy::StyleFlags::IS_FIELDSET;
             } else if self.is_rendered_legend() {
