@@ -441,6 +441,16 @@ impl LayoutPassState<'_> {
         };
         #[cfg(not(feature = "writing-mode"))]
         let mut style = node.layout_style();
+        if style.overflow().y.is_scroll_container()
+            && !node.is_inline_box_element()
+            && matches!(
+                style.effective_display().inside(),
+                DisplayInside::Flow | DisplayInside::FlowRoot
+            )
+        {
+            let flag = stylo_taffy::StyleFlags::LAST_BASELINE_IS_MARGIN_EDGE;
+            style.flags.insert(flag);
+        }
         if let Some(table) = node.table_context() {
             if table.collapsed {
                 style.flags.insert(stylo_taffy::StyleFlags::COLLAPSED_TABLE);
@@ -1000,8 +1010,8 @@ impl LayoutPassState<'_> {
     }
 
     fn uses_parent_height(&self, node: &crate::Node) -> bool {
-        // An anonymous block hands the height on to its content.
-        if matches!(node.data, NodeData::AnonymousBlock(_)) {
+        // An anonymous block hands the height on to its content, as does an inline box that is split.
+        if matches!(node.data, NodeData::AnonymousBlock(_)) || node.is_split_inline() {
             return true;
         }
         let Some(style) = node.primary_styles() else {
@@ -1152,6 +1162,7 @@ impl LayoutPassState<'_> {
             .primary_styles()
             .is_some_and(|styles| styles.get_column().is_multicol());
         is_multicol
+            && !node.is_split_inline()
             && !node.layout_children.borrow().iter().flatten().any(|id| {
                 self.nodes[*id]
                     .primary_styles()

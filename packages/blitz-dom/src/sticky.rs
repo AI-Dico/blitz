@@ -415,6 +415,7 @@ impl BaseDocument {
                 if (scrolls(b.overflow_x) || scrolls(b.overflow_y))
                     && !anc.is_boxless_table_part()
                     && !anc.is_non_atomic_inline()
+                    && !anc.is_split_inline()
                     && self.canonical_scroll_target(ScrollTarget::Node(a)) != ScrollTarget::Viewport
                 {
                     container = Some(a);

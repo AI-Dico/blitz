@@ -7,8 +7,8 @@
 use std::range::Range;
 
 use parley::{
-    Brush, CollapsedSpace, InlineBox, StyleProperty, StyleRunBuilder, TextStyle, TextWrapMode,
-    WhiteSpaceCollapse,
+    Brush, CollapsedSpace, FloatedBox, InlineBox, StyleProperty, StyleRunBuilder, TextStyle,
+    TextWrapMode, WhiteSpaceCollapse,
 };
 
 use super::INLINE_BOX_CHAR;
@@ -87,6 +87,48 @@ struct PendingWhiteSpace {
     wrap: bool,
 }
 
+/// A forced line break at the end of the text whose style run has not been pushed yet, as the
+/// end edges of the spans around it go before it.
+struct ForcedBreak {
+    style: u16,
+    /// The length of the break character in bytes.
+    len: usize,
+    /// The first unit that moves on with the break when an edge goes before it.
+    first_unit: usize,
+}
+
+/// The start or end edge of a span, waiting for the white space before it.
+struct DeferredEdge {
+    style: u16,
+    inline_box: InlineBox,
+    is_end: bool,
+    yields: bool,
+    bounds: usize,
+}
+
+/// The start or end edge of a span in the text.
+#[derive(Clone, Copy)]
+pub(crate) struct Edge {
+    pub(crate) start: usize,
+    pub(crate) is_end: bool,
+    /// Whether the line may wrap at the white space before it, if there is any.
+    pub(crate) wraps: bool,
+    /// The index of the [bounds](Collapser::bounds) of its span.
+    pub(crate) bounds: usize,
+}
+
+/// The number of characters of an edge in the layout text: the U+FFFC of its box, and the characters
+/// around it that tell Parley how to treat it. The layout text has U+FFFC in place of these too.
+pub(crate) const EDGE_CHARS: usize = 4;
+
+/// The length in bytes of an edge in the layout text.
+pub const EDGE_LEN: usize = EDGE_CHARS * INLINE_BOX_CHAR.len_utf8();
+
+/// Which of the characters of an edge is that of its box.
+pub(crate) const fn edge_box_char(is_end: bool) -> usize {
+    if is_end { 1 } else { 2 }
+}
+
 /// A range of a text node's transformed text that `text-transform` made from source text of a
 /// different length (`ß` → `SS`, a dropped combining mark, a full-width letter). Only its ends
 /// map; text outside every change is its source, byte for byte.
@@ -113,6 +155,12 @@ pub(crate) struct Collapser {
     next_change: usize,
     /// The last style given a wrapping copy by [`Self::wrappable_style`], and that copy.
     wrappable_style: Option<(u16, u16)>,
+    forced_break: Option<ForcedBreak>,
+    /// The edges that follow the pending white space.
+    deferred_edges: Vec<DeferredEdge>,
+    edges: Vec<Edge>,
+    /// The start and the end of each span with an edge.
+    bounds: Vec<(usize, usize)>,
     /// A style override in transformed node offsets. Never splits mapping units.
     pub(crate) first_letter: Option<(std::ops::Range<usize>, SpanStyle)>,
 }
@@ -139,18 +187,103 @@ impl Collapser {
         self.at_line_start
     }
 
-    pub(crate) fn push_empty_box(
+    /// Pushes the start or end edge of a span as the in-flow box `inline_box`. White space
+    /// collapses through it, and it does not end the start of a line.
+    pub(crate) fn push_edge(
         &mut self,
         runs: &mut StyleRunBuilder<'_, impl Brush>,
         style: SpanStyle,
+        inline_box: InlineBox,
+        is_end: bool,
+        yields: bool,
+        bounds: usize,
     ) {
-        // CM, default ignorable, not a joiner. Keep a pending space after
-        // the marker so it can still collapse, hang or provide a break.
-        let start = self.text.len();
-        self.text.push('\u{206a}');
-        runs.push_style_run(style.style, start..self.text.len());
-        if let Some(pending) = &self.pending {
-            self.map.shift(pending.kept_unit, self.text.len() - start);
+        let edge = DeferredEdge {
+            style: style.style,
+            inline_box,
+            is_end,
+            yields,
+            bounds,
+        };
+        if is_end && let Some(forced_break) = &self.forced_break {
+            // The span ends on the line that the break ends
+            let (len, first_unit) = (forced_break.len, forced_break.first_unit);
+            let at = self.text.len() - len;
+            self.insert_edge(runs, edge, at, true);
+            self.map.shift(first_unit, EDGE_LEN);
+        } else if self.pending.is_some() && !self.at_line_start {
+            self.deferred_edges.push(edge);
+        } else {
+            self.push_break_run(runs);
+            self.insert_edge(runs, edge, self.text.len(), true);
+        }
+    }
+
+    fn insert_edge(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        edge: DeferredEdge,
+        at: usize,
+        wraps: bool,
+    ) {
+        for _ in 0..EDGE_CHARS {
+            self.text.insert(at, INLINE_BOX_CHAR);
+        }
+        runs.push_style_run(edge.style, at..at + EDGE_LEN);
+        runs.push_inline_box(InlineBox {
+            index: at + edge_box_char(edge.is_end) * INLINE_BOX_CHAR.len_utf8(),
+            ..edge.inline_box
+        });
+        if edge.yields {
+            runs.push_floated_box(FloatedBox {
+                id: edge.inline_box.id,
+                index: at + EDGE_LEN,
+            });
+        }
+        self.edges.push(Edge {
+            start: at,
+            is_end: edge.is_end,
+            wraps,
+            bounds: edge.bounds,
+        });
+        let bounds = &mut self.bounds[edge.bounds];
+        if edge.is_end {
+            bounds.1 = at;
+        } else {
+            bounds.0 = at;
+        }
+    }
+
+    /// Adds the bounds of a span that starts at `start`.
+    pub(crate) fn open_bounds(&mut self, start: usize) -> usize {
+        self.bounds.push((start, usize::MAX));
+        self.bounds.len() - 1
+    }
+
+    /// Ends the span with these bounds here, unless it has an end edge.
+    pub(crate) fn close_bounds(&mut self, index: usize) {
+        let end = &mut self.bounds[index].1;
+        *end = (*end).min(self.text.len());
+    }
+
+    /// Pushes the edges after white space that has been kept or removed.
+    fn push_deferred_edges(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>, wraps: bool) {
+        for edge in std::mem::take(&mut self.deferred_edges) {
+            self.insert_edge(runs, edge, self.text.len(), wraps);
+        }
+    }
+
+    /// Removes the pending white space.
+    fn drop_pending(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
+        self.pending = None;
+        self.push_deferred_edges(runs, true);
+    }
+
+    /// Pushes the style run of a forced break once nothing can go before it anymore.
+    fn push_break_run(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
+        if let Some(forced_break) = self.forced_break.take() {
+            let end = self.text.len();
+            runs.push_style_run(forced_break.style, end - forced_break.len..end);
         }
     }
 
@@ -194,12 +327,16 @@ impl Collapser {
         style: SpanStyle,
         node: u64,
     ) {
+        self.push_break_run(runs);
+        self.drop_pending(runs);
         self.map.begin_node(node);
-        self.pending = None;
-        let start = self.text.len();
-        self.map.push(UnitKind::Identity, 0, start);
+        self.forced_break = Some(ForcedBreak {
+            style: style.style,
+            len: 1,
+            first_unit: self.map.next_unit(),
+        });
+        self.map.push(UnitKind::Identity, 0, self.text.len());
         self.text.push('\n');
-        runs.push_style_run(style.style, start..self.text.len());
         self.at_line_start = true;
         self.map.end_node(1, self.text.len());
     }
@@ -213,6 +350,7 @@ impl Collapser {
     ) -> usize {
         self.map.begin_node(node);
         self.flush(runs);
+        self.push_break_run(runs);
         let index = self.text.len();
         self.map.push(UnitKind::Variable, 0, index);
         self.text.push(INLINE_BOX_CHAR);
@@ -226,12 +364,31 @@ impl Collapser {
         index
     }
 
-    pub(crate) fn push_out_of_flow_box(&mut self, node: u64) -> usize {
+    pub(crate) fn push_out_of_flow_box(
+        &mut self,
+        runs: &mut StyleRunBuilder<'_, impl Brush>,
+        node: u64,
+    ) -> usize {
+        self.push_break_run(runs);
         self.map.begin_node(node);
         let index = self.text.len();
         self.map.push(UnitKind::Variable, 0, index);
         self.map.end_node(1, index);
         index
+    }
+
+    /// Removes the white space at the end of the text and pushes what is left.
+    pub(crate) fn finish_runs(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
+        self.push_break_run(runs);
+        self.drop_pending(runs);
+    }
+
+    pub(crate) fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    pub(crate) fn bounds(&self) -> &[(usize, usize)] {
+        &self.bounds
     }
 
     pub(crate) fn finish(self) -> (String, TextOffsetMap) {
@@ -250,7 +407,7 @@ impl Collapser {
         if !is_collapsible(mode, ' ') && !is_collapsible(mode, '\n') {
             // Preserved white space: only a preserved segment break drops a pending run.
             if text.starts_with(is_segment_break) {
-                self.pending = None;
+                self.drop_pending(runs);
             }
             self.flush(runs);
             self.commit(
@@ -274,7 +431,7 @@ impl Collapser {
                 self.collapse_run(changes, pos, c.len_utf8(), run_len, style, white_space);
                 pos += run_len;
             } else if is_segment_break(c) {
-                self.pending = None;
+                self.drop_pending(runs);
                 self.commit(
                     runs,
                     style,
@@ -384,6 +541,7 @@ impl Collapser {
         };
         runs.push_style_run(style, range);
         self.map.shift(pending.kept_unit + 1, pending.space.len());
+        self.push_deferred_edges(runs, pending.wrap);
     }
 
     /// Commits `text[range]` unchanged, mapping the parts outside `changes` as `exact`.
@@ -396,6 +554,7 @@ impl Collapser {
         range: Range<usize>,
         exact: UnitKind,
     ) {
+        self.push_break_run(runs);
         let (base, start) = (self.text.len(), range.start);
         let layout = |at: usize| base + at - start;
         // Changes before `range` were in collapsed white space.
@@ -460,8 +619,22 @@ impl Collapser {
             (index, from..to),
             (style.style, to..range.end),
         ] {
-            if !part.is_empty() {
-                runs.push_style_run(index, layout(part.start)..layout(part.end));
+            let (mut part_end, end) = (part.end, range.end);
+            if part_end == end && self.at_line_start && !part.is_empty() {
+                let last = &self.text[layout(part.start)..];
+                let len = match last.strip_suffix("\r\n") {
+                    Some(_) => 2,
+                    None => last.chars().next_back().map_or(0, char::len_utf8),
+                };
+                part_end -= len;
+                self.forced_break = Some(ForcedBreak {
+                    style: index,
+                    len,
+                    first_unit: self.map.next_unit(),
+                });
+            }
+            if part.start < part_end {
+                runs.push_style_run(index, layout(part.start)..layout(part_end));
             }
         }
     }

@@ -307,3 +307,39 @@ fn opposite_direction_cluster() {
     assert!(count(pair[0]) > 0);
     assert_eq!(count(pair[0]), count(pair[1]), "{painted:?}");
 }
+
+#[test]
+fn an_edge_is_not_the_first_atom() {
+    // The first atomic inline is clipped, and not replaced by the marker. An edge is no atom.
+    let count = |content: &str, text_overflow: &str| {
+        let mut doc = load(&format!(
+            "<style>i {{ display: inline-block; width: 200px; height: 10px }}</style><div id=d style='width: 80px;
+            white-space: nowrap; overflow: hidden; text-overflow: {text_overflow}'>{content}</div>"
+        ));
+        glyphs(&mut doc).len()
+    };
+    let paints_marker = |content| count(content, "ellipsis") > count(content, "clip");
+    assert!(!paints_marker("<i></i>"));
+    assert!(!paints_marker(
+        "<span style='margin-left: 5px'></span><i></i>"
+    ));
+    assert!(!paints_marker(
+        "<span style='padding-left: 5px'><i></i></span>"
+    ));
+    assert!(paints_marker("<i style='width: 5px'></i><i></i>"));
+}
+
+#[test]
+fn lines_of_a_split_inline_box_are_those_of_the_block_container() {
+    let count = |main: &str, span: &str| {
+        let mut doc = load(&format!(
+            "<div id=d style='width: 80px; white-space: nowrap; {main}'><span style='{span}'>some long text here<div
+            ></div></span></div>"
+        ));
+        glyphs(&mut doc).len()
+    };
+    let clips = "overflow: hidden; text-overflow: ellipsis";
+    let all = count("overflow: hidden", "");
+    assert!(count(clips, "") < all);
+    assert_eq!(count("overflow: hidden", clips), all);
+}

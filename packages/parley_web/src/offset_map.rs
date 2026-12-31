@@ -267,6 +267,11 @@ impl TextOffsetMapBuilder {
             .push(Unit::new(UnitKind::Identity, source_len, layout));
     }
 
+    /// The index that the next unit will have.
+    pub(super) fn next_unit(&self) -> usize {
+        self.map.units.len()
+    }
+
     /// Moves the units from `first` onwards `delta` bytes later in the layout text.
     pub(super) fn shift(&mut self, first: usize, delta: usize) {
         for unit in &mut self.map.units[first..] {

@@ -18,16 +18,9 @@ use crate::text_decorations::{
 };
 use crate::{FONT_EMBOLDEN_ENABLED, SELECTION_COLOR};
 
-/// Draw the backgrounds of inline elements (e.g. `<span style="background: ...">`).
-///
-/// Each glyph run carries the node id of the innermost inline element it belongs to
-/// (via its brush). We look up that node's `background-color` and, if non-transparent,
-/// fill a rectangle covering the run's advance and its font's ascent/descent so that the
-/// background sits behind the text.
-///
-/// The inline root's own background is painted separately (as a normal block box), so
-/// runs belonging to the root are skipped to avoid drawing it twice.
-pub(crate) fn draw_inline_backgrounds<'a>(
+/// Draw the background of a `::first-letter` behind its text. It covers the advance of the letter
+/// and its font's ascent/descent. The boxes around it are painted before.
+pub(crate) fn draw_first_letter_background<'a>(
     scene: &mut impl PaintScene,
     lines: impl Iterator<Item = Line<'a, TextBrush>>,
     doc: &BaseDocument,
@@ -36,12 +29,14 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     scale: f64,
 ) {
     let mut fill = |node_id, color, rect: Rect| {
+        let offset = inline_offset(doc, node_id, inline_root_id, scale);
+        let transform = transform * Affine::translate(offset);
         scene.fill(
             Fill::NonZero,
-            transform * Affine::translate(inline_offset(doc, node_id, inline_root_id, scale)),
+            transform,
             color,
             None,
-            &rect,
+            &snap_to_pixels(rect, transform),
             AntiAliasing::Enabled,
         );
     };
@@ -58,10 +53,8 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             };
             let node = node.inline_text_owner();
             let node_id = node.id;
-            // Layer the letter over its span, using the span's sticky offset for both.
-            let span = (node_id != inline_root_id).then_some(node);
-            let letter = brush.first_letter.and_then(|id| doc.get_node(id));
-            for node in span.into_iter().chain(letter) {
+            // The letter goes with its span, so it has the sticky offset of that.
+            if let Some(node) = brush.first_letter.and_then(|id| doc.get_node(id)) {
                 let Some(styles) = node.primary_styles() else {
                     continue;
                 };
@@ -76,7 +69,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
                     continue;
                 }
 
-                let metrics = glyph_run.run().font_metrics();
+                let metrics = glyph_run.span_metrics();
                 let x = glyph_run.offset() as f64;
                 let w = glyph_run.advance() as f64;
                 let baseline = glyph_run.baseline() as f64;
@@ -460,7 +453,7 @@ fn stroke_text_in<'a, const QUIRKS: bool>(
                     if inline_box.width > 0.0 {
                         let x = inline_box.x as f64;
                         atomic_inlines.push(AtomicInline {
-                            node_id: NodeId::from_u64(inline_box.id),
+                            node_id: inline_box_node(doc, inline_root_id, inline_box.id),
                             min_x: x,
                             max_x: x + inline_box.width as f64,
                         });
@@ -902,7 +895,11 @@ pub(crate) fn draw_text_selection(
                     run.offset(),
                     run.offset() + run.advance(),
                 ),
-                PositionedLayoutItem::InlineBox(b) => (NodeId::from_u64(b.id), b.x, b.x + b.width),
+                PositionedLayoutItem::InlineBox(b) => (
+                    inline_box_node(doc, inline_root_id, b.id),
+                    b.x,
+                    b.x + b.width,
+                ),
             };
             let fragment = rect.intersect(Rect::new(x0 as f64, rect.y0, x1 as f64, rect.y1));
             if fragment.width() > 0.0 {
@@ -913,7 +910,28 @@ pub(crate) fn draw_text_selection(
     });
 }
 
-fn inline_offset(doc: &BaseDocument, id: NodeId, root: NodeId, scale: f64) -> kurbo::Vec2 {
+/// The node that a box in the lines of `inline_root_id` belongs to.
+fn inline_box_node(doc: &BaseDocument, inline_root_id: NodeId, box_id: u64) -> NodeId {
+    doc.get_node(inline_root_id)
+        .and_then(|root| root.element_data()?.inline_layout_data.as_deref())
+        .map_or(NodeId::from_u64(box_id), |text| {
+            text.inline_box_node(box_id)
+        })
+}
+
+/// Moves the sides of a box to whole pixels, like those of the boxes that layout rounds. The text
+/// in the box is not moved.
+pub(crate) fn snap_to_pixels(rect: Rect, transform: Affine) -> Rect {
+    let shift = transform.translation();
+    (rect + shift).round() - shift
+}
+
+pub(crate) fn inline_offset(
+    doc: &BaseDocument,
+    id: NodeId,
+    root: NodeId,
+    scale: f64,
+) -> kurbo::Vec2 {
     if id != root
         && let Some(node) = doc.get_node(id)
     {

@@ -51,6 +51,11 @@ bitflags! {
         const IS_RENDERED_LEGEND = 1 << 10;
         /// Whether the node is a checkbox or a radio button
         const IS_CHECKBOX_OR_RADIO = 1 << 11;
+        /// Whether the node is a non-atomic inline box that is laid out as a block box because
+        /// block-level boxes split it. Most box properties do not apply to that.
+        const IS_SPLIT_INLINE = 1 << 12;
+        /// Whether the node is a block container that is a scroll container
+        const LAST_BASELINE_IS_MARGIN_EDGE = 1 << 13;
     }
 }
 
@@ -266,6 +271,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn overflow(&self) -> taffy::Point<taffy::Overflow> {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::Point {
+                x: taffy::Overflow::Visible,
+                y: taffy::Overflow::Visible,
+            };
+        }
         let box_styles = self.style.get_box();
         let overflow = taffy::Point {
             x: convert::overflow(box_styles.overflow_x),
@@ -313,6 +324,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn size(&self) -> taffy::Size<taffy::Dimension> {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::Size::auto();
+        }
         let position_styles = self.style.get_position();
         let mut size = taffy::Size {
             width: convert::dimension(&position_styles.width),
@@ -344,6 +358,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn min_size(&self) -> taffy::Size<taffy::Dimension> {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::Size::auto();
+        }
         let position_styles = self.style.get_position();
         let mut size = self.size(taffy::Size {
             width: convert::min_size(&position_styles.min_width),
@@ -359,6 +376,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn max_size(&self) -> taffy::Size<taffy::Dimension> {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::Size::auto();
+        }
         let position_styles = self.style.get_position();
         let mut size = self.size(taffy::Size {
             width: convert::max_size(&position_styles.max_width),
@@ -372,12 +392,18 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn aspect_ratio(&self) -> Option<f32> {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return None;
+        }
         let ratio = convert::aspect_ratio(self.style.get_position().aspect_ratio);
         self.layout_wm().logical_aspect_ratio(ratio)
     }
 
     #[inline]
     fn margin(&self) -> taffy::Rect<taffy::LengthPercentageAuto> {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::Rect::zero();
+        }
         let margin_styles = self.style.get_margin();
         self.rect(taffy::Rect {
             left: convert::margin(&margin_styles.margin_left),
@@ -390,8 +416,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
     #[inline]
     fn padding(&self) -> taffy::Rect<taffy::LengthPercentage> {
         // In the collapsing borders model a table has no padding (CSS 2.1 17.6.2)
-        if convert::is_table(self.effective_display())
-            && self.style.clone_border_collapse() == BorderCollapse::Collapse
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE)
+            || convert::is_table(self.effective_display())
+                && self.style.clone_border_collapse() == BorderCollapse::Collapse
         {
             return taffy::Rect::ZERO.map(taffy::style_helpers::length);
         }
@@ -420,7 +447,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn border(&self) -> taffy::Rect<taffy::LengthPercentage> {
-        if self.flags.contains(StyleFlags::COLLAPSED_TABLE) {
+        if self
+            .flags
+            .intersects(StyleFlags::COLLAPSED_TABLE | StyleFlags::IS_SPLIT_INLINE)
+        {
             return taffy::Rect::ZERO.map(taffy::style_helpers::length);
         }
         let border_styles = self.style.get_border();
@@ -461,7 +491,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
 
     #[inline]
     fn align_content(&self) -> taffy::AlignContent {
-        if self.legend_space.is_for_legend {
+        if self.legend_space.is_for_legend || self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
             return taffy::AlignContent::NORMAL;
         }
         let display = self.effective_display();
@@ -488,6 +518,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
 
     #[inline]
     fn justify_items(&self) -> taffy::AlignItems {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::AlignItems::NORMAL;
+        }
         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
             .unwrap_or(taffy::AlignItems::NORMAL)
     }
@@ -513,6 +546,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
         }
         let indent = indent.length.resolve(stylo::CSSPixelLength::new(width));
         position + if is_rtl { -indent.px() } else { indent.px() }
+    }
+
+    #[inline]
+    fn hands_on_percentage_height(&self) -> bool {
+        self.flags.contains(StyleFlags::IS_SPLIT_INLINE)
     }
 }
 
@@ -636,6 +674,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
 
     #[inline]
     fn justify_self(&self) -> Option<taffy::AlignSelf> {
+        // `auto` would be the `justify-items` of the block container
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return Some(taffy::AlignItems::NORMAL);
+        }
         let mut align = self.oof_self_alignment(
             self.style.get_position().justify_self.0,
             self.align_axis_is_inline(),
@@ -671,6 +713,12 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
         taffy::BlockContainerStyle::align_content(self)
     }
 
+    #[inline]
+    fn last_baseline_is_margin_edge(&self) -> bool {
+        self.flags
+            .contains(StyleFlags::LAST_BASELINE_IS_MARGIN_EDGE)
+    }
+
     #[cfg(feature = "floats")]
     #[inline]
     fn float(&self) -> taffy::Float {
@@ -682,6 +730,9 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
     #[cfg(feature = "floats")]
     #[inline]
     fn clear(&self) -> taffy::Clear {
+        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+            return taffy::Clear::None;
+        }
         let wm = self.layout_wm();
         let clear = convert::clear(self.style.clone_clear(), wm.is_bidi_ltr());
         wm.logical_clear(clear)

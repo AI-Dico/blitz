@@ -51,7 +51,8 @@ use style::computed_values::direction::T as Direction;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::position::T as Position;
 use style::values::generics::color::GenericColor;
-use taffy::Layout;
+use style::values::generics::image::GenericImage;
+use taffy::{CoreStyle as _, Layout};
 
 /// An opacity just below 1.0, used to force the renderer to allocate an isolated
 /// buffer for mask and text-clip isolation layers. Renderers (e.g. vello_cpu) may optimize
@@ -388,7 +389,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
     /// The axes in which a node clips its overflow.
     fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> BlitzPoint<bool> {
-        if self.root_element_id == Some(node.id) {
+        // `overflow` does not apply to non-atomic inline boxes
+        if self.root_element_id == Some(node.id) || node.is_split_inline() {
             return BlitzPoint { x: false, y: false };
         }
         let box_style = styles.get_box();
@@ -729,7 +731,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             None,
         );
 
-        let paints_own_box = !node.is_inline_with_only_block_children();
+        let paints_own_box = !node.is_split_inline();
 
         cx.draw_outline(scene);
         if paints_own_box {
@@ -962,6 +964,27 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             painted_children: ChildRun::ALL,
         }
     }
+}
+
+/// Whether a non-atomic inline box has anything to paint but its text.
+fn paints_inline_box(node: &Node) -> bool {
+    let Some(style) = node.primary_styles() else {
+        return false;
+    };
+    let background = style.get_background();
+    let color = background
+        .background_color
+        .resolve_to_absolute(&style.clone_color())
+        .as_srgb_color();
+    let border = node.inline_box_style().border();
+    style.get_inherited_box().visibility == StyloVisibility::Visible
+        && (color != Color::TRANSPARENT
+            || (background.background_image.0.iter())
+                .any(|image| !matches!(image, GenericImage::None))
+            || [border.left, border.right, border.top, border.bottom]
+                .iter()
+                .any(|side| side.into_raw().value() > 0.0)
+            || !style.get_effects().box_shadow.0.is_empty())
 }
 
 fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
@@ -1397,16 +1420,20 @@ impl ElementCx<'_, '_> {
             let transform =
                 self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
 
-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+            // Render the boxes of inline elements (e.g. `<span style="background: ...">`)
             // behind the text and selection highlight.
-            crate::text::draw_inline_backgrounds(
-                scene,
-                text_layout.layout.lines(),
-                self.context.dom,
-                transform,
-                self.node.id,
-                self.scale,
-            );
+            self.draw_inline_boxes(scene, text_layout, transform);
+            let mut styles = text_layout.layout.styles().iter();
+            if styles.any(|style| style.brush.first_letter.is_some()) {
+                crate::text::draw_first_letter_background(
+                    scene,
+                    text_layout.layout.lines(),
+                    self.context.dom,
+                    transform,
+                    self.node.id,
+                    self.scale,
+                );
+            }
 
             // Render text selection highlight (if any) using cached selection ranges
             if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
@@ -1448,6 +1475,71 @@ impl ElementCx<'_, '_> {
                 options,
                 &mut draw_text_context,
             );
+        }
+    }
+
+    /// Paints the backgrounds, borders and shadows of the non-atomic inline boxes in the lines of
+    /// this inline root, whose own box is painted like that of any other block.
+    fn draw_inline_boxes(
+        &self,
+        scene: &mut impl PaintScene,
+        text_layout: &TextLayout,
+        transform: Affine,
+    ) {
+        let root_id = self.node.id;
+        let tree = self.node.tree();
+        // Most text has no such boxes
+        let mut spans = text_layout.layout.styles().iter().map(|s| s.brush.id);
+        if !spans.any(|id| id != root_id && tree.get(id).is_some_and(paints_inline_box)) {
+            return;
+        }
+        for fragment in self.node.inline_fragments(paints_inline_box) {
+            let Some(node) = tree.get(fragment.node_id) else {
+                continue;
+            };
+            let offset = crate::text::inline_offset(self.context.dom, node.id, root_id, self.scale);
+            let transform = transform * Affine::translate(offset);
+            let rect = fragment.rect.map(f64::from);
+            let rect = Rect::new(rect.left, rect.top, rect.right, rect.bottom);
+            let rect = crate::text::snap_to_pixels(rect, transform);
+            let (left, right) = (fragment.has_left_side, fragment.has_right_side);
+            let open_at_breaks = |edges: taffy::Rect<f32>| taffy::Rect {
+                left: if left { edges.left } else { 0.0 },
+                right: if right { edges.right } else { 0.0 },
+                ..edges
+            };
+            let layout = Layout {
+                size: taffy::Size {
+                    width: (rect.width() / self.scale) as f32,
+                    height: (rect.height() / self.scale) as f32,
+                },
+                border: open_at_breaks(fragment.edges.border),
+                padding: open_at_breaks(fragment.edges.padding),
+                ..Layout::default()
+            };
+            let transform = transform * Affine::translate(rect.origin().to_vec2());
+            let mut cx = self.context.element_cx(node, layout, transform, None);
+            if !left || !right {
+                // Those at the open sides don't make the others smaller
+                let mut radii = resolve_border_radii(&cx.style, &layout, self.scale);
+                if !left {
+                    (radii.top_left, radii.bottom_left) = (Vec2::ZERO, Vec2::ZERO);
+                }
+                if !right {
+                    (radii.top_right, radii.bottom_right) = (Vec2::ZERO, Vec2::ZERO);
+                }
+                let frame = &cx.frame;
+                cx.frame = CssBox::new(
+                    frame.border_box,
+                    frame.border_width,
+                    frame.padding_width,
+                    radii,
+                );
+            }
+            cx.draw_outset_box_shadow(scene);
+            cx.draw_background(scene);
+            cx.draw_inset_box_shadow(scene);
+            cx.draw_border(scene);
         }
     }
 
@@ -1983,9 +2075,18 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
     let border = insets_from_taffy_rect(layout.border.map(|p| p as f64 * scale));
     let padding = insets_from_taffy_rect(layout.padding.map(|p| p as f64 * scale));
 
+    let border_radii = resolve_border_radii(style, layout, scale);
+    CssBox::new(border_box, border, padding, border_radii)
+}
+
+fn resolve_border_radii(
+    style: &ComputedValues,
+    layout: &Layout,
+    scale: f64,
+) -> NonUniformRoundedRectRadii {
     // Resolve the radii to a length. need to downscale since the radii are in document pixels
-    let resolve_w = CSSPixelLength::new(width as _);
-    let resolve_h = CSSPixelLength::new(height as _);
+    let resolve_w = CSSPixelLength::new(layout.size.width);
+    let resolve_h = CSSPixelLength::new(layout.size.height);
     let resolve_radii = |radius: &BorderCornerRadius| -> Vec2 {
         Vec2 {
             x: scale * radius.0.width.0.resolve(resolve_w).px() as f64,
@@ -1993,14 +2094,12 @@ fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBo
         }
     };
     let s_border = style.get_border();
-    let border_radii = NonUniformRoundedRectRadii {
+    NonUniformRoundedRectRadii {
         top_left: resolve_radii(&s_border.border_top_left_radius),
         top_right: resolve_radii(&s_border.border_top_right_radius),
         bottom_right: resolve_radii(&s_border.border_bottom_right_radius),
         bottom_left: resolve_radii(&s_border.border_bottom_left_radius),
-    };
-
-    CssBox::new(border_box, border, padding, border_radii)
+    }
 }
 
 /// Far enough past any viewport that an unclipped axis never clips, and small enough
