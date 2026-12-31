@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::overflow_x::T as Overflow;
+use style::computed_values::visibility::T as Visibility;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
 use style::dom::{OpaqueNode, TDocument};
 use style::invalidation::element::restyle_hints::RestyleHint;
@@ -1538,6 +1539,14 @@ impl Node {
             .is_some_and(|s| style_is_out_of_flow(&s))
     }
 
+    /// Whether this child of a flex container is a collapsed flex item. Nothing of it is rendered,
+    /// not even its descendants with `visibility: visible`.
+    pub(crate) fn is_collapsed_flex_item(&self) -> bool {
+        self.primary_styles().is_some_and(|style| {
+            style.clone_visibility() == Visibility::Collapse && !style_is_out_of_flow(&style)
+        })
+    }
+
     /// Record in [`Node::out_of_flow`] whether `style` (the node's new primary style)
     /// makes its box out of flow.
     pub(crate) fn record_out_of_flow(&self, style: &ComputedValues) {
@@ -1724,7 +1733,6 @@ impl Node {
         scrollbar: &mut Option<crate::node::ScrollbarRef>,
     ) -> Option<HitResult> {
         use style::computed_values::pointer_events::T as PointerEvents;
-        use style::computed_values::visibility::T as Visibility;
 
         // Don't hit on visbility:hidden elements
         if let Some(style) = self.primary_styles() {

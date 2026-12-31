@@ -167,7 +167,7 @@ fn a_change_gives_the_layout_of_a_fresh_document() {
             .replace(r#"class="D""#, &format!(r#"class="{d}""#))
     };
     let mut harness = page(&with("", ""));
-    let mut check = |harness: &Harness, body: String, width: u32| {
+    let check = |harness: &Harness, body: String, width: u32| {
         let mut fresh = page(&body);
         fresh.set_viewport_size(width, 600);
         fresh.pump();
@@ -224,6 +224,33 @@ fn a_collapsed_item_is_not_hit() {
     assert_eq!(harness.hit_node(60., 5.), harness.node("#b"));
     set(&mut harness, "#a", "class", "c");
     assert_eq!(harness.hit_node(5., 5.), harness.node("#b"));
+}
+
+#[test]
+fn nothing_of_a_collapsed_item_is_hit() {
+    // The visible descendants are not rendered either, wherever they are
+    let body = r#"<div class="f" style="width:300px;height:50px">
+            <div id="a" class="c" style="width:50px">
+                <div id="a1" class="v" style="width:30px;height:30px"><div id="a2" style="height:20px"></div></div>
+                <div id="a3" class="v" style="position:absolute;left:200px;top:0;width:30px;height:30px"></div>
+                <div id="a4" class="v" style="position:relative;z-index:1;width:30px;height:20px"></div>
+            </div>
+            <div id="b" style="width:100px"></div>
+        </div>"#;
+    let mut harness = page(body);
+    for (x, y) in [(5., 5.), (5., 40.), (90., 5.)] {
+        assert_eq!(harness.hit_node(x, y), harness.node("#b"), "{x} {y}");
+    }
+    assert_ne!(harness.hit_node(210., 5.), harness.node("#a3"));
+    set(&mut harness, "#a", "class", "");
+    assert_eq!(harness.hit_node(5., 5.), harness.node("#a2"));
+    assert_eq!(harness.hit_node(5., 25.), harness.node("#a1"));
+    assert_eq!(harness.hit_node(5., 40.), harness.node("#a4"));
+    assert_eq!(harness.hit_node(210., 5.), harness.node("#a3"));
+    assert_eq!(harness.hit_node(60., 5.), harness.node("#b"));
+    set(&mut harness, "#a", "class", "c");
+    assert_eq!(harness.hit_node(5., 5.), harness.node("#b"));
+    assert_ne!(harness.hit_node(210., 5.), harness.node("#a3"));
 }
 
 #[test]

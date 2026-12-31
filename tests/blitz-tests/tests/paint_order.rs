@@ -93,3 +93,58 @@ fn abspos_hoisted_from_inline_block_in_span_paints_in_tree_order() {
         "later positioned inline-block must paint above the earlier hoisted abspos"
     );
 }
+
+/// Red is expected on top of blue, also within a positioned box
+fn assert_red_on_top(body: &str) {
+    for style in ["", "position: relative"] {
+        let px = center_pixel(&format!(
+            "<html><head><style>body {{ margin: 0 }} .r, .b {{ width: 100px; height: 100px }}\
+             .r {{ background: #ff0000 }} .b {{ background: #0000ff }}\
+             .up {{ margin-top: -100px }}</style></head>\
+             <body><div style='{style}'>{body}</div></body></html>"
+        ));
+        assert_eq!(px, [255, 0, 0], "{style}: {body}");
+    }
+}
+
+#[test]
+fn a_stacking_context_paints_like_a_positioned_box() {
+    for style in [
+        "transform: translate(0)",
+        "translate: 0px",
+        "filter: opacity(1)",
+        "isolation: isolate",
+        "clip-path: inset(0)",
+    ] {
+        // Above later content, also from within another box, and above earlier positioned boxes
+        assert_red_on_top(&format!(
+            "<div class=r style='{style}'></div><div class='b up'></div>"
+        ));
+        assert_red_on_top(&format!(
+            "<div><div class=r style='{style}'></div></div><div class='b up'></div>"
+        ));
+        assert_red_on_top(&format!(
+            "<div class=b style='position: relative'></div><div class='r up' style='{style}'></div>"
+        ));
+        // Below later positioned boxes
+        assert_red_on_top(&format!(
+            "<div class=b style='{style}'></div><div class='r up' style='position: relative'></div>"
+        ));
+        assert_red_on_top(&format!(
+            "<div class=b style='{style}; float: left'></div>\
+             <div class=r style='position: absolute; top: 0'></div>"
+        ));
+    }
+}
+
+#[test]
+fn z_index_does_not_apply_to_a_static_stacking_context() {
+    assert_red_on_top(
+        "<div class=b style='isolation: isolate; z-index: 5'></div>\
+         <div class='r up' style='position: relative; z-index: 1'></div>",
+    );
+    assert_red_on_top(
+        "<div style='display: flex'><div class=r style='isolation: isolate; z-index: 5'></div></div>\
+         <div class='b up' style='position: relative; z-index: 1'></div>",
+    );
+}

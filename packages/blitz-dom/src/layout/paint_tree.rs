@@ -332,6 +332,7 @@ impl BaseDocument {
             let is_layer_root =
                 stacking_context.is_none() || self.nodes[node_id].is_paint_layer_root();
             let keyed_base = self.scratch.keyed_children.len();
+            let is_flex = display.inside() == DisplayInside::Flex;
 
             for (index, &child_id) in children.iter().enumerate() {
                 let entries_base = entries.len();
@@ -351,13 +352,24 @@ impl BaseDocument {
                     // out of tree order into the enclosing stacking context's
                     // z-sorted list (CSS 2.1 Appendix E).
                     let child = &self.nodes[child_id];
-                    let z_index = child.z_index();
-                    let paint_order = node_to_paint_order(child, is_flex_or_grid);
-                    if is_sc_root && z_index != 0 {
+                    // `z-index` does not apply to other boxes
+                    let z_index = if is_flex_or_grid || child.is_positioned() {
+                        child.z_index()
+                    } else {
+                        0
+                    };
+                    let mut paint_order = node_to_paint_order(child, is_flex_or_grid);
+                    if is_sc_root {
+                        // A stacking context, for example because of `opacity` or a transform,
+                        // is painted like a positioned box, even if it is not one.
+                        paint_order.0 = 2;
+                    }
+                    if is_flex && child.is_collapsed_flex_item() {
+                        // Its lists are kept up to date, but none of it is painted.
+                        entries.truncate(first_entry);
+                    } else if is_sc_root && z_index != 0 {
                         entries.push(HoistedPaintChild::new(child_id, z_index))
-                    } else if !is_layer_root
-                        && (child.is_in_flow_positioned() || child.is_out_of_flow())
-                    {
+                    } else if !is_layer_root && (is_sc_root || child.is_positioned()) {
                         // Positioned boxes paint above all in-flow content of
                         // the nearest positioned (or clipping) ancestor, not just
                         // of their parent: lift them out of this static box.
@@ -523,6 +535,10 @@ impl Node {
                     || e.sub_doc_data().is_some()
                     || e.text_input_data().is_some()
             })
+    }
+
+    fn is_positioned(&self) -> bool {
+        self.is_in_flow_positioned() || self.is_out_of_flow()
     }
 
     /// Whether this is a `position: relative` or `sticky` box.
