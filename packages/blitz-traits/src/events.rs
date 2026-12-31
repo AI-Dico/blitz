@@ -902,6 +902,8 @@ pub struct HitResult {
     pub x: f32,
     /// The y coordinate of the hit within the hit target's border-box
     pub y: f32,
+    /// The inline root whose lines the hit is in. `x` and `y` are in its content box.
+    pub inline_root: Option<NodeId>,
 }
 
 /// The kind of device a [`BlitzPointerId`] belongs to

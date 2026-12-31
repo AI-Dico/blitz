@@ -31,7 +31,7 @@ use blitz_traits::devtools::DevtoolSettings;
 use blitz_traits::events::Point as BlitzPoint;
 use parley::PositionedLayoutItem;
 
-use style::values::computed::{BorderCornerRadius, ColorOrAuto};
+use style::values::computed::{BorderCornerRadius, ColorOrAuto, OutlineStyle};
 use style::{
     properties::{
         ComputedValues, generated::longhands::visibility::computed_value::T as StyloVisibility,
@@ -734,8 +734,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         let paints_own_box = !node.is_split_inline();
 
-        cx.draw_outline(scene);
         if paints_own_box {
+            cx.draw_outline(scene);
             cx.swap_frame(&mut own_box);
             cx.draw_outset_box_shadow(scene);
             cx.swap_frame(&mut own_box);
@@ -985,7 +985,8 @@ fn paints_inline_box(node: &Node) -> bool {
             || [border.left, border.right, border.top, border.bottom]
                 .iter()
                 .any(|side| side.into_raw().value() > 0.0)
-            || !style.get_effects().box_shadow.0.is_empty())
+            || !style.get_effects().box_shadow.0.is_empty()
+            || matches!(style.get_outline().outline_style, OutlineStyle::BorderStyle(it) if !it.none_or_hidden()))
 }
 
 fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
@@ -1479,7 +1480,7 @@ impl ElementCx<'_, '_> {
         }
     }
 
-    /// Paints the backgrounds, borders and shadows of the non-atomic inline boxes in the lines of
+    /// Paints the backgrounds, borders, shadows and outlines of the non-atomic inline boxes in the lines of
     /// this inline root, whose own box is painted like that of any other block.
     fn draw_inline_boxes(
         &self,
@@ -1537,6 +1538,7 @@ impl ElementCx<'_, '_> {
                     radii,
                 );
             }
+            cx.draw_outline(scene);
             cx.draw_outset_box_shadow(scene);
             cx.draw_background(scene);
             cx.draw_inset_box_shadow(scene);

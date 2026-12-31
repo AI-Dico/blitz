@@ -366,19 +366,19 @@ impl BaseDocument {
         } else {
             None
         };
-        let (own_x, own_y, width, height, margin) = if inline_root.is_some() {
-            let rect = node
-                .inline_fragment_boxes_with_offsets(false)?
-                .reduce(|a, b| taffy::Rect {
-                    left: a.left.min(b.left),
-                    right: a.right.max(b.right),
-                    top: a.top.min(b.top),
-                    bottom: a.bottom.max(b.bottom),
-                })?;
-            self.inline_shift_targets(id, &mut shift_targets);
+        let is_split = node.is_split_inline();
+        let (own_x, own_y, width, height, margin) = if inline_root.is_some() || is_split {
+            let rect = node.inline_bounds(false)?;
+            // Blocks that split the box are in its layout box, which moves as a whole
+            let origin = if inline_root.is_some() {
+                self.inline_shift_targets(id, &mut shift_targets);
+                taffy::Point::ZERO
+            } else {
+                layout.location
+            };
             (
-                rect.left,
-                rect.top,
+                origin.x + rect.left,
+                origin.y + rect.top,
                 rect.right - rect.left,
                 rect.bottom - rect.top,
                 taffy::Rect::zero(),
@@ -457,7 +457,8 @@ impl BaseDocument {
         let mut parent_y = y - own_y;
         while cb_id != root
             && (self.nodes.get(cb_id)?.is_boxless_table_part()
-                || self.nodes.get(cb_id)?.is_non_atomic_inline())
+                || self.nodes.get(cb_id)?.is_non_atomic_inline()
+                || self.nodes.get(cb_id)?.is_split_inline())
         {
             let Some(up) = self.layout_ancestor(cb_id) else {
                 break;
