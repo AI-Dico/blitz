@@ -8392,7 +8392,7 @@ dependencies = [
 [[package]]
 name = "taffy"
 version = "0.17.0"
-source = "git+https://github.com/AI-Dico/taffy?rev=c191f31cc04ae628443eb3394a4ff2f2d6a1b753#c191f31cc04ae628443eb3394a4ff2f2d6a1b753"
+source = "git+https://github.com/AI-Dico/taffy?rev=4e3c7067d6e1dc77e9c8a4ec66b677f8f3e566a5#4e3c7067d6e1dc77e9c8a4ec66b677f8f3e566a5"
 dependencies = [
  "serde",
  "slotmap",
