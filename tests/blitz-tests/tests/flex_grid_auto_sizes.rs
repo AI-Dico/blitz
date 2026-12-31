@@ -252,6 +252,91 @@ fn ratio_applies_to_the_width_after_its_limits() {
     );
 }
 
+/// css-sizing-4 §4: a limit only is transferred through the ratio to an axis that has no size of its own
+#[test]
+fn limits_are_not_transferred_to_an_axis_with_a_size() {
+    let boxes = [
+        ("width:40px;height:40px;max-width:50px", [80., 40.]),
+        ("height:40px;max-width:50px", [90., 40.]),
+        ("height:20px;min-width:120px", [160., 20.]),
+        ("width:100px;max-height:30px", [140., 30.]),
+        ("width:20px;min-height:40px", [60., 40.]),
+        ("width:90px;max-height:20px", [130., 20.]),
+        ("width:40px;height:40px;max-height:20px", [80., 20.]),
+        (
+            "width:calc(20px + 10%);height:40px;max-width:30px",
+            [70., 40.],
+        ),
+        (
+            "box-sizing:border-box;height:20px;min-width:120px",
+            [120., 20.],
+        ),
+        (
+            "box-sizing:border-box;width:100px;max-height:30px",
+            [100., 30.],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for container in [
+        "display:flex;align-items:start",
+        "display:flex;flex-direction:column;align-items:start",
+        "display:grid;place-items:start",
+        "display:block",
+        "display:flex;flex-direction:column;align-items:start;aspect-ratio:1/9",
+    ] {
+        for item in [
+            "",
+            "display:flex;",
+            "display:grid;",
+            "position:absolute;",
+            "float:left;",
+            "columns:2;",
+            "display:inline-block;",
+            "display:inline-block;columns:2;",
+        ] {
+            for (content, (style, size)) in ["", "<b></b>"]
+                .into_iter()
+                .flat_map(|c| boxes.map(|b| (c, b)))
+            {
+                let html = format!(
+                    r#"<div id="p" style="position:relative;width:200px;{container}"><div id="i"
+                        style="flex:none;padding:0 20px;aspect-ratio:2;{item}{style}">{content}</div></div>"#
+                );
+                let harness = page(&html);
+                let rect = harness.layout_rect("#i");
+                // The container is measured with the same size
+                let is_measured = container == "display:block" && !item.contains(':')
+                    || container.contains("place") && item.is_empty();
+                let height = harness.layout_rect("#p").height;
+                if [rect.width, rect.height] != size || (is_measured && height != size[1]) {
+                    wrong.push(format!(
+                        "{} {} in {height}: {html}",
+                        rect.width, rect.height
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Browsers let a percentage height count that resolves against the height from the ratio
+#[test]
+fn percentage_children_of_a_block_with_a_ratio() {
+    check(
+        r#"<div style="width:100px;aspect-ratio:1"><div id="a" style="height:200%"></div></div>
+        <div id="b" style="height:10px"></div>
+        <div style="width:100px;aspect-ratio:1"><div id="c" style="height:50%"><div style="height:130px"></div></div></div>
+        <div id="d" style="height:10px"></div>"#,
+        &[
+            ("a", [0., 0., 100., 200.]),
+            ("b", [0., 200., 800., 10.]),
+            ("c", [0., 210., 100., 50.]),
+            ("d", [0., 310., 800., 10.]),
+        ],
+    );
+}
+
 #[test]
 fn content_only_limits_the_height_from_a_ratio_if_it_can_overflow() {
     let ratio = |id: &str, style: &str| {
@@ -614,6 +699,94 @@ fn style_changes_of_items_and_containers() {
                 "#{id} in {body}"
             );
         }
+    }
+}
+
+/// The keywords of an input's `type` are ASCII case-insensitive
+#[test]
+fn input_types_ignore_the_case() {
+    let html = |kinds: [&str; 5]| {
+        let [checkbox, radio, hidden, submit, password] = kinds;
+        format!(
+            r#"<div style="display:flex;height:50px"><input id="a" type="{checkbox}"><input id="b" type="{radio}" checked></div>
+            <div style="display:flex;align-items:center;height:40px"><input id="c" type="{checkbox}" style="margin:0"></div>
+            <input id="d" type="{checkbox}"><input id="e" type="{radio}">
+            <div style="font:16px/20px monospace">a<input type="{hidden}">b<i id="g" style="display:inline-block;width:5px"></i></div>
+            <input id="h" type="{submit}" value="xx"><input id="i" type="{password}">"#
+        )
+    };
+    let mut upper = page(&html(["CHECKBOX", "Radio", "HIDDEN", "SUBMIT", "PassWord"]));
+    let mut lower = page(&html(["checkbox", "radio", "hidden", "submit", "password"]));
+    for id in ["#a", "#b", "#c", "#d", "#e", "#g", "#h", "#i"] {
+        let [upper, lower] = [&upper, &lower].map(|harness| {
+            let rect = harness.layout_rect(id);
+            [rect.x, rect.y, rect.width, rect.height]
+        });
+        assert_eq!(upper, lower, "{id}");
+        assert!(id == "#g" || lower[2] * lower[3] > 0.0, "{id} {lower:?}");
+    }
+    for harness in [&mut upper, &mut lower] {
+        let checked = |harness: &Harness| {
+            ["#c", "#b"].map(|id| {
+                let node = harness.node(id);
+                let doc = harness.base();
+                let element = doc.get_node(node).unwrap().element_data().unwrap();
+                element.checkbox_input_checked()
+            })
+        };
+        assert_eq!(checked(harness), [Some(false), Some(true)]);
+        harness.click("#c");
+        assert_eq!(checked(harness), [Some(true), Some(true)]);
+    }
+}
+
+/// An element without a box does not split a run of table parts (CSS 2.1 §17.2.1)
+#[test]
+fn hidden_siblings_of_inline_table_parts() {
+    let style = "<style>b { display: table-cell; width: 20px; height: 20px; padding: 0 }
+        em { display: inline-block; width: 10px; height: 10px } s { display: none }</style>";
+    let boxes = |harness: &Harness| {
+        ["#a", "#b", "#c"].map(|id| {
+            let rect = harness.layout_rect(id);
+            [rect.x, rect.y, rect.width, rect.height]
+        })
+    };
+    let html = |gap: &str| {
+        format!(r#"{style}<span><b id="a"></b>{gap}<b id="b"></b><em id="c"></em></span>"#)
+    };
+    for gap in [
+        "<i hidden></i>",
+        "<s></s> <s></s>",
+        " <!-- x --><s><u>x</u></s> ",
+        r#"<input type="hidden">"#,
+        r#"<input type="HIDDEN">"#,
+        "<br hidden>",
+        "<img hidden>",
+    ] {
+        let harness = page(&html(gap));
+        let wanted = [
+            [0., 0., 20., 20.],
+            [20., 0., 20., 20.],
+            [40., 10., 10., 10.],
+        ];
+        assert_eq!(boxes(&harness), wanted, "{gap}");
+    }
+    // Hidden elements at the end of the run
+    let harness = page(&format!(
+        r#"{style}<span><s></s><b id="a"></b><b id="b"></b><s></s> <s></s><em id="c"></em></span>"#
+    ));
+    assert_eq!(boxes(&harness)[1][0], 20.0);
+
+    let mut harness = page(&html(r#"<i id="i" style="display:none">x</i>"#));
+    for display in [
+        "display:inline",
+        "display:none",
+        "display:table-cell",
+        "display:none",
+    ] {
+        set_style(&mut harness, "#i", display);
+        let fresh = page(&html(&format!(r#"<i id="i" style="{display}">x</i>"#)));
+        assert_eq!(boxes(&harness), boxes(&fresh), "{display}");
     }
 }
 

@@ -448,16 +448,16 @@ impl LayoutPassState<'_> {
             }
             SizingMode::InherentSize | SizingMode::KeywordLimited => {
                 let aspect_ratio = style.aspect_ratio();
-                let style_size = style
-                    .size()
-                    .maybe_resolve(parent_size, resolve_calc_value)
+                let specified_size = style.size().maybe_resolve(parent_size, resolve_calc_value);
+                let style_size = specified_size
                     .maybe_apply_aspect_ratio(aspect_ratio)
                     .maybe_add(box_sizing_adjustment);
                 let style_min_size = style
                     .min_size()
-                    .maybe_resolve(parent_size, resolve_calc_value)
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment);
+                    .maybe_resolve(parent_size, resolve_calc_value);
+                let style_min_size =
+                    taffy::transfer_limit(style_min_size, aspect_ratio, specified_size)
+                        .maybe_add(box_sizing_adjustment);
                 let style_max_size = style
                     .max_size()
                     .maybe_resolve(parent_size, resolve_calc_value)
@@ -827,16 +827,16 @@ impl LayoutPassState<'_> {
             }
             SizingMode::InherentSize | SizingMode::KeywordLimited => {
                 let aspect_ratio = style.aspect_ratio();
-                let style_size = style
-                    .size()
-                    .maybe_resolve(parent_size, resolve_calc_value)
+                let specified_size = style.size().maybe_resolve(parent_size, resolve_calc_value);
+                let style_size = specified_size
                     .maybe_apply_aspect_ratio(aspect_ratio)
                     .maybe_add(box_sizing_adjustment);
                 let style_min_size = style
                     .min_size()
-                    .maybe_resolve(parent_size, resolve_calc_value)
-                    .maybe_apply_aspect_ratio(aspect_ratio)
-                    .maybe_add(box_sizing_adjustment);
+                    .maybe_resolve(parent_size, resolve_calc_value);
+                let style_min_size =
+                    taffy::transfer_limit(style_min_size, aspect_ratio, specified_size)
+                        .maybe_add(box_sizing_adjustment);
                 let style_max_size = style
                     .max_size()
                     .maybe_resolve(parent_size, resolve_calc_value)

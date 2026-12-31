@@ -107,19 +107,18 @@ pub(crate) fn compute_multicol_layout(
     } else {
         Size::ZERO
     };
-    let min_size = style
-        .min_size()
-        .maybe_resolve(parent_size, |val, basis| {
-            tree.resolve_calc_value(val, basis)
-        })
-        .maybe_apply_aspect_ratio(aspect_ratio)
+    let specified_size = style.size().maybe_resolve(parent_size, |val, basis| {
+        tree.resolve_calc_value(val, basis)
+    });
+    let min_size = style.min_size().maybe_resolve(parent_size, |val, basis| {
+        tree.resolve_calc_value(val, basis)
+    });
+    let min_size = taffy::transfer_limit(min_size, aspect_ratio, specified_size)
         .maybe_add(box_sizing_adjustment);
-    let max_size = style
-        .max_size()
-        .maybe_resolve(parent_size, |val, basis| {
-            tree.resolve_calc_value(val, basis)
-        })
-        .maybe_apply_aspect_ratio(aspect_ratio)
+    let max_size = style.max_size().maybe_resolve(parent_size, |val, basis| {
+        tree.resolve_calc_value(val, basis)
+    });
+    let max_size = taffy::transfer_limit(max_size, aspect_ratio, specified_size)
         .maybe_add(box_sizing_adjustment);
     let (min_size, max_size) = taffy::own_limits(
         inputs.sizing_mode,
@@ -129,11 +128,7 @@ pub(crate) fn compute_multicol_layout(
         max_size,
     );
     let style_size = if inputs.sizing_mode == SizingMode::InherentSize {
-        style
-            .size()
-            .maybe_resolve(parent_size, |val, basis| {
-                tree.resolve_calc_value(val, basis)
-            })
+        specified_size
             .maybe_apply_aspect_ratio(aspect_ratio)
             .maybe_add(box_sizing_adjustment)
             .maybe_clamp(min_size, max_size)

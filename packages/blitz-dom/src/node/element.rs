@@ -509,11 +509,7 @@ impl ElementData {
 
         // Mirror the `checked` attribute into the element state so that `:checked`
         // selectors can be matched (and invalidated) from `ElementState`.
-        if data.name.local == local_name!("input")
-            && matches!(
-                data.attr(local_name!("type")),
-                Some("checkbox") | Some("radio")
-            )
+        if matches!(data.input_type(), Some("checkbox" | "radio"))
             && data.has_attr(local_name!("checked"))
         {
             data.element_state.insert(ElementState::CHECKED);
@@ -696,30 +692,47 @@ impl ElementData {
         }
     }
 
-    /// Missing and invalid input types default to Text. Number also supports a placeholder.
+    /// The keyword of an `<input>`'s type, whatever its case in the attribute, or `None` for other
+    /// elements. Missing and invalid types default to Text.
+    pub fn input_type(&self) -> Option<&'static str> {
+        const TYPES: [&str; 22] = [
+            "text",
+            "checkbox",
+            "radio",
+            "hidden",
+            "submit",
+            "button",
+            "password",
+            "email",
+            "number",
+            "search",
+            "tel",
+            "url",
+            "file",
+            "image",
+            "reset",
+            "range",
+            "color",
+            "date",
+            "month",
+            "week",
+            "time",
+            "datetime-local",
+        ];
+        if self.name.local != local_name!("input") {
+            return None;
+        }
+        let kind = self.attr(local_name!("type")).unwrap_or("text");
+        let known = TYPES.into_iter().find(|ty| ty.eq_ignore_ascii_case(kind));
+        Some(known.unwrap_or("text"))
+    }
+
+    /// Whether this is an input with a text editor. Number also supports a placeholder.
     pub(crate) fn is_text_input(&self) -> bool {
-        self.name.local == local_name!("input")
-            && self.attr(local_name!("type")).is_none_or(|kind| {
-                ![
-                    "hidden",
-                    "date",
-                    "month",
-                    "week",
-                    "time",
-                    "datetime-local",
-                    "range",
-                    "color",
-                    "checkbox",
-                    "radio",
-                    "file",
-                    "submit",
-                    "image",
-                    "reset",
-                    "button",
-                ]
-                .iter()
-                .any(|other| kind.eq_ignore_ascii_case(other))
-            })
+        matches!(
+            self.input_type(),
+            Some("text" | "password" | "email" | "number" | "search" | "tel" | "url")
+        )
     }
 
     pub fn text_input_data(&self) -> Option<&TextInputData> {
@@ -799,7 +812,7 @@ impl ElementData {
             self.element_state.set(ElementState::CHECKED, checked);
             return;
         }
-        if checked || self.attr(local_name!("type")) != Some("radio") {
+        if checked || self.input_type() != Some("radio") {
             self.dirty_checkedness = Some(checked);
         }
         self.sync_checkedness(checked);
@@ -830,11 +843,7 @@ impl ElementData {
     }
 
     pub fn flush_is_focussable(&mut self) {
-        if self.name.local == local_name!("input")
-            && self
-                .attr(local_name!("type"))
-                .is_some_and(|ty| ty.eq_ignore_ascii_case("hidden"))
-        {
+        if self.input_type() == Some("hidden") {
             self.is_focussable = false;
             return;
         }
@@ -1015,26 +1024,19 @@ impl ElementData {
     }
 
     pub(crate) fn is_button_input(&self) -> bool {
-        self.name.local == local_name!("input")
-            && self.attr(local_name!("type")).is_some_and(|ty| {
-                ty.eq_ignore_ascii_case("button")
-                    || ty.eq_ignore_ascii_case("submit")
-                    || ty.eq_ignore_ascii_case("reset")
-            })
+        matches!(self.input_type(), Some("button" | "submit" | "reset"))
     }
 
     pub fn is_submit_button(&self) -> bool {
         match self.name.local {
             local_name!("button") => match self.attr(local_name!("type")) {
-                Some(ty) => ty == "submit",
+                Some(ty) => ty.eq_ignore_ascii_case("submit"),
                 None => {
                     !self.has_attr(LocalName::from("command"))
                         && !self.has_attr(LocalName::from("commandfor"))
                 }
             },
-            local_name!("input") => self.attr(local_name!("type")).is_some_and(|ty| {
-                ty.eq_ignore_ascii_case("submit") || ty.eq_ignore_ascii_case("image")
-            }),
+            local_name!("input") => matches!(self.input_type(), Some("submit" | "image")),
             _ => false,
         }
     }

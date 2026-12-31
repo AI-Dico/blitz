@@ -1847,11 +1847,7 @@ impl<'doc> DocumentMutator<'doc> {
         if element.custom_widget_data().is_some() {
             return;
         }
-        let kind = element
-            .attr(local_name!("type"))
-            .unwrap_or("text")
-            .to_ascii_lowercase();
-        let kind = kind.as_str();
+        let kind = element.input_type().unwrap_or("text");
         // Keep the editor (including selection) between types that share it.
         let uses_editor = element.is_text_input();
         let checkable = matches!(kind, "checkbox" | "radio");
@@ -1927,7 +1923,7 @@ impl<'doc> DocumentMutator<'doc> {
         if element.custom_widget_data().is_some() {
             return;
         }
-        let kind = element.attr(local_name!("type"));
+        let kind = element.input_type();
         if !matches!(kind, Some("checkbox" | "radio")) {
             return;
         }
@@ -1966,7 +1962,7 @@ impl<'doc> DocumentMutator<'doc> {
                 continue;
             }
             if !node.flags.is_in_document()
-                || el.attr(local_name!("type")) != Some("radio")
+                || el.input_type() != Some("radio")
                 || self.doc.form_owner(other) != owner
             {
                 collision = true;
@@ -1999,13 +1995,12 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
 
-        let tagname = data.name.local.as_ref();
-        let type_attr = data.attr(local_name!("type"));
+        let kind = data.input_type();
         let value = data.attr(local_name!("value"));
 
         // Checkbox state must exist even if the input never gets a box (e.g. `display: none`
         // inside a `<label>`), so that it can be toggled and matched by `:checked`.
-        if let ("input", Some("checkbox" | "radio")) = (tagname, type_attr) {
+        if matches!(kind, Some("checkbox" | "radio")) {
             // Joining a group leaves the other radios to the caller, as parsing does.
             let checked = data.input_checked();
             if node.flags.is_in_document() {
@@ -2035,7 +2030,7 @@ impl<'doc> DocumentMutator<'doc> {
             return;
         }
         #[cfg(feature = "file-input")]
-        if let ("input", Some("file")) = (tagname, type_attr) {
+        if kind == Some("file") {
             if data.input_children.len() == 2
                 && data
                     .input_children
