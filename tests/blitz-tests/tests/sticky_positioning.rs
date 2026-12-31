@@ -174,8 +174,12 @@ fn inline_sticky_moves_geometry_paint_hits_and_selection_together() {
     let t = h.node("#t");
     let nested = h.node("#n");
     let p = h.node("#p");
+    // Its border box is as tall as the font, so it may not start at the top of the line
+    let top = h.base().get_client_bounding_rect(t).unwrap().y as f32;
+    scroll(&mut h, "#s", 50.0);
     let before = h.base().node_client_rects(t);
     assert!(!before.is_empty() && before[0].width > 40.0);
+    assert_eq!(before[0].y, 0.0);
     let hit_before = h.base().find_text_position(2.0, 12.0).unwrap();
     h.base_mut().set_text_selection(p, 0, p, 6);
     let before_paint = render_to_buffer::<VelloCpuImageRenderer, _>(
@@ -194,8 +198,8 @@ fn inline_sticky_moves_geometry_paint_hits_and_selection_together() {
     }
     assert_eq!(h.hit_node(2.0, 12.0), t);
     assert_eq!(h.base().find_text_position(2.0, 12.0).unwrap(), hit_before);
-    assert_eq!(shift(&h, "#n"), 100.0);
-    assert_eq!(shift(&h, "#box"), 100.0);
+    assert_eq!(shift(&h, "#n"), 100.0 - top);
+    assert_eq!(shift(&h, "#box"), 100.0 - top);
     let nested_rect = h.base().get_client_bounding_rect(nested).unwrap();
     assert!(nested_rect.y >= 0.0 && nested_rect.y < 24.0);
     let after_paint = render_to_buffer::<VelloCpuImageRenderer, _>(
@@ -225,10 +229,13 @@ fn nested_inline_stickies_use_fragment_origins_and_ancestor_offsets() {
     let mut h = Harness::from_html(
         "<body style='margin:0'><div id=s style='height:100px;overflow:auto'><div style='height:1000px;font-size:20px;line-height:24px'><span id=outer style='position:sticky;top:0'>outer <span id=inner style='position:sticky;top:10px'>inner</span></span> sibling</div></div></body>",
     );
-    scroll(&mut h, "#s", 100.0);
     let inner = h.node("#inner");
-    assert_eq!(shift(&h, "#outer"), 100.0);
-    assert_eq!(shift(&h, "#inner"), 110.0);
+    // The border box is as tall as the font, so it may not start at the top of the line
+    let outer = h.node("#outer");
+    let top = h.base().get_client_bounding_rect(outer).unwrap().y as f32;
+    scroll(&mut h, "#s", 100.0);
+    assert_eq!(shift(&h, "#outer"), 100.0 - top);
+    assert_eq!(shift(&h, "#inner"), 110.0 - top);
     assert_eq!(h.base().get_client_bounding_rect(inner).unwrap().y, 10.0);
 }
 

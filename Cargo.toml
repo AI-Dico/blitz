@@ -117,6 +117,7 @@ taffy = { version = "0.17", git = "https://github.com/AI-Dico/taffy", rev = "c19
 # The font value types shared by the text backends, from Parley's release
 parlance = { version = "0.1.2", default-features = false, features = ["std"] }
 parley = { version = "0.14", default-features = false, features = ["std"] }
+parley_engine = { version = "0.14", default-features = false, features = ["std"] }
 skrifa = { version = "0.50", default-features = false, features = [
     "std",
 ] } # Should match parley and vello versions

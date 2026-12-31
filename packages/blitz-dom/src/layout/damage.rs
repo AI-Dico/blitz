@@ -57,13 +57,6 @@ impl BaseDocument {
     /// without revisiting their DOM children. Damage inside an anonymous box
     /// also invalidates its cache by walking `layout_parent` upward.
     pub(crate) fn propagate_damage_flags(&mut self, node_id: NodeId) -> RestyleDamage {
-        match self.quirks_mode() {
-            crate::QuirksMode::NoQuirks => self.propagate_damage::<false>(node_id),
-            _ => self.propagate_damage::<true>(node_id),
-        }
-    }
-
-    fn propagate_damage<const QUIRKS: bool>(&mut self, node_id: NodeId) -> RestyleDamage {
         // Skip subtrees which contain no damage. Anonymous nodes are never
         // skipped themselves because damage marking walks the DOM parent
         // chain, which bypasses anonymous boxes: a damaged node's flagged
@@ -100,13 +93,13 @@ impl BaseDocument {
         let mut damage_from_children = RestyleDamage::empty();
         let children = std::mem::take(&mut self.nodes[node_id].children);
         for child in children.iter() {
-            damage_from_children |= self.propagate_damage::<QUIRKS>(*child);
+            damage_from_children |= self.propagate_damage_flags(*child);
         }
         if let Some(before_id) = self.nodes[node_id].before() {
-            damage_from_children |= self.propagate_damage::<QUIRKS>(before_id);
+            damage_from_children |= self.propagate_damage_flags(before_id);
         }
         if let Some(after_id) = self.nodes[node_id].after() {
-            damage_from_children |= self.propagate_damage::<QUIRKS>(after_id);
+            damage_from_children |= self.propagate_damage_flags(after_id);
         }
 
         // A child's `order` changed: this container re-collects (and so re-sorts)
@@ -126,12 +119,11 @@ impl BaseDocument {
         // Put children back
         self.nodes[node_id].children = children;
 
-        // §3.3 bakes a span's edges into the runs. Recollect on its own
-        // relayout, not when an unrelated descendant changes size or order.
-        if QUIRKS
-            && own_damage.intersects(ONLY_RELAYOUT)
+        // The text of an inline root holds the edges of its spans that have a width. Recollect
+        // on a span's own relayout, not when an unrelated descendant changes size or order.
+        if own_damage.intersects(ONLY_RELAYOUT)
             && !damage.contains(CONSTRUCT_BOX)
-            && self.nodes[node_id].is_non_atomic_inline()
+            && (self.nodes[node_id].is_non_atomic_inline() || self.nodes[node_id].is_split_inline())
         {
             damage.insert(CONSTRUCT_BOX);
         }
@@ -160,9 +152,26 @@ impl BaseDocument {
             damage.insert(CONSTRUCT_BOX);
         }
 
-        // Reconstruction replaces the anonymous boxes with freshly styled ones.
-        if !own_damage.is_empty() && !damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC) {
-            let anonymous_damage = self.refresh_anonymous_block_styles(node_id);
+        // Reconstruction replaces the anonymous boxes with freshly styled ones. Those in an inline
+        // box that is split inherit from the block around it too.
+        let is_reconstructed = damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC);
+        if !own_damage.is_empty() && is_reconstructed {
+            let children = self.nodes[node_id].layout_children.take();
+            for &child in children.iter().flatten() {
+                if let Some(child) = self.nodes.get_mut(child).filter(|it| it.is_split_inline()) {
+                    child.insert_damage(ALL_DAMAGE);
+                    child.invalidate_layout_cache();
+                }
+            }
+            self.nodes[node_id].layout_children.replace(children);
+        }
+        if !own_damage.is_empty() && !is_reconstructed {
+            let mut anonymous_damage = self.refresh_anonymous_block_styles(node_id);
+            let children = self.nodes[node_id].layout_children.take();
+            for &child in children.iter().flatten() {
+                anonymous_damage |= self.refresh_split_inline(child);
+            }
+            self.nodes[node_id].layout_children.replace(children);
             damage |= anonymous_damage;
             damage_for_parent |= anonymous_damage;
         }
@@ -226,6 +235,24 @@ impl BaseDocument {
         damage_for_parent
     }
 
+    /// Refresh the anonymous blocks in an inline box that is split, and in those in it.
+    fn refresh_split_inline(&mut self, node_id: NodeId) -> RestyleDamage {
+        if !(self.nodes.get(node_id)).is_some_and(|node| node.is_split_inline()) {
+            return RestyleDamage::empty();
+        }
+        let mut damage = self.refresh_anonymous_block_styles(node_id);
+        let children = self.nodes[node_id].layout_children.take();
+        for &child in children.iter().flatten() {
+            damage |= self.refresh_split_inline(child);
+        }
+        let node = &mut self.nodes[node_id];
+        node.layout_children.replace(children);
+        if damage.intersects(ONLY_RELAYOUT | CONSTRUCT_BOX) {
+            node.invalidate_layout_cache();
+        }
+        damage
+    }
+
     /// Refresh owned anonymous boxes without revisiting their DOM children.
     fn refresh_anonymous_block_styles(&mut self, node_id: NodeId) -> RestyleDamage {
         // Skip owners with no anonymous boxes to refresh.
@@ -245,7 +272,8 @@ impl BaseDocument {
             PseudoElement::ServoAnonymousBox
         };
         let style = {
-            let Some(parent_style) = self.nodes[node_id].primary_styles() else {
+            let container = self.nodes[node_id].unsplit_container();
+            let Some(parent_style) = container.primary_styles() else {
                 return RestyleDamage::empty();
             };
             let read_guard = self.guard.read();

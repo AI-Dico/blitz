@@ -7,7 +7,7 @@ use style::values::specified::box_::DisplayInside;
 use style::values::specified::text::TextOverflowSide;
 use stylo_taffy::CopyStyleGetters as _;
 
-use super::{TextBrush, stylo_to_parley};
+use super::{InlineEdge, TextBrush, TextLayout, stylo_to_parley};
 use crate::{BaseDocument, Node};
 
 impl Node {
@@ -18,7 +18,7 @@ impl Node {
             && parent.before() != Some(self.id)
             && parent.after() != Some(self.id)
         {
-            return parent;
+            return parent.unsplit_container();
         }
         self
     }
@@ -30,10 +30,11 @@ impl BaseDocument {
     pub(crate) fn compute_text_overflow(
         &mut self,
         node_id: NodeId,
-        layout: &parley::Layout<TextBrush>,
+        text_layout: &TextLayout,
         width: f32,
         scale: f32,
     ) -> Option<Box<TextOverflowLayout<TextBrush>>> {
+        let layout = &text_layout.layout;
         // The property applies to the block container. For the anonymous block that wraps inline
         // content next to block siblings that is the parent. The anonymous wrappers around the
         // text of flex and grid containers do not qualify.
@@ -123,6 +124,11 @@ impl BaseDocument {
             is_rtl: layout.is_rtl(),
             marker,
             lines,
+            edges: layout
+                .inline_boxes()
+                .filter(|inline_box| InlineEdge::index(inline_box.id).is_some())
+                .map(|inline_box| inline_box.index)
+                .collect(),
         }))
     }
 }

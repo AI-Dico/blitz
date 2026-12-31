@@ -53,6 +53,11 @@ pub struct TextOverflowLayout<B: Brush> {
     pub marker: Layout<B>,
     /// Overflowing lines from [`overflowing_lines`], sorted by line index.
     pub lines: Vec<TruncatedLine>,
+    /// The byte offsets of the edges of spans (see [`InlineBuilder::push_start_edge`]) in the
+    /// text of the content layout, sorted. They are no atoms.
+    ///
+    /// [`InlineBuilder::push_start_edge`]: crate::InlineBuilder::push_start_edge
+    pub edges: Vec<usize>,
 }
 
 impl<B: Brush> TextOverflowLayout<B> {
@@ -179,7 +184,7 @@ impl<B: Brush> TextOverflowLayout<B> {
         let mut fitting = None;
         if overflow.is_rtl {
             let limit = start + advance;
-            for_each_atom_in_view(layout, line, start, end, |left, _| {
+            for_each_atom_in_view(layout, line, &self.edges, start, end, |left, _| {
                 first = Some(first.map_or(left, |x: f32| x.max(left)));
                 if left >= limit - EPSILON {
                     fitting = Some(fitting.map_or(left, |x: f32| x.min(left)));
@@ -187,7 +192,7 @@ impl<B: Brush> TextOverflowLayout<B> {
             });
         } else {
             let limit = end - advance;
-            for_each_atom_in_view(layout, line, start, end, |_, right| {
+            for_each_atom_in_view(layout, line, &self.edges, start, end, |_, right| {
                 first = Some(first.map_or(right, |x: f32| x.min(right)));
                 if right <= limit + EPSILON {
                     fitting = Some(fitting.map_or(right, |x: f32| x.max(right)));
@@ -210,6 +215,7 @@ impl<B: Brush> TextOverflowLayout<B> {
 fn for_each_atom_in_view<'a, B: Brush>(
     layout: &'a Layout<B>,
     line: &Line<'a, B>,
+    edges: &[usize],
     view_start: f32,
     view_end: f32,
     mut visit: impl FnMut(f32, f32),
@@ -223,8 +229,9 @@ fn for_each_atom_in_view<'a, B: Brush>(
         }
         let run_end = run_start + run.advance();
         if run_end > view_start {
-            let mut visit = |left, right| {
-                if right > view_start && left < view_end && right > left {
+            let mut visit = |at, left, right| {
+                let is_in_view = right > view_start && left < view_end && right > left;
+                if is_in_view && edges.binary_search(&at).is_err() {
                     visit(left, right);
                 }
             };
@@ -236,8 +243,8 @@ fn for_each_atom_in_view<'a, B: Brush>(
                     !run.is_rtl(),
                     run_start,
                     1.0,
-                    |left, right| {
-                        visit(left, right);
+                    |at, left, right| {
+                        visit(at, left, right);
                         right < view_end
                     },
                 );
@@ -252,10 +259,10 @@ fn walk_run_from_end<'a, B: Brush>(
     run: &Run<'a, B>,
     run_end: f32,
     view_start: f32,
-    visit: &mut impl FnMut(f32, f32),
+    visit: &mut impl FnMut(usize, f32, f32),
 ) -> bool {
-    let visit = |left, right| {
-        visit(left, right);
+    let visit = |at, left, right| {
+        visit(at, left, right);
         left > view_start
     };
     if run.is_rtl() {
@@ -288,7 +295,7 @@ fn walk_clusters<'a, B: Brush + 'a>(
     logical: bool,
     origin: f32,
     step: f32,
-    mut visit: impl FnMut(f32, f32) -> bool,
+    mut visit: impl FnMut(usize, f32, f32) -> bool,
 ) {
     let mut x = origin;
     let mut atom_edge = origin;
@@ -301,7 +308,8 @@ fn walk_clusters<'a, B: Brush + 'a>(
             None => false,
         };
         if !splits_ligature {
-            if !visit(atom_edge.min(x), atom_edge.max(x)) {
+            let at = cluster.text_range().start;
+            if !visit(at, atom_edge.min(x), atom_edge.max(x)) {
                 return;
             }
             atom_edge = x;

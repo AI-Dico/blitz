@@ -1,6 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{FloatedBox, FontContext, InlineBox, LayoutContext, WhiteSpaceCollapse};
+use smallvec::SmallVec;
 use style::dom::TDocument as _;
 use style::{
     computed_values::position::T as PositionProperty,
@@ -16,8 +17,8 @@ use crate::{
     NodeData,
     layout::list::BULLET_FONT_FAMILY,
     node::{
-        InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition, Marker,
-        TextBrush, TextLayout,
+        InlineEdge, InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition,
+        Marker, TextBrush, TextLayout,
     },
     text::parley::stylo_to_parley,
 };
@@ -34,13 +35,114 @@ const NO_STRUT: parley::LineHeight = parley::LineHeight::Absolute(f32::NAN);
 
 struct InlineBoxes<'a> {
     items: &'a mut Vec<InlineLayoutBox>,
+    edges: &'a mut Vec<InlineEdge>,
     width: Option<f32>,
     needs_width: bool,
     image_quirk: bool,
 }
 
+/// Whether the margin, border or padding of an inline box at its start and at its end may have a
+/// width. It depends on the style only, as the text is laid out before percentages are resolved.
+pub(crate) fn edges_with_width(node: &crate::Node) -> [bool; 2] {
+    let style = node.inline_box_style();
+    let (margin, border, padding) = (style.margin(), style.border(), style.padding());
+    let has_width =
+        |raw: taffy::CompactLength| raw.is_plain_calc() || (!raw.is_auto() && raw.value() != 0.);
+    let left = [
+        margin.left.into_raw(),
+        border.left.into_raw(),
+        padding.left.into_raw(),
+    ];
+    let right = [
+        margin.right.into_raw(),
+        border.right.into_raw(),
+        padding.right.into_raw(),
+    ];
+    let [left, right] = [left, right].map(|side| side.into_iter().any(has_width));
+    if style.direction().is_rtl() {
+        [right, left]
+    } else {
+        [left, right]
+    }
+}
+
+/// The edges that an inline box needs in the text. Beside content of the other direction a start edge can
+/// be where the end side is, and the other way round. So a box with only one of them needs both then.
+fn edges_in_text(nodes: &crate::NodeTree, node: &crate::Node) -> [bool; 2] {
+    let edges = edges_with_width(node);
+    if edges[0] == edges[1] {
+        return edges;
+    }
+    let is_end = edges[1];
+    let is_rtl = node.inline_box_style().direction().is_rtl();
+    if letter_direction(nodes, node, is_end).is_some_and(|letter| letter != is_rtl) {
+        [true; 2]
+    } else {
+        edges
+    }
+}
+
+/// Whether the first or last letter in `node` is a right-to-left one.
+fn letter_direction(nodes: &crate::NodeTree, node: &crate::Node, last: bool) -> Option<bool> {
+    let is_rtl = |c: char| {
+        matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
+            | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
+    };
+    if let NodeData::Text(text) = &node.data {
+        let mut letters = text.content.chars().filter(|c| c.is_alphabetic());
+        return if last {
+            letters.next_back()
+        } else {
+            letters.next()
+        }
+        .map(is_rtl);
+    }
+    let children = (node.before().into_iter())
+        .chain(node.children.iter().copied())
+        .chain(node.after());
+    let mut directions = children.map(|id| letter_direction(nodes, &nodes[id], last));
+    if last {
+        let directions: SmallVec<[_; 4]> = directions.collect();
+        directions.into_iter().rev().flatten().next()
+    } else {
+        directions.find_map(|it| it)
+    }
+}
+
+fn push_edge(builder: &mut Builder, boxes: &mut InlineBoxes, node: &crate::Node, is_end: bool) {
+    // Its width is set when it is laid out. The line has the height of the box that it is an edge
+    // of, but the edge adds nothing to that, not even the point on the baseline that a box
+    // without a height would (see `NO_STRUT`).
+    let inline_box = InlineBox {
+        id: InlineEdge::box_id(boxes.edges.len()),
+        index: 0,
+        width: 0.0,
+        height: 0.0,
+        baseline: Some(f32::NAN),
+        vertical_align: Default::default(),
+    };
+    boxes.edges.push(InlineEdge {
+        node_id: node.id,
+        is_end,
+        text_index: 0,
+        is_left: !is_end,
+    });
+    if is_end {
+        // The line may go on further than its room when it gets to such a margin. The direction of the
+        // content can put either side here.
+        let margin = node.inline_box_style().margin();
+        let may_be_negative = [margin.left, margin.right].into_iter().any(|margin| {
+            let margin = margin.into_raw();
+            margin.is_plain_calc() || (!margin.is_auto() && margin.value() < 0.)
+        });
+        builder.push_end_edge(inline_box, may_be_negative);
+    } else {
+        builder.push_start_edge(inline_box);
+    }
+}
+
 fn has_inline_edges(node: &crate::Node, boxes: &mut InlineBoxes) -> bool {
-    let style = node.layout_style();
+    let style = node.inline_box_style();
     let border = style
         .border()
         .resolve_or_zero(None, crate::layout::resolve_calc_value);
@@ -207,8 +309,10 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
     // The marker is a separate box, so words in the content don't continue from it.
     builder.push_word_boundary();
     text_layout.boxes.clear();
+    text_layout.edges.clear();
     let mut boxes = InlineBoxes {
         items: &mut text_layout.boxes,
+        edges: &mut text_layout.edges,
         width,
         needs_width: false,
         image_quirk: QUIRKS && mode == crate::QuirksMode::Quirks && {
@@ -223,14 +327,22 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         .element_data()
         .and_then(|el| el.first_letter_layout.as_ref())
         .and_then(|l| l.target.as_ref());
-    build_inline_children::<QUIRKS>(
-        &mut builder,
-        &mut boxes,
-        nodes,
-        root_node,
-        inline_context_root_node_id,
-        letter,
-    );
+    // The content of an inline box that is split is in anonymous blocks, but still in the box
+    let split_inlines = root_node.split_inlines();
+    for &(id, [starts, _]) in split_inlines.iter().rev() {
+        let node = &nodes[id];
+        let has_edge = starts && edges_with_width(node)[0];
+        push_box::<QUIRKS>(&mut builder, &mut boxes, nodes, node, has_edge, letter);
+    }
+    let span = (split_inlines.first()).map_or(inline_context_root_node_id, |&(id, _)| id);
+    build_inline_children::<QUIRKS>(&mut builder, &mut boxes, nodes, root_node, span, letter);
+    for &(id, [_, ends]) in &split_inlines {
+        let node = &nodes[id];
+        if ends && edges_with_width(node)[1] {
+            push_edge(&mut builder, &mut boxes, node, true);
+        }
+        builder.pop_span();
+    }
 
     if QUIRKS {
         text_layout.span_cb_flags.set(
@@ -245,6 +357,10 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
     let (text, offset_map) = builder.build_into(&mut text_layout.layout);
     text_layout.text = text;
     text_layout.offset_map = offset_map;
+    let edges = inline_scratch.edges();
+    for (edge, (text_index, is_left)) in text_layout.edges.iter_mut().zip(edges) {
+        (edge.text_index, edge.is_left) = (text_index, is_left);
+    }
     return;
 
     fn build_inline_children<const QUIRKS: bool>(
@@ -264,6 +380,48 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         }
         if let Some(after_id) = node.after() {
             build_inline_layout_recursive::<QUIRKS>(builder, boxes, nodes, after_id, span, letter);
+        }
+    }
+
+    /// Opens the span of a non-atomic inline box, with its start edge.
+    fn push_box<const QUIRKS: bool>(
+        builder: &mut Builder,
+        boxes: &mut InlineBoxes,
+        nodes: &crate::NodeTree,
+        node: &crate::Node,
+        has_start_edge: bool,
+        letter: Letter,
+    ) {
+        let style = node.primary_styles();
+        let style = style.as_ref();
+        let edges = QUIRKS && style.is_some() && has_inline_edges(node, boxes);
+        let text_transform = style
+            .map(|s| stylo_to_parley::case_transform(s))
+            .unwrap_or(CaseTransform::NONE);
+        let mut style = style
+            .map(|s| stylo_to_parley::style(node.id, s))
+            .unwrap_or_else(|| parley::TextStyle {
+                white_space_collapse: WhiteSpaceCollapse::Collapse,
+                ..Default::default()
+            });
+        let height = style.line_height;
+        let separate = QUIRKS && !edges && needs_box_style(node, nodes, &style, letter);
+        if separate {
+            // Top/bottom start independent subtrees. Parley's
+            // Extents::or_zero also handles empty subtrees.
+            style.line_height =
+                if style.vertical_align.alignment == parley::AlignmentBaseline::Baseline {
+                    NO_STRUT
+                } else {
+                    parley::LineHeight::Absolute(0.)
+                };
+        }
+        builder.push_span(style, text_transform);
+        if separate {
+            builder.set_text_line_height(height);
+        }
+        if has_start_edge {
+            push_edge(builder, boxes, node, false);
         }
     }
 
@@ -308,10 +466,6 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         let style = node.primary_styles();
         let style = style.as_ref();
 
-        let text_transform = style
-            .map(|s| stylo_to_parley::case_transform(s))
-            .unwrap_or(CaseTransform::NONE);
-
         match &node.data {
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                 // if the input type is hidden, hide it
@@ -331,7 +485,11 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                     (DisplayOutside::Inline, DisplayInside::Flow)
                         if !node.is_inline_box_element() =>
                     {
-                        let edges = QUIRKS && style.is_some() && has_inline_edges(node, boxes);
+                        let edge_widths = if style.is_some() {
+                            edges_in_text(nodes, node)
+                        } else {
+                            [false; 2]
+                        };
                         if *tag_name == local_name!("br") {
                             let in_contents = push_contents_style(builder, nodes, node, span);
                             // TODO: update span id for br spans
@@ -347,47 +505,18 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                             // Keep the source boundary for §3.8, without inserting
                             // anything into the text used for real line breaking.
                             builder.push_text(node_id.as_u64(), "");
-                        } else if edges
+                        } else if edge_widths != [false; 2]
                             || node.before().is_some()
                             || !node.children.is_empty()
                             || node.after().is_some()
                         {
-                            let mut style = style
-                                .map(|s| stylo_to_parley::style(node.id, s))
-                                .unwrap_or_else(|| parley::TextStyle {
-                                    white_space_collapse: WhiteSpaceCollapse::Collapse,
-                                    ..Default::default()
-                                });
-                            let height = style.line_height;
-                            let separate =
-                                QUIRKS && !edges && needs_box_style(node, nodes, &style, letter);
-                            if separate {
-                                // Top/bottom start independent subtrees. Parley's
-                                // Extents::or_zero also handles empty subtrees.
-                                style.line_height = if style.vertical_align.alignment
-                                    == parley::AlignmentBaseline::Baseline
-                                {
-                                    NO_STRUT
-                                } else {
-                                    parley::LineHeight::Absolute(0.)
-                                };
-                            }
-                            builder.push_span(style, text_transform);
-                            if separate {
-                                builder.set_text_line_height(height);
-                            }
-                            let start = builder.text().len();
+                            let [has_start, _] = edge_widths;
+                            push_box::<QUIRKS>(builder, boxes, nodes, node, has_start, letter);
                             build_inline_children::<QUIRKS>(
                                 builder, boxes, nodes, node, node_id, letter,
                             );
-                            if edges && start == builder.text().len() {
-                                // The fragment has no advance or source text. Treat it
-                                // as a box, not copied text, in selection and innerText.
-                                boxes.items.push(InlineLayoutBox {
-                                    node_id,
-                                    text_index: builder.push_empty_inline_box(),
-                                    kind: InlineLayoutBoxKind::Inline,
-                                });
+                            if edge_widths[1] {
+                                push_edge(builder, boxes, node, true);
                             }
                             builder.pop_span();
                         }

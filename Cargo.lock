@@ -6319,6 +6319,7 @@ dependencies = [
  "icu_properties",
  "icu_segmenter",
  "parley",
+ "parley_engine",
  "writeable",
 ]
 

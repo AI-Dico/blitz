@@ -648,7 +648,7 @@ fn decoration_does_not_bridge_table() {
     // Two decorated runs on either side must not form one continuous line.
     for mode in [NoQuirks, Quirks] {
         let mut doc = load(
-            "<style>body{text-decoration:underline solid red 3px}table,tbody,tr,td{display:inline}</style>one<table><tr><td>middle</td></tr></table>two",
+            "<style>body{text-decoration:underline solid red 3px}table,tbody,tr,td{display:inline}td{padding:0}</style>one<table><tr><td>middle</td></tr></table>two",
             mode,
         );
         let pixels = anyrender::render_to_buffer::<anyrender_vello_cpu::VelloCpuImageRenderer, _>(
@@ -1400,19 +1400,22 @@ fn decorated_empty_box_selection() {
         let node = doc.get_node(root).unwrap();
         let data = inline_data(&doc, "main");
         let end = data.text.len();
+        // The space goes before the box, which takes up some characters of its own
+        assert_eq!(data.text.trim_matches('\u{fffc}'), data.text);
+        assert_eq!(data.text.replace('\u{fffc}', ""), "a b");
         let source = |i: usize| node.children[i].as_u64();
-        assert_eq!(data.offset_map.layout_offset(source(0), 1), Some(end - 2));
-        assert_eq!(data.offset_map.layout_offset(source(0), 2), Some(end - 1));
+        assert_eq!(data.offset_map.layout_offset(source(0), 1), Some(1));
+        assert_eq!(data.offset_map.layout_offset(source(0), 2), Some(2));
         assert_eq!(data.offset_map.layout_range(source(1)), None);
         assert_eq!(data.offset_map.layout_offset(source(2), 1), Some(end - 1));
         assert_eq!(
             data.offset_map
-                .source_position(end - 2, blitz_dom::node::Affinity::Downstream),
+                .source_position(1, blitz_dom::node::Affinity::Downstream),
             Some((source(0), 1))
         );
         assert_eq!(
             data.offset_map
-                .source_position(end - 1, blitz_dom::node::Affinity::Upstream),
+                .source_position(2, blitz_dom::node::Affinity::Upstream),
             Some((source(0), 2))
         );
         let pos = node.absolute_position(0., 0.);

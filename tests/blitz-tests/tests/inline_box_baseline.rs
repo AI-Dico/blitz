@@ -75,3 +75,41 @@ fn trailing_br_does_not_move_last_baseline() {
     assert_eq!(a_height, 20.0);
     assert_eq!(a_y, b_y);
 }
+
+#[test]
+fn scroll_container_in_an_inline_block_has_its_margin_edge_as_baseline() {
+    // The bottom of `#b`, as in Chrome
+    for (style, baseline) in [
+        ("overflow: hidden", 30.0),
+        ("overflow: hidden; margin-bottom: 12px", 42.0),
+        ("overflow: auto; display: flow-root", 30.0),
+        ("overflow: hidden; contain: layout", 30.0),
+        ("overflow: hidden; position: relative; top: 3px", 30.0),
+        ("overflow: hidden; margin-bottom: -4px", 26.0),
+    ] {
+        for after in ["", "<div style='height: 7px'></div>"] {
+            let doc = layout_doc(&format!(
+                r#"<style>body {{ margin: 0; line-height: 20px; font-size: 10px; }} span {{ display: inline-block; }}</style>
+                <span style="padding-bottom: 20px"><div style="height: 30px; {style}">x</div>{after}</span
+                ><span id="b" style="width: 5px; height: 5px"></span>"#
+            ));
+            let (y, height) = rect(&doc, "#b");
+            assert_eq!(y + height, baseline, "{style} {after}");
+        }
+    }
+}
+
+#[test]
+fn button_that_clips_has_the_baseline_of_its_text() {
+    let bottom = |overflow: &str| {
+        let doc = layout_doc(&format!(
+            r#"<style>body {{ margin: 0; line-height: 20px; font-size: 10px; }} span {{ display: inline-block; }}</style>
+            <span style="padding-bottom: 20px"><button style="display: block; overflow: {overflow}; height: 30px; padding: 0;
+            border: 0">x</button></span><span id="b" style="width: 5px; height: 5px"></span>"#
+        ));
+        let (y, height) = rect(&doc, "#b");
+        y + height
+    };
+    assert!(bottom("hidden") < 25.0);
+    assert_eq!(bottom("hidden"), bottom("visible"));
+}

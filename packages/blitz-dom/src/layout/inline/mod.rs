@@ -1,4 +1,7 @@
 mod build;
+mod fragments;
 mod layout;
 
-pub(crate) use build::build_inline_layout_into;
+pub(crate) use build::{build_inline_layout_into, edges_with_width};
+pub use fragments::{InlineBoxEdges, InlineFragment};
+pub(crate) use fragments::{inline_fragments, padded_fragments};

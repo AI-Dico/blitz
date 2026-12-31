@@ -4804,6 +4804,12 @@ mod inline_with_only_block_children_tests {
     use crate::qual_name;
     use blitz_traits::shell::ColorScheme;
 
+    /// Whether the node is an inline box that is split, without any inline content before or after
+    /// the blocks (which would be in anonymous blocks).
+    fn has_only_block_children(node: &crate::Node) -> bool {
+        node.is_split_inline() && node.anonymous_blocks.is_empty()
+    }
+
     #[test]
     fn inline_with_only_block_children_is_detected() {
         let mut doc = BaseDocument::new(DocumentConfig {
@@ -4880,17 +4886,25 @@ mod inline_with_only_block_children_tests {
         drop(mutator);
 
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[inline_with_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_whitespace_and_block].is_inline_with_only_block_children());
-        assert!(!doc.nodes[inline_with_text_and_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_nested_block].is_inline_with_only_block_children());
-        assert!(doc.nodes[inline_with_comment_and_block].is_inline_with_only_block_children());
-        assert!(
-            !doc.nodes[inline_with_contents_text_and_block].is_inline_with_only_block_children()
-        );
-        assert!(!doc.nodes[inline_with_text].is_inline_with_only_block_children());
-        assert!(!doc.nodes[empty_inline].is_inline_with_only_block_children());
-        assert!(!doc.nodes[block_with_block].is_inline_with_only_block_children());
+        assert!(has_only_block_children(&doc.nodes[inline_with_block]));
+        assert!(has_only_block_children(
+            &doc.nodes[inline_with_whitespace_and_block]
+        ));
+        assert!(!has_only_block_children(
+            &doc.nodes[inline_with_text_and_block]
+        ));
+        assert!(has_only_block_children(
+            &doc.nodes[inline_with_nested_block]
+        ));
+        assert!(has_only_block_children(
+            &doc.nodes[inline_with_comment_and_block]
+        ));
+        assert!(!has_only_block_children(
+            &doc.nodes[inline_with_contents_text_and_block]
+        ));
+        assert!(!has_only_block_children(&doc.nodes[inline_with_text]));
+        assert!(!has_only_block_children(&doc.nodes[empty_inline]));
+        assert!(!has_only_block_children(&doc.nodes[block_with_block]));
     }
 
     #[test]
@@ -4916,20 +4930,20 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!has_only_block_children(&doc.nodes[span]));
 
         let mut mutator = doc.mutate();
         mutator.remove_and_drop_node(text);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
+        assert!(has_only_block_children(&doc.nodes[span]));
 
         let mut mutator = doc.mutate();
         let inline_child = mutator.create_element(qual_name!("span"), vec![]);
         mutator.append_children(span, &[inline_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!has_only_block_children(&doc.nodes[span]));
     }
 
     #[test]
@@ -4955,13 +4969,13 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
+        assert!(has_only_block_children(&doc.nodes[span]));
 
         let mut mutator = doc.mutate();
         mutator.append_text_to_node(whitespace, "x").unwrap();
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!has_only_block_children(&doc.nodes[span]));
     }
 
     #[test]
@@ -4989,14 +5003,14 @@ mod inline_with_only_block_children_tests {
         mutator.append_children(span, &[block_child]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(doc.nodes[span].is_inline_with_only_block_children());
+        assert!(has_only_block_children(&doc.nodes[span]));
 
         let mut mutator = doc.mutate();
         let text = mutator.create_text_node("text");
         mutator.append_children(contents, &[text]);
         drop(mutator);
         doc.resolve_at_frame_time();
-        assert!(!doc.nodes[span].is_inline_with_only_block_children());
+        assert!(!has_only_block_children(&doc.nodes[span]));
     }
 }
 

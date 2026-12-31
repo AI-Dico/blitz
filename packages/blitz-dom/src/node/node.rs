@@ -1,6 +1,7 @@
 use super::SpecialElementData;
 use crate::Document;
 use crate::layout::damage::ALL_DAMAGE;
+use crate::layout::inline::{InlineFragment, padded_fragments};
 use crate::layout::paint_tree::{HoistedPaintChild, StackingContext};
 use crate::stylo::BlitzNode;
 use bitflags::bitflags;
@@ -14,6 +15,7 @@ use kurbo::{Affine, Rect as KurboRect};
 use markup5ever::{LocalName, local_name};
 use parley::{BreakReason, Cluster, ClusterSide, PositionedLayoutItem};
 use selectors::matching::ElementSelectorFlags;
+use smallvec::SmallVec;
 use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::ops::Deref;
@@ -61,8 +63,9 @@ bitflags! {
         const IS_TABLE_ROOT = 0b00000010;
         /// Whether the node is "in the document" (~= has a parent and isn't a template node)
         const IS_IN_DOCUMENT = 0b00000100;
-        /// Whether the node is an inline box whose in-flow content is block-level only
-        const IS_INLINE_WITH_ONLY_BLOCK_CHILDREN = 0b00100000;
+        /// Whether the node is an inline box that block-level boxes in it split (CSS 2.1 §9.2.1.1). It is
+        /// laid out as a block box without any edges, which holds these boxes and anonymous blocks.
+        const IS_SPLIT_INLINE = 0b00100000;
         /// Registered in the document's `position: sticky` list (`sticky.rs`).
         const IS_STICKY = 0b00001000;
         const HAS_STICKY_INLINES = 0b00010000;
@@ -78,6 +81,10 @@ bitflags! {
         /// Negative margins may bring content of the block above its top. Set by layout, for
         /// blocks that take part in the block formatting context of an ancestor.
         const CONTENT_MAY_REACH_UP = 1 << 10;
+        /// The first or the last in-flow box in the split inline box around it. Only set on anonymous
+        /// blocks and on split inline boxes, by the construction of the box around them.
+        const STARTS_SPLIT_INLINE = 1 << 11;
+        const ENDS_SPLIT_INLINE = 1 << 12;
     }
 }
 
@@ -101,7 +108,7 @@ impl NodeFlags {
     pub fn reset_construction_flags(&mut self) {
         self.remove(Self::IS_INLINE_ROOT);
         self.remove(Self::IS_TABLE_ROOT);
-        self.remove(Self::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+        self.remove(Self::IS_SPLIT_INLINE);
         self.remove(Self::ON_FIRST_LETTER_PATH);
     }
 }
@@ -701,12 +708,66 @@ impl Node {
             .any(|&child_id| self.tree()[child_id].is_or_contains_block())
     }
 
-    /// Whether box-tree construction found this to be an inline box with block-level in-flow content only.
-    /// It is laid out as a block box, so its own background and borders must not be painted
-    /// over that content. Inline text or inline children keep the painting.
-    pub fn is_inline_with_only_block_children(&self) -> bool {
-        self.flags
-            .contains(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN)
+    /// Whether box-tree construction found this to be an inline box that block-level content splits.
+    /// Its background and borders are only around its inline content, in the anonymous blocks.
+    pub fn is_split_inline(&self) -> bool {
+        self.flags.contains(NodeFlags::IS_SPLIT_INLINE)
+    }
+
+    /// Whether this is an anonymous block, and not generated content.
+    fn is_anonymous_block(&self) -> bool {
+        self.is_anonymous()
+            && self
+                .parent_node()
+                .is_some_and(|it| ![it.before(), it.after()].contains(&Some(self.id)))
+    }
+
+    /// The box around this one, without elements that have no box of their own.
+    pub(crate) fn parent_box(&self) -> Option<&Node> {
+        let mut node = self.parent_node()?;
+        while node
+            .display_style()
+            .is_some_and(|display| display.inside() == DisplayInside::Contents)
+        {
+            node = node.parent_node()?;
+        }
+        Some(node)
+    }
+
+    /// The split inline boxes around an anonymous block (or this split inline box and the ones around
+    /// it), innermost first, with whether they start and end in it.
+    pub(crate) fn split_inlines(&self) -> SmallVec<[(NodeId, [bool; 2]); 2]> {
+        let mut inlines = SmallVec::new();
+        let mut current = Some(self);
+        let mut ends = [true; 2];
+        while let Some(node) = current
+            && (node.is_split_inline() || inlines.is_empty())
+        {
+            if node.is_split_inline() {
+                inlines.push((node.id, ends));
+            } else if !node.is_anonymous_block() {
+                break;
+            }
+            ends[0] &= node.flags.contains(NodeFlags::STARTS_SPLIT_INLINE);
+            ends[1] &= node.flags.contains(NodeFlags::ENDS_SPLIT_INLINE);
+            current = node.parent_box();
+            if !node.is_split_inline() && !current.is_some_and(Node::is_split_inline) {
+                break;
+            }
+        }
+        inlines
+    }
+
+    /// The block container that the inline content of this box is in: the box itself, unless it is an
+    /// inline box that is split.
+    pub(crate) fn unsplit_container(&self) -> &Node {
+        let mut node = self;
+        while node.is_split_inline()
+            && let Some(parent) = node.parent_box()
+        {
+            node = parent;
+        }
+        node
     }
 
     pub fn is_whitespace_node(&self) -> bool {
@@ -1417,6 +1478,9 @@ impl Node {
             } else if self.is_rendered_legend() {
                 flags |= stylo_taffy::StyleFlags::IS_RENDERED_LEGEND;
             }
+            if self.is_split_inline() {
+                flags |= stylo_taffy::StyleFlags::IS_SPLIT_INLINE;
+            }
             if let Some(inline_layout) = el.inline_layout_data.as_deref() {
                 flags |= inline_layout.span_cb_flags;
             }
@@ -1432,6 +1496,13 @@ impl Node {
         {
             stylo_taffy::TaffyStyloStyle::new(styles, flags)
         }
+    }
+
+    /// The style of a non-atomic inline box in the lines, also of one that is split.
+    pub fn inline_box_style(&self) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>> {
+        let mut style = self.layout_style();
+        style.flags.remove(stylo_taffy::StyleFlags::IS_SPLIT_INLINE);
+        style
     }
 
     /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
@@ -1932,6 +2003,7 @@ impl Node {
 
                 if !clips_point
                     && let Some((cluster, _side)) = self.text_cluster_at_point(x, y, true)
+                    && !ild.is_edge_char(cluster.text_range().start)
                 {
                     let node_id = cluster.style().brush.id;
                     if let Some(text_node) = self.tree().get(node_id).map(Node::inline_text_owner)
@@ -1945,6 +2017,31 @@ impl Node {
                             y,
                             is_text: true,
                         });
+                    }
+                }
+
+                // The borders and padding of inline boxes, which can reach out of the line
+                if !clips_point {
+                    let width = size.width - (layout.padding + layout.border).horizontal_axis_sum();
+                    let text_scale = ild.layout.scale();
+                    for fragment in padded_fragments(self, ild, width).iter().rev() {
+                        let node = self.with(fragment.node_id);
+                        let offset = node.sticky_offset();
+                        let (x, y) = ((x - offset.x) * text_scale, (y - offset.y) * text_scale);
+                        let rect = fragment.rect;
+                        let is_hit = (rect.left..=rect.right).contains(&x)
+                            && (rect.top..=rect.bottom).contains(&y);
+                        let takes_events = node.primary_styles().is_none_or(|style| {
+                            style.clone_pointer_events() != PointerEvents::None
+                        });
+                        if is_hit && takes_events {
+                            return Some(HitResult {
+                                node_id: node.id,
+                                x: x / text_scale + offset.x,
+                                y: y / text_scale + offset.y,
+                                is_text: false,
+                            });
+                        }
                     }
                 }
             }
@@ -2089,6 +2186,7 @@ impl Node {
     /// span.
     pub fn is_non_atomic_inline(&self) -> bool {
         if self.flags.is_inline_root()
+            || self.is_split_inline()
             || self.is_inline_box_element()
             || self.element_data().is_none()
         {
@@ -2165,7 +2263,7 @@ impl Node {
         }
     }
 
-    /// The per-line-box fragment boxes of a non-atomic inline element, in CSS pixels relative
+    /// The fragment boxes of a non-atomic inline element, in CSS pixels relative
     /// to the border box of its inline root.
     ///
     /// Returns `None` for nodes that have their own layout box.
@@ -2183,105 +2281,42 @@ impl Node {
 
         let inline_root = self.inline_root_ancestor()?;
         let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
-        let layout = &inline_layout.layout;
-        let scale = layout.scale();
-
-        // Walk up the DOM parent chain from `id` to check whether it is (or is
-        // inside) the target node, stopping at the inline root.
-        let inline_root_id = inline_root.id;
-        let is_in_target = move |mut id: NodeId| -> bool {
-            loop {
-                if id == self.id {
-                    return true;
-                }
-                if id == inline_root_id {
-                    return false;
-                }
-                match self.with(id).parent {
-                    Some(parent) => id = parent,
-                    None => return false,
-                }
-            }
+        let scale = inline_layout.layout.scale();
+        let offset = if apply_offsets {
+            self.sticky_offset()
+        } else {
+            crate::Point { x: 0.0, y: 0.0 }
         };
-
-        let offset = move |id: NodeId| -> crate::Point<f32> {
-            if apply_offsets && id != inline_root_id {
-                self.with(id).sticky_offset()
-            } else {
-                crate::Point { x: 0.0, y: 0.0 }
-            }
-        };
-
         let root_layout = inline_root.unrounded_layout();
-        let content_box_inset = root_layout.padding + root_layout.border;
-        let origin_x = content_box_inset.left;
-        let origin_y = content_box_inset.top + inline_layout.block_offset;
+        let origin_x = root_layout.padding.left + root_layout.border.left + offset.x;
+        let origin_y = root_layout.padding.top
+            + root_layout.border.top
+            + inline_layout.block_offset
+            + offset.y;
 
-        fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
-            *acc = Some(match *acc {
-                Some(rect) => taffy::Rect {
-                    left: rect.left.min(left),
-                    top: rect.top.min(top),
-                    right: rect.right.max(right),
-                    bottom: rect.bottom.max(bottom),
-                },
-                None => taffy::Rect {
-                    left,
-                    top,
-                    right,
-                    bottom,
-                },
-            });
-        }
-
-        // One rect per line box: the union of all of the target's fragments on that line
-        Some(layout.lines().filter_map(move |line| {
-            let line_metrics = line.metrics();
-            let mut line_rect: Option<taffy::Rect<f32>> = None;
-
-            for item in line.items() {
-                match item {
-                    PositionedLayoutItem::GlyphRun(glyph_run) => {
-                        if !is_in_target(glyph_run.style().brush.id) {
-                            continue;
-                        }
-                        let shift = offset(glyph_run.style().brush.id);
-                        let x0 = glyph_run.offset() + shift.x * scale;
-                        let x1 = x0 + glyph_run.advance();
-                        // Use the line box's block extent rather than the
-                        // run's font ascent/descent: fonts with small
-                        // typographic metrics would otherwise produce rects
-                        // that clip the rendered glyphs. This matches the
-                        // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord + shift.y * scale;
-                        let y1 = line_metrics.block_max_coord + shift.y * scale;
-                        union(&mut line_rect, x0, y0, x1, y1);
-                    }
-                    PositionedLayoutItem::InlineBox(inline_box) => {
-                        if !is_in_target(NodeId::from_u64(inline_box.id)) {
-                            continue;
-                        }
-                        let shift = offset(NodeId::from_u64(inline_box.id));
-                        let x0 = inline_box.x + shift.x * scale;
-                        let y0 = inline_box.y + shift.y * scale;
-                        union(
-                            &mut line_rect,
-                            x0,
-                            y0,
-                            x0 + inline_box.width,
-                            y0 + inline_box.height,
-                        );
-                    }
-                }
-            }
-
-            line_rect.map(|rect| taffy::Rect {
-                left: origin_x + rect.left / scale,
-                top: origin_y + rect.top / scale,
-                right: origin_x + rect.right / scale,
-                bottom: origin_y + rect.bottom / scale,
-            })
+        // Bidirectional text can split the box on a line
+        let fragments = inline_root.inline_fragments(|node| node.id == self.id);
+        let rects = fragments.into_iter().map(|fragment| fragment.rect);
+        Some(rects.map(move |rect| taffy::Rect {
+            left: origin_x + rect.left / scale,
+            top: origin_y + rect.top / scale,
+            right: origin_x + rect.right / scale,
+            bottom: origin_y + rect.bottom / scale,
         }))
+    }
+
+    /// The fragments of the `wanted` non-atomic inline boxes in the lines of this inline root, in
+    /// the coordinates of its text layout. A box comes before the ones inside it.
+    pub fn inline_fragments(&self, wanted: impl Fn(&Node) -> bool) -> Vec<InlineFragment> {
+        let Some(text) = self
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_deref())
+        else {
+            return Vec::new();
+        };
+        let layout = self.unrounded_layout();
+        let width = layout.size.width - (layout.padding + layout.border).horizontal_axis_sum();
+        crate::layout::inline::inline_fragments(self, text, width, wanted)
     }
 
     /// CSSOM View's `offsetLeft`/`offsetTop`: the offset of this node's border box from the
@@ -2457,6 +2492,9 @@ impl Node {
     /// Whether the node is a scroll container: its `overflow` is not `visible` or `clip` on
     /// at least one axis.
     pub fn is_scroll_container(&self) -> bool {
+        if self.is_split_inline() {
+            return false;
+        }
         self.primary_styles().is_some_and(|styles| {
             let box_style = styles.get_box();
             box_style.overflow_x.is_scrollable() || box_style.overflow_y.is_scrollable()

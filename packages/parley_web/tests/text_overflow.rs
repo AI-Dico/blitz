@@ -46,6 +46,7 @@ fn overflow(
         is_rtl: layout.is_rtl(),
         marker,
         lines: overflowing_lines(layout, max_width),
+        edges: Vec::new(),
     }
 }
 

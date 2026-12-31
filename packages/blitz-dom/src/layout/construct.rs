@@ -26,6 +26,7 @@ use crate::{
     layout::damage::{
         CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC, sort_layout_children_by_order,
     },
+    layout::inline::edges_with_width,
     node::{
         NodeFlags, NodeKind, SpecialElementData, TextBrush, TextInputData, TextInputPlaceholder,
         TextLayout,
@@ -162,8 +163,9 @@ impl BaseDocument {
             Vec::new(),
         ))));
 
-        // Set style data
-        let parent_style = doc.nodes[container_node_id].primary_styles().unwrap();
+        // Set style data. The lines in an inline box that is split are those of the block around it.
+        let parent_style = doc.nodes[container_node_id].unsplit_container();
+        let parent_style = parent_style.primary_styles().unwrap();
         let read_guard = doc.guard.read();
         let guards = StylesheetGuards::same(&read_guard);
         let style = doc
@@ -434,8 +436,71 @@ pub(crate) fn collect_layout_children(
         out.children.retain(|id| *id != legend);
         out.children.insert(0, legend);
     }
+    if doc.nodes[container_node_id].is_split_inline() {
+        place_split_inline_edges(doc, container_node_id, out);
+    }
     let root = &doc.nodes[container_node_id];
     (!root.flags.is_inline_root() && letter_layout(root).is_some()).then_some(container_node_id)
+}
+
+/// The inline boxes that are split start and end in anonymous blocks. Add one if there is no inline
+/// content at the start or the end of `container`, but an edge that makes a line there.
+fn place_split_inline_edges(
+    doc: &mut BaseDocument,
+    container_node_id: NodeId,
+    out: &mut LayoutChildren,
+) {
+    let will_split = |doc: &BaseDocument, id: NodeId| {
+        let node = &doc.nodes[id];
+        node.display_style().is_some_and(|d| d.is_inline_flow())
+            && !node.is_inline_box_element()
+            && node.is_or_contains_block()
+    };
+    let has_box = |doc: &BaseDocument, id: NodeId| {
+        let node = &doc.nodes[id];
+        in_flow(node) && node.display_style().is_none_or(|d| !d.is_none())
+    };
+    for end in [0, 1] {
+        let spans = doc.nodes[container_node_id].split_inlines();
+        let has_edge = spans
+            .iter()
+            .any(|&(id, ends)| ends[end] && edges_with_width(&doc.nodes[id])[end]);
+        let mut in_flow = (out.children.iter().copied()).filter(|&id| has_box(doc, id));
+        let outermost = if end == 0 {
+            in_flow.next()
+        } else {
+            in_flow.last()
+        };
+        // An inline box at the end that is split too has the edges of this one with its own
+        if !has_edge
+            || outermost.is_some_and(|id| out.anonymous_blocks.contains(&id) || will_split(doc, id))
+        {
+            continue;
+        }
+        let block = doc.create_anonymous_box(container_node_id, &PseudoElement::ServoAnonymousBox);
+        out.anonymous_blocks.push(block);
+        let index = if end == 0 { 0 } else { out.children.len() };
+        out.children.insert(index, block);
+    }
+
+    let in_flow: Vec<NodeId> = (out.children.iter().copied())
+        .filter(|&id| has_box(doc, id))
+        .collect();
+    for (index, &id) in in_flow.iter().enumerate() {
+        let splits = will_split(doc, id);
+        if !splits && !out.anonymous_blocks.contains(&id) {
+            continue;
+        }
+        let node = &mut doc.nodes[id];
+        let flags = &mut node.flags;
+        flags.set(NodeFlags::STARTS_SPLIT_INLINE, index == 0);
+        flags.set(NodeFlags::ENDS_SPLIT_INLINE, index + 1 == in_flow.len());
+        // Its anonymous blocks depend on the boxes around it
+        if splits {
+            node.insert_damage(ALL_DAMAGE);
+            node.invalidate_layout_cache();
+        }
+    }
 }
 
 pub(super) fn in_flow(node: &Node) -> bool {
@@ -637,6 +702,7 @@ fn collect_layout_children_with_wrap(
         if node.children.is_empty()
             && node.before().is_none()
             && node.after().is_none()
+            && node.split_inlines().is_empty()
             && !(*node.display_constructed_as() == Display::Table
                 && doc.quirks_mode() == crate::QuirksMode::Quirks)
         {
@@ -723,20 +789,21 @@ fn collect_layout_children_with_wrap(
             let mut classification = FlowClassification::default();
             classify_flow_children(doc, container_node_id, &mut classification);
 
-            // Inline box whose in-flow content is block-level only: it is laid out as block
-            // boxes, so paint must not draw its own box over them.
             if doc.nodes[container_node_id]
                 .display_style()
                 .is_some_and(|display| display.is_inline_flow())
+                && !doc.nodes[container_node_id].is_inline_box_element()
                 && !classification.all_inline
-                && !classification.has_inline_level
             {
                 doc.nodes[container_node_id]
                     .flags
-                    .insert(NodeFlags::IS_INLINE_WITH_ONLY_BLOCK_CHILDREN);
+                    .insert(NodeFlags::IS_SPLIT_INLINE);
             }
 
-            if classification.all_out_of_flow {
+            // An anonymous block can be there for the edges of the inline boxes around it only
+            let has_edges = doc.nodes[container_node_id].children.is_empty()
+                && !doc.nodes[container_node_id].split_inlines().is_empty();
+            if classification.all_out_of_flow && !has_edges {
                 // Contents-transparent: a display:contents child may be
                 // holding the out-of-flow elements (otherwise the contents
                 // node itself would be pushed as a layout box).
