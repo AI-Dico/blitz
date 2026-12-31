@@ -772,8 +772,12 @@ impl Node {
         let is_cell = self
             .display_style()
             .is_some_and(|display| display.inside() == DisplayInside::TableCell);
-        let first = self.parent_node().filter(|_| is_cell);
-        std::iter::successors(first, |node| node.parent_node())
+        self.parts_around().filter(move |_| is_cell)
+    }
+
+    /// The table parts without a box that this node is directly in
+    pub(crate) fn parts_around(&self) -> impl Iterator<Item = &Node> {
+        std::iter::successors(self.parent_node(), |node| node.parent_node())
             .take_while(|node| {
                 node.is_boxless_table_part()
                     || node
@@ -2443,7 +2447,7 @@ impl LayoutPassState<'_> {
         let mut unclaimed = OofCandidates::new();
         for candidate in output.oof_candidates.take().as_slice() {
             let node = crate::dom_node_id(candidate.node);
-            match self.containing_table_part(node, candidate.position) {
+            match self.containing_table_part(table_id, node, candidate.position) {
                 Some(part) if runs.last().is_some_and(|run| run.0 == part) => {
                     runs.last_mut().unwrap().1.push(*candidate);
                 }
@@ -2578,24 +2582,87 @@ impl BaseDocument {
         if around.table_context().is_some() {
             return Some(around);
         }
-        let tables = around.anonymous_blocks.iter();
-        tables.filter_map(|&id| self.nodes.get(id)).find(|table| {
-            table
-                .table_context()
-                .is_some_and(|ctx| ctx.rows_of_part(part).is_some())
-        })
+        // The table has no element, but the cells lead to it.
+        let table = self.first_cell_of(part)?.layout_parent.get()?;
+        Some(&self.nodes[table])
     }
 
-    /// The row or row group that is the containing block of an out-of-flow box that no box below
-    /// the row contains
+    /// The first cell in a row or row group, which can be an anonymous one
+    fn first_cell_of(&self, part: NodeId) -> Option<&Node> {
+        let node = &self.nodes[part];
+        let children = node.anonymous_blocks.iter().chain(&node.children);
+        children
+            .filter_map(|&id| self.nodes.get(id))
+            .find_map(|child| match child.display_style()?.inside() {
+                DisplayInside::TableCell => Some(child),
+                DisplayInside::Contents => self.first_cell_of(child.id),
+                _ if child.is_boxless_table_part() => self.first_cell_of(child.id),
+                _ => None,
+            })
+    }
+
+    /// How far a cell is from its place in `part`, the row or row group around it, because it or
+    /// its row is `position: relative`; and the size that a row allows a cell that spans others
+    /// too. In physical directions.
+    pub(crate) fn cell_in_part(
+        &self,
+        cell: &Node,
+        part: NodeId,
+    ) -> Option<(Point<f32>, Option<Size<f32>>)> {
+        let (table, entry) = self.table_of_cell(cell)?;
+        let ctx = table.table_context()?;
+        let info = ctx.computed_grid_info.borrow();
+        let info = info.as_ref()?;
+        let shift = *ctx.row_shifts.borrow().get(entry.row as usize)?;
+        let is_row = ctx.rows[entry.row as usize].node_id == Some(part);
+        let is_relative = |node: &Node| node.position() == Position::Relative;
+        let is_moved = is_relative(cell) || (!is_row && shift.row != shift.group);
+        let is_cut = is_row && entry.rowspan > 1;
+        if !is_moved && !is_cut {
+            return None;
+        }
+        let shift = if is_row { shift.row } else { shift.group };
+        let first = entry.column as usize;
+        let row = info.rows.positions.get(entry.row as usize)?;
+        // The columns of a right-to-left table are in reverse order.
+        let columns = &info.columns.positions;
+        let last = columns.get(first + entry.colspan as usize - 1)?;
+        let x = columns.get(first)?.start.min(last.start);
+        let location = cell.unrounded_layout().location;
+        let own = Point {
+            x: location.x - x - shift.x,
+            y: location.y - row.start - shift.y,
+        };
+        let height = row.end - row.start;
+        let wm = table_wm(self, table.id);
+        let (own, size) = if wm.is_vertical() {
+            let x = if wm.is_vertical_lr() { own.y } else { -own.y };
+            let size = Size {
+                width: height,
+                height: f32::INFINITY,
+            };
+            (Point { x, y: own.x }, size)
+        } else {
+            let size = Size {
+                width: f32::INFINITY,
+                height,
+            };
+            (own, size)
+        };
+        Some((own, is_cut.then_some(size)))
+    }
+
+    /// The row or row group that is the containing block of an out-of-flow box, if no box between
+    /// this one and `table` is
     pub(crate) fn containing_table_part(
         &self,
+        table: NodeId,
         node: NodeId,
         position: taffy::Position,
     ) -> Option<NodeId> {
         let first = self.nodes[node].parent_node();
         std::iter::successors(first, |node| node.parent_node())
-            .take_while(|node| !node.flags.is_table_root())
+            .take_while(|node| node.id != table)
             .find(|node| {
                 node.is_boxless_table_part()
                     && node.primary_styles().is_some_and(|style| {

@@ -2,6 +2,7 @@ use crate::NodeTree;
 use crate::events::{DragMode, EventQueue, ImeComposition, WheelGesture, handle_dom_event};
 use crate::layout::construct::ConstructionTask;
 use crate::layout::damage::ALL_DAMAGE;
+use crate::layout::paint_tree::HoistedPaintChild;
 use crate::mutator::ViewportMut;
 use crate::net::{
     ImageHandler, Resource, ResourceHandler, ResourceLoadResponse, StylesheetHandler,
@@ -491,9 +492,9 @@ pub(crate) struct PendingImage {
 /// length it found and truncates back to it before returning.
 #[derive(Default)]
 pub(crate) struct DocumentScratch {
-    /// `(paint order, node)` pairs of the paint lists under construction in
+    /// `(paint order, child)` pairs of the paint lists under construction in
     /// `build_paint_tree_impl`.
-    pub(crate) keyed_children: Vec<((i32, i32), NodeId)>,
+    pub(crate) keyed_children: Vec<((i32, i32), HoistedPaintChild)>,
 }
 
 bitflags! {

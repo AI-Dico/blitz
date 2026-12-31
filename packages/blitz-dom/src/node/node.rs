@@ -1680,18 +1680,13 @@ impl Node {
     }
 
     pub fn z_index(&self) -> i32 {
-        // The cells stand for their positioned row group and row, whose stacking contexts are
-        // around them.
-        let of_row = self.row_and_group().filter_map(Node::stacking_z_index);
-        of_row.last().unwrap_or_else(|| {
-            self.primary_styles()
-                .map(|s| s.clone_z_index().integer_or(0))
-                .unwrap_or(0)
-        })
+        self.primary_styles()
+            .map(|s| s.clone_z_index().integer_or(0))
+            .unwrap_or(0)
     }
 
     /// The `z-index` at which a positioned box is a stacking context because of its position
-    fn stacking_z_index(&self) -> Option<i32> {
+    pub(crate) fn stacking_z_index(&self) -> Option<i32> {
         let style = self.primary_styles()?;
         let z_index = style.clone_z_index();
         match style.clone_position() {
@@ -1707,12 +1702,6 @@ impl Node {
             return false;
         };
 
-        if self
-            .row_and_group()
-            .any(|part| part.stacking_z_index().is_some())
-        {
-            return true;
-        }
         let position = style.clone_position();
         let has_z_index = !style.clone_z_index().is_auto();
 

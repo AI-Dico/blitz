@@ -165,6 +165,7 @@ mod table_min_width;
 mod table_positioned_parts;
 mod table_property_invalidation;
 mod table_spanning_widths;
+mod table_stacking;
 mod text_decoration_propagation;
 mod text_decoration_snapping;
 mod text_geometry;
