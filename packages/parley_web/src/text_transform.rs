@@ -179,6 +179,13 @@ impl TextTransformer {
         self.context_start = text_len;
     }
 
+    /// Tells that `len` bytes have been inserted in the preceding text at `at`.
+    pub(crate) fn text_moved(&mut self, at: usize, len: usize) {
+        if self.context_start > at {
+            self.context_start += len;
+        }
+    }
+
     /// Transforms the content of a text node that follows `preceding_text`, returning the
     /// transformed text and where its length differs from `text`, in order.
     #[inline]

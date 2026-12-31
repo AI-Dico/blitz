@@ -443,3 +443,100 @@ fn deep_and_long_content_stays_fast() {
     assert!(long < 12 * short, "{short:?} {long:?}");
     assert!(deep < 4 * short, "{short:?} {deep:?}");
 }
+
+#[test]
+fn an_edge_before_a_break_leaves_the_text_after_it_alone() {
+    for page in [
+        "<main id=m style='text-transform: capitalize'><span style='padding-right: 5px'>a<br></span>bee</main>",
+        "<main id=m style='text-transform: capitalize; white-space: pre-line'><span style='padding-right: 5px'>a\n</span>bee</main>",
+    ] {
+        let harness = load(page);
+        assert_eq!(height(&harness, "#m"), 40.0, "{page}");
+        let id = harness.node("#m");
+        let doc = harness.base();
+        let text = &doc.get_node(id).unwrap().element_data().unwrap();
+        let text = &text.inline_layout_data.as_ref().unwrap().text;
+        assert_eq!(text.replace('\u{fffc}', ""), "A\nBee", "{page}");
+    }
+}
+
+#[test]
+fn a_box_after_a_break_does_not_go_before_it() {
+    // As in Chrome, the empty box is on the second line
+    let harness =
+        load("<main><i></i><br><span id=s style='padding-right: 5px'></span><i id=b></i></main>");
+    assert_eq!(rect(&harness, "#s")[0], 0.0);
+    assert_eq!(rect(&harness, "#b")[0], 5.0);
+    assert!(rect(&harness, "#s")[2] >= 20.0);
+}
+
+/// Asserts that four times the content takes about four times as long.
+fn assert_linear(name: &str, size: usize, page: impl Fn(usize) -> String) {
+    let time = |size: usize| {
+        let page = page(size);
+        let start = Instant::now();
+        load(&page);
+        start.elapsed()
+    };
+    time(size / 10);
+    let (short, long) = (time(size), time(4 * size));
+    println!("{name}: {size}: {short:?}, {}: {long:?}", 4 * size);
+    assert!(long < 10 * short, "{name} {short:?} {long:?}");
+}
+
+#[test]
+fn far_negative_margins_take_linear_time() {
+    let main = "<main style='width: 1ch'>";
+    let margin = |content: &str| format!("<span style='margin-right: -5000000px'>{content}</span>");
+    assert_linear("after a break", 5_000, |size| {
+        format!("{main}{}<br>{}</main>", "x ".repeat(size), margin("y"))
+    });
+    assert_linear("in the last word", 5_000, |size| {
+        format!("{main}{}{}</main>", "x ".repeat(size), margin("y"))
+    });
+    assert_linear("around all words", 5_000, |size| {
+        format!("{main}{}</main>", margin(&"x ".repeat(size)))
+    });
+    assert_linear("after a long word", 5_000, |size| {
+        format!(
+            "<main style='width: 1ch; overflow-wrap: anywhere'><span style='margin-right: -5px'>{}</span></main>",
+            "x".repeat(size)
+        )
+    });
+    assert_linear("many", 2_000, |size| {
+        format!(
+            "<main>{}</main>",
+            "aa <span style='margin-right: -5px'>bbb</span> ".repeat(size)
+        )
+    });
+}
+
+#[test]
+fn adjacent_empty_boxes_take_linear_time() {
+    assert_linear("empty boxes", 5_000, |size| {
+        let boxes = "<b style='padding: 1px'></b>".repeat(size);
+        format!("<main dir=rtl>\u{5d0}{boxes}\u{5d1}</main>")
+    });
+}
+
+#[test]
+fn a_negative_margin_does_not_skip_opportunities_before_its_word() {
+    let lines = |content: &str| {
+        let harness = load(&format!("<main id=m style='width: 50px'>{content}</main>"));
+        (height(&harness, "#m") / 20.0) as usize
+    };
+    // The margin only makes room for what is in one piece with it
+    assert_eq!(
+        lines("<i></i> <span style='margin-right: -200px'><i></i> <i></i> <i></i> <i></i></span>"),
+        2
+    );
+    let nowrap =
+        "<span style='margin-right: -200px; white-space: nowrap'><i></i> <i></i> <i></i></span>";
+    assert_eq!(lines(&format!("<i></i> {nowrap}")), 1);
+    // A long word breaks until the rest of it fits: after 5, 10 and 15 of 30 letters
+    let harness = load(&format!(
+        "<main id=m style='width: 5ch; overflow-wrap: anywhere'><span style='margin-right: -12ch'>{}</span></main>",
+        "x".repeat(30)
+    ));
+    assert_eq!(height(&harness, "#m"), 80.0);
+}

@@ -27,6 +27,9 @@ pub(crate) struct InlineEdge {
     pub text_index: usize,
     /// Whether it is on the left of the content of the box.
     pub is_left: bool,
+    /// Whether it is not in the layout, as it would change the order of the text around it. Its side of
+    /// the box has no width then and is not drawn.
+    pub is_left_out: bool,
 }
 
 impl InlineEdge {

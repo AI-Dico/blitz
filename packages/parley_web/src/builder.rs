@@ -3,13 +3,13 @@
 
 use parley::{
     BaseDirection, Brush, DictionaryProvider, FloatedBox, InlineBox, Layout, LineBreakOverrideFn,
-    OverflowWrap, StyleProperty, StyleRunBuilder, TextStyle, TextWrapMode,
+    StyleProperty, StyleRunBuilder, TextStyle, TextWrapMode,
 };
 use parley_engine::LineBreakConfig;
 
-use crate::collapse::{Collapser, SpanStyle, WhiteSpace};
+use crate::collapse::{Collapser, EDGE_BOX_CHAR, EDGE_LEN, SpanStyle, WhiteSpace};
 use crate::edge_breaks::{EDGE_BREAKS, EdgeBreaks};
-use crate::{CaseTransform, TextChange, TextOffsetMap, TextTransformer};
+use crate::{CaseTransform, INLINE_BOX_CHAR, TextChange, TextOffsetMap, TextTransformer};
 
 /// Buffers an [`InlineBuilder`] reuses between inline formatting contexts. Keep one around and
 /// pass it to each [`InlineBuilder::new`] to avoid reallocating them for every context.
@@ -24,8 +24,9 @@ pub struct InlineBuilderScratch {
 impl InlineBuilderScratch {
     /// Where each edge of the last text that was built starts in it, and whether it is on the left of
     /// its span, in the order they were pushed. The side depends on the direction of the content, so
-    /// a start edge can be on the right in left-to-right text.
-    pub fn edges(&self) -> impl Iterator<Item = (usize, bool)> {
+    /// a start edge can be on the right in left-to-right text. It is `None` for an edge whose box was
+    /// left out, because it would change the order of the text around it.
+    pub fn edges(&self) -> impl Iterator<Item = (usize, Option<bool>)> {
         self.edge_breaks.edges()
     }
 }
@@ -57,8 +58,8 @@ struct Span {
     white_space: WhiteSpace,
     transform: CaseTransform,
     line_break: LineBreakConfig,
-    /// The style of its edges, as there is a limit to the number of styles.
-    edge_style: Option<u16>,
+    /// The index of the style of its edges in the collapser.
+    edge_style: Option<usize>,
     /// Where it starts in the text.
     start: usize,
     /// The index of its bounds in the collapser, if it has an edge.
@@ -88,7 +89,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         scratch.transformer.word_break(0);
         let white_space = WhiteSpace::from_style(&root_style);
         let line_break = line_break_config(&root_style);
-        let style = runs.push_style(root_style, None);
+        let mut collapser = Collapser::with_text(text);
+        let style = collapser.styles.push(&mut runs, root_style, None);
         scratch.spans.clear();
         scratch.edge_breaks.clear();
         scratch.spans.push(Span {
@@ -106,7 +108,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         Self {
             runs,
             scratch,
-            collapser: Collapser::with_text(text),
+            collapser,
         }
     }
 
@@ -117,7 +119,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let white_space = WhiteSpace::from_style(&style);
         let line_break = line_break_config(&style);
         let parent_style = Some(parent.style);
-        let style = self.runs.push_style(style, parent_style);
+        let styles = &mut self.collapser.styles;
+        let style = styles.push(&mut self.runs, style, parent_style);
         self.open(style, parent_style, white_space, transform);
         let span = self.scratch.spans.last_mut().unwrap();
         span.line_break = line_break;
@@ -134,7 +137,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let parent = self.scratch.spans.last().unwrap();
         let mut white_space = parent.white_space;
         let parent_style = parent.parent_style;
-        let style = self.runs.push_modified_style(
+        let style = self.collapser.styles.push_modified(
+            &mut self.runs,
             parent.style,
             parent_style,
             properties
@@ -197,7 +201,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     fn current_style(&mut self) -> SpanStyle {
         let span = self.scratch.spans.last_mut().unwrap();
         if let Some(height) = span.text_height.take() {
-            span.text_style = self.runs.push_modified_style(
+            span.text_style = self.collapser.styles.push_modified(
+                &mut self.runs,
                 span.style,
                 Some(span.style),
                 [
@@ -248,7 +253,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             white_space,
         );
         let range = start..self.collapser.text().len();
-        self.scratch.edge_breaks.push_text(range, span.line_break);
+        let breaks = &mut self.scratch.edge_breaks;
+        breaks.push_text(range, span.line_break, white_space.wrap);
     }
 
     /// Pushes one text node with a separate style for its first letter. `range` is a
@@ -264,7 +270,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     ) {
         let parent = self.current_style();
         let span = self.scratch.spans.last().unwrap();
-        let letter = self.runs.push_style(style, Some(span.style));
+        let styles = &mut self.collapser.styles;
+        let letter = styles.push(&mut self.runs, style, Some(span.style));
         // Transform the entire node so the suffix keeps its word and casing context.
         let (text, changes) = self.scratch.transformer.transform(
             source,
@@ -340,7 +347,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     /// Pushes a forced line break (e.g. `<br>`) for `node`.
     pub fn push_line_break(&mut self, node: u64) {
         let style = self.current_style();
-        self.collapser.push_line_break(&mut self.runs, style, node);
+        self.collapser.push_line_break(style, node);
         self.push_word_boundary();
     }
 
@@ -351,7 +358,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         } else {
             self.box_style()
         };
-        self.collapser.push_line_break(&mut self.runs, style, node);
+        self.collapser.push_line_break(style, node);
         self.push_word_boundary();
     }
 
@@ -362,6 +369,10 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let index = self
             .collapser
             .push_inline_box(&mut self.runs, style, node, inline_box);
+        let wraps = self.scratch.spans.last().unwrap().white_space.wrap;
+        let range = index..index + INLINE_BOX_CHAR.len_utf8();
+        let breaks = &mut self.scratch.edge_breaks;
+        breaks.push_text(range, LineBreakConfig::default(), wraps);
         self.push_word_boundary();
         index
     }
@@ -376,7 +387,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     }
 
     /// Pushes the end edge of the current span. See [`push_start_edge`](Self::push_start_edge).
-    /// If it `yields`, line breaking also stops after it, at a [`FloatedBox`] with the same id.
+    /// If it `yields`, line breaking also stops at two [`FloatedBox`]es with the same id: one after
+    /// it, and one before all of the text in one piece with it, that a line cannot wrap in.
     pub fn push_end_edge(&mut self, inline_box: InlineBox, yields: bool) {
         self.push_edge(inline_box, true, yields);
     }
@@ -392,35 +404,32 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         } else {
             TextWrapMode::NoWrap
         };
+        let style = SpanStyle {
+            style: span.style,
+            parent: span.parent_style,
+        };
         let style = match span.edge_style {
             Some(style) => style,
-            None => self.runs.push_modified_style(
-                span.style,
-                span.parent_style,
-                [
-                    StyleProperty::TextWrapMode(wrap),
-                    StyleProperty::OverflowWrap(OverflowWrap::Normal),
-                    StyleProperty::LetterSpacing(0.0),
-                    StyleProperty::WordSpacing(0.0),
-                ],
-            ),
+            None => self.collapser.push_edge_style(style, wrap),
         };
-        let parent = span.parent_style;
         let bounds = match span.bounds {
             Some(bounds) => bounds,
             None => self.collapser.open_bounds(span.start),
         };
         let span = self.scratch.spans.last_mut().unwrap();
         (span.edge_style, span.bounds) = (Some(style), Some(bounds));
-        let style = SpanStyle { style, parent };
-        self.collapser
-            .push_edge(&mut self.runs, style, inline_box, is_end, yields, bounds);
+        let moved = self
+            .collapser
+            .push_edge(style, inline_box, is_end, yields, bounds);
+        if let Some(at) = moved {
+            self.scratch.transformer.text_moved(at, EDGE_LEN);
+        }
     }
 
     /// Pushes a floated box for `node`, with its `index` set to its byte offset in the layout
     /// text, and returns that offset. It takes up no text and doesn't end a collapsible run.
     pub fn push_floated_box(&mut self, node: u64, floated_box: FloatedBox) -> usize {
-        let index = self.collapser.push_out_of_flow_box(&mut self.runs, node);
+        let index = self.collapser.push_out_of_flow_box(node);
         self.runs.push_floated_box(FloatedBox {
             index,
             ..floated_box
@@ -431,7 +440,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     /// Records the position of an out-of-flow box that Parley doesn't lay out (e.g. absolutely
     /// positioned) for `node`, and returns its byte offset in the layout text.
     pub fn push_out_of_flow_box(&mut self, node: u64) -> usize {
-        self.collapser.push_out_of_flow_box(&mut self.runs, node)
+        self.collapser.push_out_of_flow_box(node)
     }
 
     /// Forces a word boundary for `text-transform: capitalize` at the end of the text so far.
@@ -444,6 +453,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
     /// Starts a new shaping segment at the end of the text so far (before any pending
     /// collapsible white space).
     pub fn push_shaping_split(&mut self) {
+        // No edge may go before this anymore
+        self.collapser.push_break_run();
         self.runs.push_shaping_split(self.collapser.text().len());
     }
 
@@ -481,6 +492,25 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let breaks = &mut self.scratch.edge_breaks;
         let collapser = &self.collapser;
         breaks.resolve(collapser.text(), collapser.edges(), collapser.bounds());
+        if let Some(direction) = breaks.direction() {
+            self.runs.set_base_direction(direction);
+        }
+        let edges = collapser.edges().iter().zip(breaks.edges());
+        for (number, (edge, (start, side))) in edges.enumerate() {
+            if side.is_none() {
+                continue;
+            }
+            self.runs.push_inline_box(InlineBox {
+                index: start + EDGE_BOX_CHAR * INLINE_BOX_CHAR.len_utf8(),
+                ..edge.inline_box.clone()
+            });
+            if edge.yields {
+                for index in [breaks.unit_starts()[number], start + EDGE_LEN] {
+                    let id = edge.inline_box.id;
+                    self.runs.push_floated_box(FloatedBox { id, index });
+                }
+            }
+        }
         let (mut text, map) = self.collapser.finish();
         if breaks.mark(&mut text) {
             self.runs.set_line_break_override(Some(EDGE_BREAKS));

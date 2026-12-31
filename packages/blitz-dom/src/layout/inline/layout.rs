@@ -359,37 +359,42 @@ fn line_misfit(
     })
 }
 
-/// How much the edges of inline boxes that follow each other pull what is after them back at most
-/// (in device px). Parley finds that a line is too long before it gets to a negative end margin.
+/// The negative end margins of inline boxes, by the indices of their two floated boxes: the one after the
+/// margin, and the one before the text that is in one piece with it.
 #[cfg(feature = "floats")]
-fn largest_negative_edges(text: &TextLayout) -> f32 {
-    let mut largest = 0.0f32;
-    let mut sum = 0.0;
-    let mut end = 0;
+fn negative_end_margins(text: &TextLayout) -> Vec<(usize, usize)> {
+    let mut is_negative = vec![false; text.edges.len()];
     for inline_box in text.layout.inline_boxes() {
-        let Some(index) = InlineEdge::index(inline_box.id) else {
-            continue;
-        };
-        let start = text.edges[index].text_index;
-        if start != end {
-            sum = 0.0;
+        if let Some(index) = InlineEdge::index(inline_box.id) {
+            is_negative[index] = inline_box.width < 0.0;
         }
-        end = start + InlineEdge::TEXT_LEN;
-        sum += (-inline_box.width).max(0.0);
-        largest = largest.max(sum);
     }
-    largest
+    let mut unit_starts = vec![None; text.edges.len()];
+    let mut margins = Vec::new();
+    for (index, float) in text.layout.floated_boxes().enumerate() {
+        if let Some(edge) = InlineEdge::index(float.id).filter(|&edge| is_negative[edge]) {
+            match unit_starts[edge] {
+                Some(start) => margins.push((index, start)),
+                None => unit_starts[edge] = Some(index),
+            }
+        }
+    }
+    margins
 }
 
-/// Lays out lines whose content only fits because of a negative end margin after it. When such a line
-/// breaks, it is laid out again with more room up to the next of these margins, which the line
-/// breaker stops at as if they were floats.
+/// Lays out lines whose content only fits because of a negative end margin after it. Parley finds that a
+/// line is too long before it gets to that. So when a line breaks before or in the text that is in one
+/// piece with such a margin, it is laid out again without a limit up to the margin, which the line
+/// breaker stops at as if it were a float.
 #[cfg(feature = "floats")]
 struct NegativeEdges {
-    /// The most that the margins in one place pull back
-    room: f32,
-    /// The index of the last margin within the floats of the inline content
-    last: usize,
+    /// See [`negative_end_margins`]
+    margins: Vec<(usize, usize)>,
+    /// The last margin that a line has been laid out again for, and how long the content from the
+    /// start of the current line to it is about. A long word that is broken anywhere can have many
+    /// lines before the margin, which are not all tried.
+    tried: Option<usize>,
+    needed: f32,
     /// The start of the line, or a margin that it has got past, and the number of floats before that
     start: BreakerState,
     first_float: usize,
@@ -408,21 +413,34 @@ impl NegativeEdges {
         self.failed = false;
     }
 
-    /// Whether to lay out the line that has just been broken again
-    fn retry(&mut self, breaker: &mut BreakLines<'_, TextBrush>, reason: BreakReason) -> bool {
+    /// Whether to lay out the line that has just been broken again. It has met this number of floats.
+    fn retry(
+        &mut self,
+        breaker: &mut BreakLines<'_, TextBrush>,
+        line: &LineBreakData,
+        met_floats: usize,
+    ) -> bool {
         if self.has_room {
+            self.needed = f32::INFINITY;
             self.give_up(breaker);
             return true;
         }
-        let wraps = matches!(reason, BreakReason::Regular | BreakReason::Emergency);
-        if self.failed || !wraps || self.last < self.first_float {
+        let next = self.margins.partition_point(|margin| margin.0 < met_floats);
+        let is_near = self
+            .margins
+            .get(next)
+            .is_some_and(|margin| margin.1 < met_floats)
+            && (self.tried != Some(next) || self.needed <= 2.0 * self.start.line_max_advance());
+        let wraps = matches!(line.reason, BreakReason::Regular | BreakReason::Emergency);
+        if self.failed || !wraps || !is_near {
+            self.needed -= line.metrics.advance;
             return false;
         }
+        self.tried = Some(next);
         breaker.revert_to(self.start.clone());
-        let limit = self.start.line_max_advance() + self.room;
         let state = breaker.state_mut();
-        state.set_layout_max_advance(self.start.layout_max_advance().max(limit));
-        state.set_line_max_advance(limit);
+        state.set_layout_max_advance(f32::MAX);
+        state.set_line_max_advance(f32::MAX);
         self.has_room = true;
         true
     }
@@ -450,6 +468,7 @@ impl NegativeEdges {
             state.set_line_max_advance(max_advance);
             self.start_at(state, index + 1);
         } else if self.has_room && is_last_in_place {
+            self.needed = advance;
             self.give_up(breaker);
             return false;
         }
@@ -1421,12 +1440,17 @@ impl LayoutPassState<'_> {
                 s.clone_text_wrap_mode() == stylo_to_parley::stylo::TextWrapMode::Wrap
             });
             let float_count = inline_layout.layout.floated_boxes().count();
-            let last_negative_edge = (inline_layout.layout.floated_boxes().enumerate())
-                .filter(|(_, float)| InlineEdge::index(float.id).is_some())
-                .last();
-            let negative_edges =
-                last_negative_edge.map(|(last, _)| (last, largest_negative_edges(&inline_layout)));
+            let has_edges = (inline_layout.layout.floated_boxes())
+                .any(|float| InlineEdge::index(float.id).is_some());
+            let negative_margins = has_edges.then(|| negative_end_margins(&inline_layout));
             let inline_edges = &inline_layout.edges;
+            let is_margin: Vec<bool> = (inline_layout.layout.floated_boxes())
+                .map(|float| {
+                    InlineEdge::index(float.id).is_some_and(|index| {
+                        inline_edges[index].text_index + InlineEdge::TEXT_LEN == float.index
+                    })
+                })
+                .collect();
             let mut breaker = inline_layout.layout.break_lines();
             let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
             let mut has_active_floats = line_slot.segment_id.is_some();
@@ -1452,9 +1476,10 @@ impl LayoutPassState<'_> {
                 })
             };
             let mut line_start = start_line(breaker.state(), line_slot, met_floats);
-            let mut negative_edges = negative_edges.map(|(last, room)| NegativeEdges {
-                room,
-                last,
+            let mut negative_edges = negative_margins.map(|margins| NegativeEdges {
+                margins,
+                tried: None,
+                needed: 0.0,
                 start: breaker.state().clone(),
                 first_float: 0,
                 has_room: false,
@@ -1465,7 +1490,7 @@ impl LayoutPassState<'_> {
                 match yield_data {
                     YieldData::LineBreak(line_break_data) => {
                         if let Some(edges) = &mut negative_edges
-                            && edges.retry(&mut breaker, line_break_data.reason)
+                            && edges.retry(&mut breaker, &line_break_data, met_floats)
                         {
                             met_floats = edges.first_float;
                             continue;
@@ -1606,6 +1631,10 @@ impl LayoutPassState<'_> {
                     YieldData::FloatedBox(box_break_data) => {
                         if let Some(edges) = &mut negative_edges {
                             if let Some(index) = InlineEdge::index(box_break_data.id) {
+                                if !is_margin[box_break_data.index] {
+                                    met_floats = box_break_data.index + 1;
+                                    continue;
+                                }
                                 let next = inline_edges.get(index + 1);
                                 let end = inline_edges[index].text_index + InlineEdge::TEXT_LEN;
                                 let goes_on = edges.pass(
@@ -1623,11 +1652,13 @@ impl LayoutPassState<'_> {
                             }
                             // Floats are only placed once
                             if edges.has_room {
+                                edges.needed = f32::INFINITY;
                                 edges.give_up(&mut breaker);
                                 met_floats = edges.first_float;
                                 continue;
                             }
                             edges.failed = true;
+                            edges.tried = None;
                         }
                         let state = breaker.state_mut();
                         let node_id = NodeId::from_u64(box_break_data.id);

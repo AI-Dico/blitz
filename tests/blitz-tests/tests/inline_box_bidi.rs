@@ -1,7 +1,12 @@
 //! Inline boxes with content of another direction. The sides of a box are at the outer ends of its
 //! content on its first and its last line (CSS 2.1 §8.6), and never beside other content.
 
+use anyrender::render_to_buffer;
+use anyrender_vello_cpu::VelloCpuImageRenderer;
+use blitz_dom::{QualName, local_name, ns};
+use blitz_paint::paint_scene;
 use blitz_test_harness::{Harness, HarnessOptions};
+use std::time::Instant;
 
 /// A name, the direction and the style of the block, its content, and what Chrome does with it: the
 /// words on each line from the left to the right with the gaps between them, and then the sides of the
@@ -686,12 +691,28 @@ const CASES: &[[&str; 5]] = &[
         "<u>abc</u> <b dir=rtl><u>def</u> <u>אבג</u></b> <u>12</u>",
         "abc 1 אבג 0 def 2 12 b0,4",
     ],
+    [
+        "empty before digits ltr",
+        "ltr",
+        "",
+        "<u>אבג</u> <b></b><u>12</u> <u>abc</u>",
+        "12 0 אבג 0 abc b-3,0",
+    ],
+    [
+        "empty before digits rtl",
+        "rtl",
+        "",
+        "<u>אבג</u> <b></b><u>12</u> <u>abc</u>",
+        "abc 3 12 0 אבג b0,3",
+    ],
 ];
 
 /// Where this differs from Chrome. The first ones are boxes that other text tears apart on a line, or
 /// that wrap in text against the direction of the block. The sides of such a box are each beside the
 /// start or the end of its content, but not at its outer ends as in Chrome. The other ones take an
 /// inline box with `unicode-bidi: isolate`, which is not supported, so the text is in another order.
+/// An empty box before a number is beside the text before it, and not at the far end of the number.
+/// A box in a number has no sides, as they would change the order of its digits.
 const DIFFERENCES: &[(&str, &str)] = &[
     ("digits start ltr", "12 2 אבג 0 abc 2 דהו b0,2 b2,5"),
     ("hebrew digits start rtl", "def 1 אבג 0 abc 1 12 b0,1 b2,3"),
@@ -715,6 +736,9 @@ const DIFFERENCES: &[(&str, &str)] = &[
     ("isolate digits rtl", "abc 2 12 0 אבג bdi-1,2"),
     ("isolate span ltr", "abc 1 def 0 12 1 אבג b0,1 b2,3"),
     ("isolate span rtl", "12 1 אבג 0 abc 1 def b0,1 b2,3"),
+    ("empty before digits ltr", "12 3 אבג 0 abc b0,3"),
+    ("empty before digits rtl", "abc 0 12 3 אבג b0,3"),
+    ("digits split ltr", "דהו 0 12 0 34 0 12 0 אבג b0,0"),
 ];
 
 const STYLE: &str = "<!DOCTYPE html><style>body { margin: 0 }
@@ -936,4 +960,164 @@ fn a_box_with_one_side_only_has_it_on_the_right_end() {
         let words = actual.split(" b").next().unwrap();
         assert_eq!(words, expected, "{style} {direction}");
     }
+}
+
+/// The widths of the red parts at the height of the text of a line, from left to right.
+fn red_widths(content: &str, line: usize) -> Vec<usize> {
+    let mut harness = load(content);
+    let image = render_to_buffer::<VelloCpuImageRenderer, _>(
+        |scene| paint_scene(scene, &mut harness.base_mut(), 1.0, 400, 40, 0, 0),
+        400,
+        40,
+    );
+    let row = &image[(line * 20 + 10) * 400 * 4..][..400 * 4];
+    let red: Vec<bool> = row.chunks(4).map(|c| c[..3] == [255, 0, 0]).collect();
+    (red.chunk_by(|a, b| a == b).filter(|run| run[0]))
+        .map(|run| run.len())
+        .collect()
+}
+
+#[test]
+fn borders_are_drawn_where_the_room_for_them_is() {
+    // The start edge of the box, which has the right border, is on the left of its text here
+    let page = |content: &str| {
+        format!(
+            "<main dir=rtl style='width: 400px; color: transparent'>abc <b style='padding: 0; border: solid red; border-width:
+            0 20px 0 10px'>{content}</b> ghi</main>"
+        )
+    };
+    assert_eq!(red_widths(&page("def"), 0), [10, 20]);
+    let wrapped = page("def<br>def");
+    assert_eq!(red_widths(&wrapped, 0), [10]);
+    assert_eq!(red_widths(&wrapped, 1), [20]);
+}
+
+#[test]
+fn changes_move_the_sides() {
+    let page = |direction: &str, text: &str| {
+        format!(
+            "<main id=m style='direction: {direction}'><u>abc</u> <b><u id=t>{text}</u></b> <u>ghi</u></main>"
+        )
+    };
+    let mut harness = load(&page("ltr", "def"));
+    let mut direction = "ltr";
+    for (new_direction, text) in [
+        ("rtl", "def"),
+        ("rtl", "דהו"),
+        ("ltr", "דהו"),
+        ("ltr", "def"),
+    ] {
+        if new_direction != direction {
+            let id = harness.node("#m");
+            let name = QualName::new(None, ns!(), local_name!("style"));
+            let style = format!("direction: {new_direction}");
+            harness.base_mut().mutate().set_attribute(id, name, &style);
+            direction = new_direction;
+        }
+        let id = harness.node("#t");
+        harness.base_mut().mutate().set_inner_html(id, text);
+        harness.pump();
+        assert_eq!(
+            arrangement(&harness),
+            arrangement(&load(&page(direction, text)))
+        );
+    }
+}
+
+/// Numbers with a box around a part of them, which has no space beside it.
+const NUMBERS: &[&str] = &[
+    "<u>12</u><b><u>%</u></b>",
+    "<b><u>12</u></b><u>%</u>",
+    "<b><u>$</u></b><u>12</u>",
+    "<u>$</u><b><u>12</u></b>",
+    "<u>12</u><b><u>€</u></b>",
+    "<u>3</u><b><u>rd</u></b>",
+    "<u>1</u><b><u>,</u></b><u>234</u>",
+    "<u>1,234</u><b><u>.50</u></b>",
+    "<u>12</u><b><u>:</u></b><u>30</u>",
+    "<b><u>-</u></b><u>5</u>",
+    "<u>+972</u><b><u>-3</u></b>",
+    "<u>12</u><b><u>34</u></b><u>56</u>",
+    "<u>12</u><b><i><u>%</u></i></b>",
+    "<u>12</u><b></b><u>%</u>",
+];
+
+#[test]
+fn a_side_never_changes_the_order_of_a_number() {
+    let order = |harness: &Harness| {
+        let mut words: Vec<_> = (harness.query_all("u").into_iter())
+            .map(|id| {
+                let rect = harness.base().get_client_bounding_rect(id).unwrap();
+                let text = harness.base().get_node(id).unwrap().text_content();
+                (rect.x, text)
+            })
+            .collect();
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+        words.into_iter().map(|word| word.1).collect::<Vec<_>>()
+    };
+    let mut changed = 0;
+    for number in NUMBERS {
+        for (before, after) in [
+            ("אבג ", " דהו"),
+            ("عربي ", " عربي"),
+            ("abc ", " def"),
+            ("אבג ", " def"),
+            ("", ""),
+        ] {
+            for direction in ["ltr", "rtl"] {
+                let page = |style: &str| {
+                    load(&format!(
+                        "<style>{style}</style><main dir={direction}>{before}{number}{after}</main>"
+                    ))
+                };
+                let (actual, expected) = (order(&page("")), order(&page("b, i { padding: 0 }")));
+                if actual != expected {
+                    println!(
+                        "DIFF {direction} {before}{number}{after} | {actual:?} | {expected:?}"
+                    );
+                    changed += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(changed, 0);
+}
+
+#[test]
+fn a_side_that_would_change_the_order_is_not_there() {
+    let page = |number: &str| {
+        format!("<main dir=rtl style='width: 400px; color: transparent'>אבג {number} דהו</main>")
+    };
+    let style = "style='padding: 0; border: solid red; border-width: 0 20px 0 10px'";
+    // The box has its side at the end of the number only
+    assert_eq!(red_widths(&page(&format!("12<b {style}>%</b>")), 0), [20]);
+    assert_eq!(red_widths(&page(&format!("<b {style}>$</b>12")), 0), [10]);
+    assert!(red_widths(&page(&format!("1<b {style}>,</b>234")), 0).is_empty());
+    assert_eq!(
+        red_widths(&page(&format!("<b {style}>12%</b>")), 0),
+        [10, 20]
+    );
+}
+
+#[test]
+fn many_numbers_in_a_paragraph_take_linear_time() {
+    let time = |count: usize| {
+        let style = "style='padding: 0 2px'";
+        let prices = [
+            format!("<b {style}>₪</b>12.50 "),
+            format!("12<b {style}>%</b> אבג "),
+            format!("<b {style}>1</b><b {style}>2</b><b {style}>3</b> "),
+            format!("<b {style}>abc</b> עד "),
+        ];
+        let page = format!("<main dir=rtl>{}</main>", prices.concat().repeat(count / 4));
+        let start = Instant::now();
+        let harness = load(&page);
+        let elapsed = start.elapsed();
+        assert!(!harness.query_all("b").is_empty());
+        elapsed
+    };
+    time(400);
+    let (short, long) = (time(5_000), time(20_000));
+    println!("5000: {short:?}, 20000: {long:?}");
+    assert!(long < 12 * short, "{short:?} {long:?}");
 }

@@ -1,7 +1,6 @@
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{FloatedBox, FontContext, InlineBox, LayoutContext, WhiteSpaceCollapse};
-use smallvec::SmallVec;
 use std::collections::HashMap;
 use style::dom::TDocument as _;
 use style::{
@@ -106,12 +105,11 @@ fn letter_direction(nodes: &crate::NodeTree, node: &crate::Node, last: bool) -> 
     let children = (node.before().into_iter())
         .chain(node.children.iter().copied())
         .chain(node.after());
-    let mut directions = children.map(|id| letter_direction(nodes, &nodes[id], last));
+    let direction = |id| letter_direction(nodes, &nodes[id], last);
     if last {
-        let directions: SmallVec<[_; 4]> = directions.collect();
-        directions.into_iter().rev().flatten().next()
+        children.rev().find_map(direction)
     } else {
-        directions.find_map(|it| it)
+        { children }.find_map(direction)
     }
 }
 
@@ -132,6 +130,7 @@ fn push_edge(builder: &mut Builder, boxes: &mut InlineBoxes, node: &crate::Node,
         is_end,
         text_index: 0,
         is_left: !is_end,
+        is_left_out: false,
     });
     if is_end {
         // The line may go on further than its room when it gets to such a margin. The direction of the
@@ -367,7 +366,9 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
     text_layout.offset_map = offset_map;
     let edges = inline_scratch.edges();
     for (edge, (text_index, is_left)) in text_layout.edges.iter_mut().zip(edges) {
-        (edge.text_index, edge.is_left) = (text_index, is_left);
+        edge.text_index = text_index;
+        edge.is_left = is_left.unwrap_or_default();
+        edge.is_left_out = is_left.is_none();
     }
     return;
 
