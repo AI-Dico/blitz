@@ -40,7 +40,10 @@ pub(crate) mod stylo {
 
     #[cfg(feature = "flexbox")]
     pub(crate) use style::{
-        computed_values::{flex_direction::T as FlexDirection, flex_wrap::T as FlexWrap},
+        computed_values::{
+            flex_direction::T as FlexDirection, flex_wrap::T as FlexWrap,
+            visibility::T as Visibility,
+        },
         values::generics::flex::GenericFlexBasis,
     };
     #[cfg(feature = "flexbox")]

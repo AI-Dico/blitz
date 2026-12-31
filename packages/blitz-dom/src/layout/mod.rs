@@ -591,26 +591,16 @@ impl LayoutPassState<'_> {
                         Some("hidden") => {
                             return taffy::LayoutOutput::HIDDEN;
                         }
-                        Some("checkbox") => {
+                        Some(kind @ ("checkbox" | "radio")) => {
+                            // Flex and grid containers can stretch it, so this is not in its style
+                            let size = if kind == "radio" { 18.0 } else { 20.0 };
                             return compute_leaf_layout(
                                 inputs,
                                 &node.layout_style(),
                                 resolve_calc_value,
-                                |_known_size, _available_space| {
-                                    let size = node.layout_style().size();
-                                    let width = size.width.resolve_or_zero(
-                                        inputs.parent_size.width,
-                                        resolve_calc_value,
-                                    );
-                                    let height = size.height.resolve_or_zero(
-                                        inputs.parent_size.height,
-                                        resolve_calc_value,
-                                    );
-                                    let min_size = width.min(height);
-                                    taffy::Size {
-                                        width: min_size,
-                                        height: min_size,
-                                    }
+                                |_known_size, _available_space| taffy::Size {
+                                    width: size,
+                                    height: size,
                                 },
                             );
                         }

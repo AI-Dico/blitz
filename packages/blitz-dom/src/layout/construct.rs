@@ -241,9 +241,13 @@ fn block_item_needs_wrap(child: &Node, display_outside: DisplayOutside, open: bo
 /// breaks the line as in browsers instead of becoming an item of its own
 /// that splits the text into separate items. (Chromium also wraps a `<br>`
 /// with no text before it; Firefox does not.)
-fn text_item_needs_wrap(child: &Node, _display_outside: DisplayOutside, open: bool) -> bool {
+///
+/// An element without a box does not split the text around it either.
+fn text_item_needs_wrap(child: &Node, display_outside: DisplayOutside, open: bool) -> bool {
     child.data.kind() == NodeKind::Text
-        || (open && child.data.is_element_with_tag_name(&local_name!("br")))
+        || (open
+            && (display_outside == DisplayOutside::None
+                || child.data.is_element_with_tag_name(&local_name!("br"))))
 }
 
 /// Push a single hoisted child, recursing through display:contents nodes and
@@ -290,7 +294,10 @@ fn push_hoisted_children_and_pseudos(
     let children = std::mem::take(&mut doc.nodes[container_node_id].children);
     for child_id in children.iter().copied() {
         let child = &doc.nodes[child_id];
-        if child.data.kind() == NodeKind::Comment || child.is_collapsible_whitespace_node() {
+        if child.data.kind() == NodeKind::Comment
+            || (child.is_collapsible_whitespace_node()
+                && !(wrap.is_some() && out.has_open_anon_block(doc)))
+        {
             continue;
         }
         push_hoisted_child(doc, child_id, out, wrap);
@@ -1141,9 +1148,12 @@ fn collect_complex_layout_children(
         // Skip comment nodes. Note that we do *not* skip `Display::None` nodes as they may need to be hidden.
         // Taffy knows how to deal with `Display::None` children.
         //
-        // Also hide all-whitespace flexbox children as these should be ignored
+        // Also hide all-whitespace flexbox children as these should be ignored, unless they continue the
+        // text of an item
         if child_node_kind == NodeKind::Comment
-            || (child_flow == ChildFlow::FlexOrGrid && is_whitespace_node)
+            || (child_flow == ChildFlow::FlexOrGrid
+                && is_whitespace_node
+                && !out.has_open_anon_block(doc))
         {
             // return;
         } else if display_inside == DisplayInside::Contents {

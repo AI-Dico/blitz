@@ -49,6 +49,8 @@ bitflags! {
         const IS_FIELDSET = 1 << 9;
         /// Whether the node is the rendered legend of a fieldset
         const IS_RENDERED_LEGEND = 1 << 10;
+        /// Whether the node is a checkbox or a radio button
+        const IS_CHECKBOX_OR_RADIO = 1 << 11;
     }
 }
 
@@ -632,6 +634,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
                 align.safety = taffy::AlignmentSafety::Safe;
             }
         }
+        // As a block it keeps its own width
+        if self.flags.contains(StyleFlags::IS_CHECKBOX_OR_RADIO) {
+            align.get_or_insert(taffy::AlignItems::START);
+        }
         align
     }
 
@@ -717,6 +723,16 @@ impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffySt
 // FlexboxItemStyle impl
 #[cfg(feature = "flexbox")]
 impl<T: Deref<Target = ComputedValues>> taffy::FlexboxItemStyle for TaffyStyloStyle<T> {
+    #[inline]
+    fn is_table(&self) -> bool {
+        convert::is_table(self.effective_display())
+    }
+
+    #[inline]
+    fn is_collapsed(&self) -> bool {
+        self.style.clone_visibility() == stylo::Visibility::Collapse
+    }
+
     #[inline]
     fn flex_basis(&self) -> taffy::Dimension {
         convert::flex_basis(&self.style.get_position().flex_basis)

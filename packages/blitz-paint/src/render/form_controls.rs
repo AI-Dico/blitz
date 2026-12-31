@@ -3,7 +3,7 @@ use crate::color::{Color, ToColorColor as _};
 use anyrender::{AntiAliasing, PaintScene};
 use blitz_dom::CopyStyleGetters;
 use blitz_dom::local_name;
-use kurbo::{Affine, BezPath, Cap, Circle, Join, Point, RoundedRect, Stroke, Vec2};
+use kurbo::{Affine, BezPath, Cap, Circle, Join, Point, Rect, RoundedRect, Stroke, Vec2};
 use peniko::Fill;
 
 impl ElementCx<'_, '_> {
@@ -25,12 +25,13 @@ impl ElementCx<'_, '_> {
             self.style.clone_color().as_srgb_color()
         };
 
-        let width = self.frame.border_box.width();
-        let height = self.frame.border_box.height();
-        let min_dimension = width.min(height);
+        // The largest square that fits, in the middle of the box
+        let border_box = self.frame.border_box;
+        let min_dimension = border_box.width().min(border_box.height());
         let scale = (min_dimension - 4.0).max(0.0) / 16.0;
 
-        let frame = self.frame.border_box.to_rounded_rect(scale * 2.0);
+        let frame = Rect::from_center_size(border_box.center(), (min_dimension, min_dimension))
+            .to_rounded_rect(scale * 2.0);
 
         match type_attr {
             Some("checkbox") => {
@@ -68,7 +69,11 @@ fn draw_checkbox(
         path.line_to((6.0, 13.0));
         path.line_to((14.0, 2.0));
 
-        path.apply_affine(Affine::translate(Vec2 { x: 2.0, y: 1.0 }).then_scale(scale));
+        path.apply_affine(
+            Affine::translate(Vec2 { x: 2.0, y: 1.0 })
+                .then_scale(scale)
+                .then_translate(frame.origin().to_vec2()),
+        );
 
         let style = Stroke {
             width: 2.0 * scale,
