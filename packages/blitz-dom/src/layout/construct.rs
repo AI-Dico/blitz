@@ -1,5 +1,4 @@
 use blitz_traits::node_id::NodeId;
-use core::str;
 use std::sync::Arc;
 use stylo_taffy::CopyStyleGetters;
 
@@ -729,19 +728,15 @@ fn collect_layout_children_with_wrap(
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
         if matches!(tag_name, "input" | "textarea") {
-            let type_attr: Option<&str> = doc.nodes[container_node_id]
-                .data
-                .downcast_element()
-                .and_then(|el| el.attr(local_name!("type")));
+            let kind = el.input_type();
             if tag_name == "textarea" {
                 create_text_editor(doc, container_node_id, true, false);
                 return;
             } else if el.is_text_input() {
-                let is_password =
-                    type_attr.is_some_and(|kind| kind.eq_ignore_ascii_case("password"));
+                let is_password = kind == Some("password");
                 create_text_editor(doc, container_node_id, false, is_password);
                 return;
-            } else if matches!(type_attr, Some("checkbox" | "radio")) {
+            } else if matches!(kind, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
                 return;
             }
@@ -1613,18 +1608,25 @@ pub(crate) fn find_inline_layout_embedded_boxes(
         match &node.data {
             NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                 // if the input type is hidden, hide it
-                if *element_data.name.local == *"input" {
-                    if let Some("hidden") = element_data.attr(local_name!("type")) {
-                        doc.discard_layout_box(node_id);
-                        return;
+                if element_data.input_type() == Some("hidden") {
+                    if let Some((_, gap)) = open_table {
+                        gap.push(node_id);
                     }
+                    doc.discard_layout_box(node_id);
+                    return;
                 }
 
                 let display = node.display_style().unwrap_or(Display::inline());
 
                 let tag = &element_data.name.local;
                 let child_parent = match (display.outside(), display.inside()) {
-                    (DisplayOutside::None, DisplayInside::None) => None,
+                    (DisplayOutside::None, DisplayInside::None) => {
+                        // Like white space, it does not split a run of table parts
+                        if let Some((_, gap)) = open_table {
+                            gap.push(node_id);
+                        }
+                        None
+                    }
                     (DisplayOutside::None, DisplayInside::Contents) => Some(parent_id),
                     (DisplayOutside::Inline, DisplayInside::Flow)
                         if !node.is_inline_box_element() =>

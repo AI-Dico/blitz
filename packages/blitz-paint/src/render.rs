@@ -545,8 +545,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Hide inputs with type=hidden
         // Implemented here rather than using the style engine for performance reasons
-        if node.data.is_element_with_tag_name(&local_name!("input"))
-            && node.attr(local_name!("type")) == Some("hidden")
+        if node
+            .element_data()
+            .is_some_and(|el| el.input_type() == Some("hidden"))
         {
             return;
         }

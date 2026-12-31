@@ -275,7 +275,7 @@ fn implicit_form_submission(doc: &mut BaseDocument, text_target: NodeId, timesta
         .filter(|element_data| {
             element_data.attr(local_name!("type")).is_some_and(|t| {
                 matches!(
-                    t,
+                    t.to_ascii_lowercase().as_str(),
                     "text"
                         | "search"
                         | "email"

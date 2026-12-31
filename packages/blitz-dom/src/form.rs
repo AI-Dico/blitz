@@ -221,7 +221,7 @@ impl BaseDocument {
                 let mut default_checked = element.has_attr(local_name!("checked"));
                 // Controls come from a hash map, but the last checked radio in tree order wins.
                 if default_checked
-                    && element.attr(local_name!("type")) == Some("radio")
+                    && element.input_type() == Some("radio")
                     && let Some(name) = element.attr(local_name!("name")).filter(|s| !s.is_empty())
                 {
                     let winner = radio_defaults.entry(name.to_owned()).or_insert(id);
@@ -436,7 +436,7 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
             continue;
         }
 
-        let element_type = element.attr(local_name!("type"));
+        let element_type = element.input_type();
 
         //  If any of the following are true:
         //   field has a datalist element ancestor;
@@ -449,11 +449,10 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
             || element.attr(local_name!("disabled")).is_some()
             || element.is_reset_button()
             || (element.name.local == local_name!("button") && node.id != submitter_id)
-            || element.name.local == local_name!("input")
-                && ((matches!(element_type, Some("checkbox" | "radio"))
-                    && !element.checkbox_input_checked().unwrap_or(false))
-                    || element_type == Some("button")
-                    || (element.is_submit_button() && node.id != submitter_id))
+            || (matches!(element_type, Some("checkbox" | "radio"))
+                && !element.checkbox_input_checked().unwrap_or(false))
+            || element_type == Some("button")
+            || (element.is_submit_button() && node.id != submitter_id)
         {
             continue;
         }
@@ -494,9 +493,7 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
         //  and append it to entry list.
 
         // Otherwise, if the field element is an input element whose type attribute is in the Checkbox state or the Radio Button state, then:
-        if element.name.local == local_name!("input")
-            && matches!(element_type, Some("checkbox" | "radio"))
-        {
+        if matches!(element_type, Some("checkbox" | "radio")) {
             // If the field element has a value attribute specified, then let value be the value of that attribute; otherwise, let value be the string "on".
             let value = element.attr(local_name!("value")).unwrap_or("on");
             // Create an entry with name and value, and append it to entry list.
@@ -505,7 +502,7 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
         }
         // Otherwise, if the field element is an input element whose type attribute is in the File Upload state, then:
         #[cfg(feature = "file-input")]
-        if element.name.local == local_name!("input") && matches!(element_type, Some("file")) {
+        if element_type == Some("file") {
             // If there are no selected files, then create an entry with name and a new File object with an empty name, application/octet-stream as type, and an empty body, and append it to entry list.
             let Some(files) = element.file_data() else {
                 create_entry(name, EntryValue::EmptyFile);
@@ -523,10 +520,7 @@ fn construct_entry_list(doc: &BaseDocument, form_id: NodeId, submitter_id: NodeI
             continue;
         }
         //Otherwise, if the field element is an input element whose type attribute is in the Hidden state and name is an ASCII case-insensitive match for "_charset_":
-        if element.name.local == local_name!("input")
-            && element_type == Some("hidden")
-            && name.eq_ignore_ascii_case("_charset_")
-        {
+        if element_type == Some("hidden") && name.eq_ignore_ascii_case("_charset_") {
             // Let charset be the name of encoding.
             let charset = "UTF-8"; // TODO: Support multiple encodings.
             // Create an entry with name and charset, and append it to entry list.

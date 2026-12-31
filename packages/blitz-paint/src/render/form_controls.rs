@@ -15,7 +15,6 @@ impl ElementCx<'_, '_> {
             return;
         };
 
-        let type_attr = self.node.attr(local_name!("type"));
         let disabled = self.node.attr(local_name!("disabled")).is_some();
 
         // TODO this should be coming from css accent-color, but I couldn't find how to retrieve it
@@ -33,7 +32,7 @@ impl ElementCx<'_, '_> {
         let frame = Rect::from_center_size(border_box.center(), (min_dimension, min_dimension))
             .to_rounded_rect(scale * 2.0);
 
-        match type_attr {
+        match self.element.input_type() {
             Some("checkbox") => {
                 draw_checkbox(scene, checked, frame, self.transform, accent_color, scale);
             }
