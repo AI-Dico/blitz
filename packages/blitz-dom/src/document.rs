@@ -428,6 +428,8 @@ pub struct BaseDocument {
     pub(crate) has_changes: bool,
     /// Set of changed nodes for updating the accessibility tree
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
+    /// Whether there may be list items
+    pub(crate) has_list_items: bool,
 
     /// Nodes that contain custom widgets
     #[cfg(feature = "custom-widget")]
@@ -636,6 +638,7 @@ impl BaseDocument {
 
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
+            has_list_items: false,
             #[cfg(feature = "svg")]
             svg_parser: config.svg_parser,
             image_cache: HashMap::new(),
