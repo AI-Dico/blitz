@@ -205,3 +205,4 @@ fn all_test_files_are_included() {
         }
     }
 }
+mod visible_in_hidden;
