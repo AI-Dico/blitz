@@ -3,6 +3,8 @@
 use crate::nsname;
 use html_escape::{encode_quoted_attribute_to_string, encode_text_to_string};
 use markup5ever::{Namespace, QualName, local_name, ns};
+#[cfg(feature = "svg")]
+use style::values::computed::Overflow;
 use style_traits::values::ToCss;
 use stylo_taffy::CopyStyleGetters;
 
@@ -29,6 +31,8 @@ struct SerializeOpts {
     /// Turn off the `text-decoration` of elements with `display: contents`: they have no box to
     /// propagate it from, which usvg does not know
     skip_boxless_decoration: bool,
+    /// Written as the `width` and `height` of the root, in place of its own
+    svg_size: Option<taffy::Size<f32>>,
 }
 
 const NO_DECORATION: &str = "text-decoration:none!important";
@@ -42,6 +46,7 @@ impl SerializeOpts {
             skip_root_transform: false,
             skip_root_background: false,
             skip_boxless_decoration: false,
+            svg_size: None,
         }
     }
 }
@@ -166,6 +171,12 @@ impl Node {
     /// `currentColor` resolved against each element's computed `color`.
     #[cfg(feature = "svg")]
     pub fn svg_source(&self) -> String {
+        self.svg_source_with_size(None)
+    }
+
+    /// [`Self::svg_source`] with this size in CSS px instead of the `width` and `height` attributes.
+    #[cfg(feature = "svg")]
+    pub(crate) fn svg_source_with_size(&self, size: Option<taffy::Size<f32>>) -> String {
         let mut output = String::new();
         let opts = SerializeOpts {
             style: OutputStyle::Normal,
@@ -174,6 +185,7 @@ impl Node {
             skip_root_transform: true,
             skip_root_background: true,
             skip_boxless_decoration: true,
+            svg_size: size,
         };
         self.write_outer_html_in_style(&mut output, opts, 0);
         output
@@ -259,8 +271,34 @@ impl Node {
                         .primary_styles()
                         .is_some_and(|style| style.clone_display().is_contents());
 
+                let svg_size = opts.svg_size.filter(|_| nesting == 0);
+                if let Some(taffy::Size { width, height }) = svg_size {
+                    writer.push_str(&format!(" width=\"{width}\" height=\"{height}\""));
+                }
+
+                // Like in browsers, a nested `<svg>` without a size is as large as the one around it,
+                // and clips. usvg only clips one with a size.
+                #[cfg(feature = "svg")]
+                if opts.xml_namespaces
+                    && nesting > 0
+                    && data.name.expanded() == nsname!(svg:"svg")
+                    && (self.primary_styles())
+                        .is_some_and(|style| style.clone_overflow_x() != Overflow::Visible)
+                {
+                    for name in [local_name!("width"), local_name!("height")] {
+                        if data.attr(name.clone()).is_none() {
+                            writer.push_str(&format!(" {name}=\"100%\""));
+                        }
+                    }
+                }
+
                 let mut declared_prefixes = Vec::new();
                 for attr in data.attrs() {
+                    if svg_size.is_some()
+                        && matches!(attr.name.expanded(), nsname!("width") | nsname!("height"))
+                    {
+                        continue;
+                    }
                     if opts.skip_root_transform
                         && nesting == 0
                         && attr.name.expanded() == nsname!("transform")

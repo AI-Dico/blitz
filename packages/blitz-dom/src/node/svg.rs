@@ -113,6 +113,21 @@ impl SvgIntrinsicDimensions {
     }
 }
 
+/// An absolute length in CSS px. The others are left to the style of the element.
+fn absolute_px(length: svgtypes::Length) -> Option<f32> {
+    use svgtypes::LengthUnit;
+    let unit = match length.unit {
+        LengthUnit::None | LengthUnit::Px => 1.0,
+        LengthUnit::In => 96.0,
+        LengthUnit::Cm => 96.0 / 2.54,
+        LengthUnit::Mm => 96.0 / 25.4,
+        LengthUnit::Pt => 96.0 / 72.0,
+        LengthUnit::Pc => 16.0,
+        LengthUnit::Em | LengthUnit::Ex | LengthUnit::Percent => return None,
+    };
+    Some((length.number * unit) as f32)
+}
+
 /// A parsed SVG image.
 ///
 /// usvg always resolves the root `<svg>` to a concrete [`usvg::Tree::size`],
@@ -194,6 +209,23 @@ impl SvgImageData {
         self.intrinsic_dimensions
             .view_box
             .map(|view_box| view_box.width() / view_box.height())
+    }
+
+    /// The intrinsic dimensions of an inline `<svg>`. Without a `viewBox`, [`usvg::Tree::size`] is
+    /// the size of its box, and it has no aspect ratio unless both attributes are absolute lengths.
+    pub(crate) fn inline_intrinsic_sizes(&self) -> (Option<f32>, Option<f32>, Option<f32>) {
+        let (width, height) = match self.viewbox_aspect_ratio() {
+            Some(_) => (self.intrinsic_width(), self.intrinsic_height()),
+            None => (
+                self.intrinsic_dimensions.width.and_then(absolute_px),
+                self.intrinsic_dimensions.height.and_then(absolute_px),
+            ),
+        };
+        let ratio = match (width, height) {
+            (Some(width), Some(height)) => Some(width / height),
+            _ => self.viewbox_aspect_ratio(),
+        };
+        (width, height, ratio)
     }
 
     /// The transform from the rendered tree (in [`usvg::Tree::size`] units) to a

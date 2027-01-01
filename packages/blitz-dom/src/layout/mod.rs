@@ -57,6 +57,20 @@ const DEFAULT_OBJECT_SIZE: taffy::Size<f32> = taffy::Size {
     height: 150.0,
 };
 
+/// The size in CSS px of an inline `<svg>` where neither its style nor its `viewBox` says anything: 100% of
+/// the viewport for the root element, like in browsers, and the default object size otherwise.
+#[cfg(feature = "svg")]
+pub(crate) fn default_svg_size(doc: &BaseDocument, node_id: DomNodeId) -> taffy::Size<f32> {
+    if !doc.is_root_element(node_id) {
+        return DEFAULT_OBJECT_SIZE;
+    }
+    let size = doc.stylist.device().au_viewport_size();
+    taffy::Size {
+        width: size.width.to_f32_px(),
+        height: size.height.to_f32_px(),
+    }
+}
+
 /// The intrinsic dimensions and default object size for a replaced element
 /// whose intrinsic dimensions are determined by its tag: an image with no
 /// loaded resource has no intrinsic dimensions and a zero default object size;
@@ -487,6 +501,14 @@ impl LayoutPassState<'_> {
         block_ctx: Option<&mut BlockContext<'_>>,
     ) -> taffy::tree::LayoutOutput {
         let orthogonal_percent_basis = self.orthogonal_percent_basis_of(dom_node_id(node_id));
+        #[cfg(feature = "svg")]
+        let root_svg_size = {
+            let dom_id = dom_node_id(node_id);
+            let is_svg = self.nodes[dom_id]
+                .data
+                .is_element_with_tag_name(&local_name!("svg"));
+            (is_svg && self.doc.is_root_element(dom_id)).then(|| default_svg_size(self.doc, dom_id))
+        };
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
@@ -501,6 +523,10 @@ impl LayoutPassState<'_> {
 
             (font_size, line_height)
         });
+        #[cfg(feature = "svg")]
+        let zoom = node
+            .primary_styles()
+            .map_or(1.0, |style| style.effective_zoom.value());
         let font_size = font_styles.map(|s| s.0);
         let resolved_line_height = font_styles.map(|s| s.1);
         let is_replaced = node.is_replaced_element();
@@ -653,6 +679,26 @@ impl LayoutPassState<'_> {
                                         ratio: Some(width / height),
                                     },
                                     DEFAULT_OBJECT_SIZE,
+                                )
+                            }
+                            // An `<svg>` as the root element fills the viewport in each axis
+                            // without a size, whatever its `viewBox`
+                            #[cfg(feature = "svg")]
+                            ImageData::Svg(_) if root_svg_size.is_some() => {
+                                (IntrinsicSizes::default(), root_svg_size.unwrap())
+                            }
+                            #[cfg(feature = "svg")]
+                            ImageData::Svg(svg)
+                                if element_data.name.local == local_name!("svg") =>
+                            {
+                                let (width, height, ratio) = svg.inline_intrinsic_sizes();
+                                (
+                                    IntrinsicSizes {
+                                        width: width.map(|it| it * zoom),
+                                        height: height.map(|it| it * zoom),
+                                        ratio,
+                                    },
+                                    DEFAULT_OBJECT_SIZE.map(|it| it * zoom),
                                 )
                             }
                             #[cfg(feature = "svg")]

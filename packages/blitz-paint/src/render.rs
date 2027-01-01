@@ -1863,12 +1863,18 @@ impl ElementCx<'_, '_> {
         let x = x + x_offset.px() as f64;
         let y = y + y_offset.px() as f64;
 
-        let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
+        let is_inline = self.node.data.is_element_with_tag_name(&local_name!("svg"));
+        // Only a `viewBox` scales the content of an inline `<svg>` to its size, and `zoom` does
+        let viewport = if is_inline && svg.viewbox_aspect_ratio().is_none() {
+            Affine::scale(self.style.effective_zoom.value().into())
+        } else {
+            svg_viewport_affine(svg, paint_size.width, paint_size.height)
+        };
         let transform = self.transform * Affine::translate(Vec2 { x, y }) * viewport;
 
         // An inline `<svg>`'s `transform` attribute is applied inside the tree, so its
         // viewport clip is left to `overflow`.
-        if self.node.data.is_element_with_tag_name(&local_name!("svg")) {
+        if is_inline {
             self.with_replaced_content_clip(
                 scene,
                 container_size,

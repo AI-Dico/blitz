@@ -421,6 +421,9 @@ pub struct BaseDocument {
     pub(crate) parser_form_owners: HashMap<NodeId, NodeId>,
     /// Nodes that contain sub documents
     pub(crate) sub_document_nodes: HashSet<NodeId>,
+    /// The size in CSS px that the content of each inline `<svg>` without a `viewBox` was parsed for
+    #[cfg(feature = "svg")]
+    pub(crate) inline_svg_sizes: HashMap<NodeId, taffy::Size<f32>>,
     /// Load state (abort controller and in-flight request id) for each
     /// `<iframe>` element whose sub-document is loaded automatically
     pub(crate) iframe_loads: HashMap<NodeId, crate::iframe::IframeLoad>,
@@ -629,6 +632,8 @@ impl BaseDocument {
             subdoc_is_animating: false,
             has_canvas: false,
             sub_document_nodes: HashSet::new(),
+            #[cfg(feature = "svg")]
+            inline_svg_sizes: HashMap::new(),
             iframe_loads: HashMap::new(),
 
             #[cfg(feature = "custom-widget")]
@@ -1465,6 +1470,11 @@ impl BaseDocument {
 
     pub fn root_element(&self) -> &Node {
         self.try_root_element().unwrap()
+    }
+
+    #[cfg(feature = "svg")]
+    pub(crate) fn is_root_element(&self, node_id: NodeId) -> bool {
+        self.try_root_element().is_some_and(|it| it.id == node_id)
     }
 
     pub fn create_node(&mut self, node_data: NodeData) -> NodeId {

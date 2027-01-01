@@ -534,6 +534,102 @@ fn classify_flow_children(
     }
 }
 
+/// Parses an inline `<svg>`. Without a `viewBox`, its content is not scaled to its box, and usvg has
+/// to know the size in CSS px of the box for percentages. That `size` is a guess before layout, see
+/// [`BaseDocument::resolve_inline_svg_sizes`].
+#[cfg(feature = "svg")]
+fn parse_inline_svg(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    size: Option<taffy::Size<f32>>,
+) -> Result<crate::SvgImageData, String> {
+    let node = &doc.nodes[node_id];
+    let source = node.svg_source_with_size(size);
+    let context = crate::util::SvgContext::Inline(doc);
+    let result = crate::util::parse_svg(source.as_bytes(), &doc.font_ctx, Some(context));
+    #[cfg(feature = "tracing")]
+    if let Err(err) = &result {
+        tracing::warn!(?node_id, html = source, error = ?err, "SVG parse failed");
+    }
+    let mut svg = result?;
+    if size.is_some() {
+        // The size in the source is not what the element declares
+        let declared = |name| node.attr(name)?.parse().ok();
+        svg.intrinsic_dimensions.width = declared(local_name!("width"));
+        svg.intrinsic_dimensions.height = declared(local_name!("height"));
+    }
+    Ok(svg)
+}
+
+/// The size in CSS px of an inline `<svg>` without a `viewBox`, as far as its style tells.
+#[cfg(feature = "svg")]
+fn guess_inline_svg_size(doc: &BaseDocument, node_id: NodeId) -> Option<taffy::Size<f32>> {
+    use style::values::{computed::Size, generics::length::GenericSize};
+    let node = &doc.nodes[node_id];
+    let has_view_box = node
+        .attr(local_name!("viewBox"))
+        .is_some_and(|value| value.parse::<svgtypes::ViewBox>().is_ok());
+    if has_view_box {
+        return None;
+    }
+    let style = node.primary_styles()?;
+    let zoom = style.effective_zoom.value();
+    let default = crate::layout::default_svg_size(doc, node_id);
+    let length = |size: &Size, default: f32| {
+        let length = match size {
+            GenericSize::LengthPercentage(size) => size.0.to_length().map(|it| it.px() / zoom),
+            _ => None,
+        };
+        // usvg refuses an empty image, and the viewport can be empty before the window is there
+        [length, Some(default)]
+            .into_iter()
+            .flatten()
+            .find(|it| *it > 0.0)
+            .unwrap_or(1.0)
+    };
+    let position = style.get_position();
+    Some(taffy::Size {
+        width: length(&position.width, default.width),
+        height: length(&position.height, default.height),
+    })
+}
+
+impl BaseDocument {
+    /// Parses the inline `<svg>`s again whose size is not the one their content was parsed for.
+    /// This doesn't change the layout.
+    #[cfg(feature = "svg")]
+    pub(crate) fn resolve_inline_svg_sizes(&mut self) {
+        let mut sizes = std::mem::take(&mut self.inline_svg_sizes);
+        sizes.retain(|&node_id, parsed| {
+            let Some(node) = self.nodes.get(node_id) else {
+                return false;
+            };
+            let Some(zoom) = node.primary_styles().map(|it| it.effective_zoom.value()) else {
+                return true;
+            };
+            let layout = node.final_layout();
+            let size = taffy::Size {
+                width: layout.content_box_width() / zoom,
+                height: layout.content_box_height() / zoom,
+            };
+            let is_same = |a: f32, b: f32| (a - b).abs() < 0.01;
+            if !(size.width > 0.0 && size.height > 0.0)
+                || is_same(size.width, parsed.width) && is_same(size.height, parsed.height)
+            {
+                return true;
+            }
+            *parsed = size;
+            if let Ok(svg) = parse_inline_svg(self, node_id, Some(size)) {
+                let element = self.nodes[node_id].element_data_mut().unwrap();
+                element.special_data =
+                    SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
+            }
+            true
+        });
+        self.inline_svg_sizes = sizes;
+    }
+}
+
 pub(crate) fn collect_layout_children(
     doc: &mut BaseDocument,
     container_node_id: NodeId,
@@ -751,42 +847,24 @@ fn collect_layout_children_with_wrap(
 
         #[cfg(feature = "svg")]
         if matches!(tag_name, "svg") {
-            let outer_html = doc.get_node(container_node_id).unwrap().svg_source();
-
             // Remove contruction damage from subtree
             doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
                 doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
             });
 
-            match crate::util::parse_svg(
-                outer_html.as_bytes(),
-                &doc.font_ctx,
-                Some(crate::util::SvgContext::Inline(doc)),
-            ) {
-                Ok(svg) => {
-                    doc.get_node_mut(container_node_id)
-                        .unwrap()
-                        .element_data_mut()
-                        .unwrap()
-                        .special_data =
-                        SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
-                }
-                Err(err) => {
-                    doc.nodes[container_node_id]
-                        .element_data_mut()
-                        .unwrap()
-                        .special_data = SpecialElementData::None;
-                    #[cfg(feature = "tracing")]
-                    tracing::warn!(
-                        node_id = ?container_node_id,
-                        html = outer_html,
-                        error = ?err,
-                        "SVG parse failed",
-                    );
-                    #[cfg(not(feature = "tracing"))]
-                    let _ = err;
-                }
+            let size = guess_inline_svg_size(doc, container_node_id);
+            let data = match parse_inline_svg(doc, container_node_id, size) {
+                Ok(svg) => SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg))),
+                Err(_) => SpecialElementData::None,
             };
+            match size {
+                Some(size) => doc.inline_svg_sizes.insert(container_node_id, size),
+                None => doc.inline_svg_sizes.remove(&container_node_id),
+            };
+            doc.nodes[container_node_id]
+                .element_data_mut()
+                .unwrap()
+                .special_data = data;
             return;
         }
     }

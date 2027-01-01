@@ -284,6 +284,17 @@ pub fn compute_replaced_layout(
     )
     .maybe_max(min_size);
 
+    // A percentage of a width that depends on this one is zero in the min-content contribution,
+    // which the parent can't tell from the content size.
+    // See https://www.w3.org/TR/css-sizing-3/#replaced-percentage-min-contribution
+    let is_compressible = available_space.width == AvailableSpace::MinContent
+        && parent_size.width.is_none()
+        && style_size.width.is_some()
+        && size_style
+            .width
+            .maybe_resolve(None, &resolve_calc_value)
+            .is_none();
+
     // For ContentSize mode, ignore preferred/min size styles in the axis being measured: the
     // parent layout algorithm applies them itself, and content-based measurement should return
     // the content size (the intrinsic size for replaced elements). Constraints in the opposite
@@ -292,7 +303,9 @@ pub fn compute_replaced_layout(
     if sizing_mode == SizingMode::ContentSize {
         match requested_axis {
             RequestedAxis::Horizontal => {
-                style_size.width = None;
+                if !is_compressible {
+                    style_size.width = None;
+                }
                 min_size.width = None;
             }
             RequestedAxis::Vertical => {
@@ -320,6 +333,10 @@ pub fn compute_replaced_layout(
             .maybe_clamp(min_size, style_max_size)
             .maybe_apply_aspect_ratio(aspect_ratio)
             .unwrap_or(inherent_size);
+        let transferred = Size {
+            width: (style_size.width.filter(|_| is_compressible)).unwrap_or(transferred.width),
+            height: transferred.height,
+        };
 
         // Known axes are authoritative (already resolved by the parent); only the axis
         // derived via aspect-ratio transfer (or falling back to the intrinsic size) is
@@ -331,16 +348,21 @@ pub fn compute_replaced_layout(
         return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
     }
 
-    let unclamped_size = if style_size.width.is_some() | style_size.height.is_some() {
-        style_size
+    // The table of CSS 2 below is for an element where both `width` and `height` are `auto`. Else
+    // the size given in an axis is clamped first, and then only that is transferred.
+    // See https://www.w3.org/TR/CSS22/visudet.html#min-max-widths
+    if style_size.width.is_some() | style_size.height.is_some() {
+        let size = style_size
+            .maybe_clamp(min_size, max_size)
             .maybe_apply_aspect_ratio(aspect_ratio)
             .unwrap_or(inherent_size)
-    } else {
-        inherent_size
-    };
+            .maybe_clamp(min_size, max_size)
+            .map(|s| s.max(0.0));
+        return LayoutOutput::from_sizes(size + pb_sum, overflow_rect_for(size));
+    }
 
     // Floor size at zero
-    let size = unclamped_size.map(|s| s.max(0.0));
+    let size = inherent_size.map(|s| s.max(0.0));
 
     // Violations
     let width_violation = if size.width < min_size.width.unwrap_or(0.0) {

@@ -146,6 +146,8 @@ impl BaseDocument {
 
         // Next we resolve layout with the data resolved by stlist
         self.resolve_layout();
+        #[cfg(feature = "svg")]
+        self.resolve_inline_svg_sizes();
         self.clamp_viewport_scroll();
         self.clamp_scroll_animation();
         self.queue_scrollend_events();
