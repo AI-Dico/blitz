@@ -80,7 +80,8 @@ fn edges_in_text(nodes: &crate::NodeTree, node: &crate::Node, is_embedded: bool)
     }
     let is_end = edges[1];
     let is_rtl = node.inline_box_style().direction().is_rtl();
-    let has_other = || letter_direction(nodes, node, is_end).is_some_and(|it| it != Some(is_rtl));
+    // Without a letter, the text around the box can decide
+    let has_other = || letter_direction(nodes, node, is_end) != Some(Some(is_rtl));
     if is_embedded || embedding(node).is_some() || has_other() {
         [true; 2]
     } else {

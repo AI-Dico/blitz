@@ -2034,17 +2034,10 @@ impl Node {
             if let Some(ild) = element_data.inline_layout_data.as_ref() {
                 let y = y - ild.block_offset;
 
-                // Controls have no width, so the text at this point is beside them
-                let text_cluster = || {
-                    let (mut cluster, _side) = self.text_cluster_at_point(x, y, true)?;
-                    while ild.is_bidi_control(cluster.text_range().start) {
-                        cluster = cluster.next_visual()?;
-                    }
-                    Some(cluster)
-                };
                 if !clips_point
-                    && let Some(cluster) = text_cluster()
+                    && let Some((cluster, _side)) = self.text_cluster_at_point(x, y, true)
                     && !ild.is_edge_char(cluster.text_range().start)
+                    && !ild.is_bidi_control(cluster.text_range().start)
                 {
                     let node_id = cluster.style().brush.id;
                     if let Some(text_node) = self.tree().get(node_id).map(Node::inline_text_owner)
@@ -2129,7 +2122,8 @@ impl Node {
         y: f32,
         exact: bool,
     ) -> Option<(Cluster<'_, super::TextBrush>, ClusterSide)> {
-        let layout = &self.element_data()?.inline_layout_data.as_ref()?.layout;
+        let text = self.element_data()?.inline_layout_data.as_ref()?;
+        let layout = &text.layout;
         let scale = layout.scale();
         let (x, y) = (x * scale, y * scale);
         if self.flags.contains(NodeFlags::HAS_STICKY_INLINES) {
@@ -2169,6 +2163,7 @@ impl Node {
         } else {
             Cluster::from_point(layout, x, y)
         }?;
+        let hit = text.beside_bidi_controls(hit);
         let id = hit.0.style().brush.id;
         let offset = self
             .tree()

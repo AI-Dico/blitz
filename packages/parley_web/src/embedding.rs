@@ -84,9 +84,15 @@ pub(crate) fn is_isolate_control(c: char) -> bool {
     matches!(c, LRI..=PDI)
 }
 
-/// The length of the first paragraph of `text` with what ends it.
+/// Whether a forced line break at `c` ends the paragraph, after which the open embeddings start again.
+/// The other characters that [end one](ends_paragraph) have the algorithm end them for good.
+pub(crate) fn is_paragraph_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{2029}')
+}
+
+/// The length of `text` up to its first paragraph break, and with that.
 pub(crate) fn paragraph_len(text: &str) -> usize {
-    let Some(end) = text.find(ends_paragraph) else {
+    let Some(end) = text.find(is_paragraph_break) else {
         return text.len();
     };
     let rest = &text[end..];

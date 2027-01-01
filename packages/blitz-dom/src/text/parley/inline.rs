@@ -1,5 +1,5 @@
 use blitz_traits::node_id::NodeId;
-use parley::ContentWidths;
+use parley::{Cluster, ClusterSide, ContentWidths};
 
 use super::TextBrush;
 
@@ -114,6 +114,35 @@ impl TextLayout {
             .is_some_and(|i| byte_index < self.bidi_controls[i] + InlineEdge::TEXT_LEN)
     }
 
+    /// The cluster next to the characters for `unicode-bidi` if `hit` is one of these. They have no
+    /// width, so that is what is at the same point. A line can have nothing else though.
+    pub(crate) fn beside_bidi_controls<'a>(
+        &self,
+        hit: (Cluster<'a, TextBrush>, ClusterSide),
+    ) -> (Cluster<'a, TextBrush>, ClusterSide) {
+        let is_control = |it: &Cluster<'a, TextBrush>| self.is_bidi_control(it.text_range().start);
+        if !is_control(&hit.0) {
+            return hit;
+        }
+        let line = hit.0.path().line_index();
+        let is_on_line = |it: &Cluster<'a, TextBrush>| it.path().line_index() == line;
+        let mut next = hit.0.next_visual().filter(is_on_line);
+        while let Some(cluster) = next {
+            if !is_control(&cluster) {
+                return (cluster, ClusterSide::Left);
+            }
+            next = cluster.next_visual().filter(is_on_line);
+        }
+        let mut previous = hit.0.previous_visual().filter(is_on_line);
+        while let Some(cluster) = previous {
+            if !is_control(&cluster) {
+                return (cluster, ClusterSide::Right);
+            }
+            previous = cluster.previous_visual().filter(is_on_line);
+        }
+        hit
+    }
+
     /// Whether `byte_index` of `text` is in an edge of an inline box.
     pub(crate) fn is_edge_char(&self, byte_index: usize) -> bool {
         self.edges
@@ -128,12 +157,10 @@ impl TextLayout {
         self.text
             .get(byte_index..)
             .is_some_and(|rest| rest.starts_with(INLINE_BOX_CHAR))
-            && (self
-                .boxes
-                .iter()
-                .any(|b| b.text_index == byte_index && b.kind == InlineLayoutBoxKind::Inline)
-                || self.is_edge_char(byte_index)
-                || self.is_bidi_control(byte_index))
+            && (self.is_edge_char(byte_index)
+                || self.is_bidi_control(byte_index)
+                || (self.boxes.iter())
+                    .any(|b| b.text_index == byte_index && b.kind == InlineLayoutBoxKind::Inline))
     }
 
     /// The byte index in `text` of the U+FFFC character that stands in for `node_id`, if it is

@@ -815,3 +815,44 @@ fn embeddings_are_like_controls_in_the_text() {
         assert_eq!(lines, plain.len(), "{pieces:?}");
     }
 }
+
+#[test]
+fn a_space_goes_before_a_separator_that_is_kept() {
+    for separator in ["\u{85}", "\u{1c}"] {
+        let pre = TextStyle {
+            white_space_collapse: WhiteSpaceCollapse::Preserve,
+            ..TextStyle::default()
+        };
+        let (text, _, map) = build(CaseTransform::NONE, |b| {
+            b.push_text(1, "A ");
+            b.push_span(pre, CaseTransform::NONE);
+            b.push_text(2, &format!("{separator}B"));
+            b.pop_span();
+            b.push_text(3, "C");
+        });
+        assert_eq!(text, format!("A {separator}BC"));
+        assert_eq!(map.layout_offset(2, 0), Some(2));
+    }
+}
+
+#[test]
+fn paragraphs_follow_the_edges_that_go_before_a_break() {
+    let pre = || TextStyle {
+        white_space_collapse: WhiteSpaceCollapse::Preserve,
+        ..TextStyle::default()
+    };
+    // Only the last one of these ends a paragraph
+    for (separator, expected) in [("\u{2028}", "|\u{2028}é"), ("\n", "|\n|é")] {
+        let (text, _, _) = build(CaseTransform::NONE, |b| {
+            b.set_base_direction(BaseDirection::Auto);
+            b.push_span(pre(), CaseTransform::NONE);
+            b.push_text(1, &format!("  אב{separator}"));
+            b.push_end_edge(edge(), false);
+            b.pop_span();
+            b.push_span(pre(), CaseTransform::NONE);
+            b.push_text(2, "é\nab");
+            b.pop_span();
+        });
+        assert_eq!(plain(&text), format!("  אב{expected}\n|ab"));
+    }
+}

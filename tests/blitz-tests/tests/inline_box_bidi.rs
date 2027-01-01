@@ -829,6 +829,30 @@ fn a_box_with_one_side_only_has_it_on_the_right_end() {
         ),
         (
             "padding-left:100px",
+            "ltr",
+            "<u>אבג</u> <b></b><u>דהו</u>",
+            "דהו 1 אבג",
+        ),
+        (
+            "padding-left:100px",
+            "ltr",
+            "<u>אבג</u> <b><u>!</u></b> <u>דהו</u>",
+            "דהו 1 ! 0 אבג",
+        ),
+        (
+            "padding-right:200px",
+            "ltr",
+            "<u>אבג</u> <b><u>!</u></b> <u>דהו</u>",
+            "דהו 0 ! 2 אבג",
+        ),
+        (
+            "padding-left:100px",
+            "rtl",
+            "<u>abc</u> <b><u>!</u></b> <u>def</u>",
+            "abc 1 ! 0 def",
+        ),
+        (
+            "padding-left:100px",
             "rtl",
             "<u>abc</u> <b><u>def</u></b> <u>ghi</u>",
             "abc 1 def 0 ghi",

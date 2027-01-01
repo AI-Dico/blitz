@@ -7,12 +7,12 @@
 use std::range::Range;
 
 use parley::{
-    Brush, CollapsedSpace, InlineBox, LineHeight, OverflowWrap, StyleProperty, StyleRunBuilder,
-    TextStyle, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
+    BaseDirection, Brush, CollapsedSpace, InlineBox, LineHeight, OverflowWrap, StyleProperty,
+    StyleRunBuilder, TextStyle, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
 };
 
 use super::INLINE_BOX_CHAR;
-use super::embedding::{BidiEmbedding, ends_paragraph, paragraph_len};
+use super::embedding::{BidiEmbedding, is_paragraph_break, paragraph_len};
 use super::offset_map::{TextOffsetMap, TextOffsetMapBuilder, UnitKind};
 
 /// Whether `c` is a segment break (CSS Text §4.1.1).
@@ -213,6 +213,10 @@ pub const EDGE_LEN: usize = EDGE_CHARS * INLINE_BOX_CHAR.len_utf8();
 /// Which of the characters of an edge is that of its box.
 pub(crate) const EDGE_BOX_CHAR: usize = 2;
 
+/// How many isolates directly in an override are ones for Parley, which goes through all of the text
+/// after each of them.
+const MAX_ISOLATES_IN_OVERRIDE: usize = 1000;
+
 /// A range of a text node's transformed text that `text-transform` made from source text of a
 /// different length (`ß` → `SS`, a dropped combining mark, a full-width letter). Only its ends
 /// map; text outside every change is its source, byte for byte.
@@ -255,12 +259,16 @@ pub(crate) struct Collapser {
     /// The embeddings of the open spans, innermost last.
     embeddings: Vec<OpenEmbedding>,
     embedding_count: usize,
+    /// The number of isolates that are directly in an override.
+    isolates_in_override: usize,
     /// The ends of the embeddings of spans that have been closed since the forced break.
     ends_before_break: Vec<DeferredControls>,
     /// Whether each paragraph has the direction of its content, and not that of the first one.
     is_plaintext: bool,
     /// Whether that direction is settled by the text so far.
     has_direction: bool,
+    /// Where the text after the last paragraph break starts.
+    paragraph_start: usize,
     edges: Vec<Edge>,
     pub(crate) styles: StyleTable,
     /// The style of the edges of each span, with whether lines can wrap beside them. These are only
@@ -328,6 +336,10 @@ impl Collapser {
             }
             self.insert_edge(edge, at + len - EDGE_LEN, true);
             self.map.text_moved(at, len);
+            // A break that is not the end of a paragraph can be after that
+            if at < self.paragraph_start {
+                self.paragraph_start += len;
+            }
             return Some((at, len));
         }
         self.deferred.push(Deferred::Edge(edge));
@@ -338,7 +350,14 @@ impl Collapser {
     }
 
     /// Starts the embedding of a span, or of all the text.
-    pub(crate) fn open_embedding(&mut self, embedding: BidiEmbedding, wrap: [TextWrapMode; 2]) {
+    pub(crate) fn open_embedding(&mut self, mut embedding: BidiEmbedding, wrap: [TextWrapMode; 2]) {
+        let is_in_override =
+            (self.embeddings.last()).is_some_and(|open| open.embedding.is_override);
+        if is_in_override && embedding.is_isolate && embedding.direction != BaseDirection::Auto {
+            self.isolates_in_override += 1;
+            // Without the isolation, only the order of two with nothing between them is another one
+            embedding.is_isolate = self.isolates_in_override <= MAX_ISOLATES_IN_OVERRIDE;
+        }
         self.embedding_count += 1;
         let open = OpenEmbedding {
             id: self.embedding_count,
@@ -385,9 +404,10 @@ impl Collapser {
         self.ends_before_break.clear();
         if self.is_plaintext {
             // Parley has one base direction for all paragraphs, so the others are isolates in it
-            let text = self.text.trim_end_matches(ends_paragraph);
-            let paragraph = text.rsplit(ends_paragraph).next().unwrap_or_default();
-            self.has_direction |= paragraph.contains(|c: char| !c.is_whitespace());
+            let paragraph = &self.text[self.paragraph_start..];
+            self.has_direction =
+                self.has_direction || paragraph.contains(|c: char| !c.is_whitespace());
+            self.paragraph_start = self.text.len();
             if self.has_direction {
                 self.deferred.push(Deferred::Controls(DeferredControls {
                     id: 0,
@@ -420,7 +440,8 @@ impl Collapser {
         if edge.is_end {
             bounds.1 = at;
         } else {
-            bounds.0 = at;
+            // White space before the edge can come into the text after the end of an empty span
+            *bounds = (at, bounds.1.max(at));
         }
     }
 
@@ -654,11 +675,11 @@ impl Collapser {
                 if text[range].starts_with(is_segment_break) {
                     self.drop_pending();
                 }
-                if !text[range].starts_with(ends_paragraph) {
+                if !text[range].starts_with(is_paragraph_break) {
                     self.flush(runs);
                 }
                 self.commit(style, text, changes, range, UnitKind::Identity);
-                if text[range].ends_with(ends_paragraph) {
+                if text[range].ends_with(is_paragraph_break) {
                     self.end_paragraph();
                 }
                 start += len;
@@ -684,7 +705,7 @@ impl Collapser {
                     Range::from(pos..pos + c.len_utf8()),
                     UnitKind::Identity,
                 );
-                if ends_paragraph(c) {
+                if is_paragraph_break(c) {
                     self.end_paragraph();
                 }
                 pos += c.len_utf8();

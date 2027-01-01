@@ -8,13 +8,15 @@
 
 use std::ops::Range;
 
-use parley::{BaseDirection, LineBreakContext, LineBreakOverrideFn};
+use parley::{BaseDirection, LineBreakContext, LineBreakOverrideFn, WhiteSpaceCollapse};
 use parley_engine::{
     Analysis, AnalysisDataSources, AnalysisOptions, Analyzer, CharInfo, LineBreakConfig,
 };
 
 use crate::INLINE_BOX_CHAR;
-use crate::collapse::{EDGE_BOX_CHAR, EDGE_CHARS, EDGE_LEN, Edge, EdgeContent, NO_CONTROL};
+use crate::collapse::{
+    EDGE_BOX_CHAR, EDGE_CHARS, EDGE_LEN, Edge, EdgeContent, NO_CONTROL, WhiteSpace,
+};
 use crate::embedding::{
     embedding_levels, ends_paragraph, has_no_level, is_isolate_control, is_segment_separator,
 };
@@ -60,6 +62,8 @@ pub(crate) struct EdgeBreaks {
     configs: Vec<(Range<usize>, LineBreakConfig)>,
     /// The text that lines do not wrap in
     unwrapped: Vec<Range<usize>>,
+    /// The text that lines can wrap in after each space
+    break_spaces: Vec<Range<usize>>,
     /// Where the text in one piece with each edge starts, if it is one that yields.
     unit_starts: Vec<usize>,
     /// The characters of each edge and where they go.
@@ -85,6 +89,7 @@ impl EdgeBreaks {
     pub(crate) fn clear(&mut self) {
         self.configs.clear();
         self.unwrapped.clear();
+        self.break_spaces.clear();
         self.unit_starts.clear();
         self.markers.clear();
         self.left_edges.clear();
@@ -120,12 +125,20 @@ impl EdgeBreaks {
         &self.unit_starts
     }
 
-    pub(crate) fn push_text(&mut self, range: Range<usize>, config: LineBreakConfig, wraps: bool) {
+    pub(crate) fn push_text(
+        &mut self,
+        range: Range<usize>,
+        config: LineBreakConfig,
+        white_space: WhiteSpace,
+    ) {
         if range.is_empty() {
             return;
         }
-        if !wraps {
+        if !white_space.wrap {
             self.unwrapped.push(range.clone());
+        }
+        if white_space.collapse == WhiteSpaceCollapse::BreakSpaces {
+            self.break_spaces.push(range.clone());
         }
         if config != LineBreakConfig::default() {
             self.configs.push((range, config));
@@ -148,11 +161,13 @@ impl EdgeBreaks {
         plain.push_str(&text[end..]);
         let plain_offset = |offset| plain_offset(edges, |edge| edge.start, offset);
         let configs = self.configs.iter_mut().map(|(range, _)| range);
-        for range in configs.chain(&mut self.unwrapped) {
+        let others = self.unwrapped.iter_mut().chain(&mut self.break_spaces);
+        for range in configs.chain(others) {
             *range = plain_offset(range.start)..plain_offset(range.end);
         }
         let options = AnalysisOptions {
             line_break: &self.configs,
+            break_spaces: &self.break_spaces,
             base_direction: self.base_direction,
             ..AnalysisOptions::default()
         };
@@ -379,11 +394,14 @@ impl EdgeBreaks {
         let mut is_reset = vec![false; levels.len()];
         for place in &places {
             if char_of(place.at).is_some_and(|c| ends_paragraph(c) || is_segment_separator(c)) {
-                let before = (0..place.at).rev().take_while(|&at| {
+                for at in (0..place.at).rev() {
                     let is_space = |c: char| c.is_whitespace() && !ends_paragraph(c);
-                    char_of(at).is_some_and(|c| is_space(c) || is_isolate_control(c))
-                });
-                for at in before {
+                    // What is before one that has been here is done already
+                    if is_reset[at]
+                        || !char_of(at).is_some_and(|c| is_space(c) || is_isolate_control(c))
+                    {
+                        break;
+                    }
                     is_reset[at] = true;
                 }
             }

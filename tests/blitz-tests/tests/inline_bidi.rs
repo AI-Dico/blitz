@@ -554,6 +554,20 @@ const ORDERS: &[[&str; 5]] = &[
         "a <bdo dir=rtl>bc<em style='position:absolute;left:300px'></em>de</bdo> f",
         "a_edcb_f",
     ],
+    [
+        "plaintext tab",
+        "ltr",
+        "unicode-bidi:plaintext;white-space:pre",
+        "אב\nabc\tdef",
+        "בא / abc\tdef",
+    ],
+    [
+        "separator in isolate",
+        "ltr",
+        "",
+        "A <bdi dir=rtl style='white-space:pre'>x!\u{1c}B!</bdi>C",
+        "A_!x\u{1c}B!C",
+    ],
 ];
 
 /// The same for boxes with room on their sides, with what `inline_box_bidi.rs` has: the words on each
@@ -797,14 +811,29 @@ const SIDES: &[[&str; 5]] = &[
         "<u>אבג</u> <b style='padding-right:0'><bdo dir=rtl style='padding:0'><u>abc</u></bdo></b> <u>דהו</u>",
         "דהו 1 abc 0 אבג b0,1",
     ],
+    [
+        "empty after a space ltr",
+        "ltr",
+        "",
+        "<u>abc</u> <b style='padding-right:0'></b><bdo dir=rtl style='unicode-bidi:bidi-override'><u>def</u></bdo>",
+        "abc 0 def b0,1",
+    ],
+    [
+        "empty after a space rtl",
+        "rtl",
+        "",
+        "<u>abc</u> <b style='padding-right:0'></b><bdo dir=rtl style='unicode-bidi:bidi-override'><u>def</u></bdo>",
+        "def 1 abc b0,1",
+    ],
 ];
 
 /// Where the order is not that of Chrome. An inline box with a block in it is on lines of its own. And an
 /// element with `display: contents` has no box that `unicode-bidi` could be for, but Chrome has one
-/// around text directly in it.
+/// around text directly in it. A tab always has the direction of the first paragraph in Parley.
 const DIFFERENCES: &[(&str, &str)] = &[
     ("split by a block", "a / ed_cb / גבא_fg / kj_ih / lm"),
     ("contents", "abc_def_גבא_ghi"),
+    ("plaintext tab", "בא / def\tabc"),
 ];
 
 const STYLE: &str = "<!DOCTYPE html><style>body { margin: 0 }
@@ -910,6 +939,15 @@ fn text_is_in_the_order_of_chrome() {
     check(ORDERS, STYLE, order);
 }
 
+/// Only the first ones of these are isolates for Parley
+#[test]
+fn many_isolates_in_an_override_are_in_order() {
+    let content = "<bdi dir=ltr>ab</bdi>c".repeat(1100);
+    let style = "white-space:nowrap";
+    let html = format!("{STYLE}<main style='{style}'><bdo dir=rtl>{content}</bdo></main>");
+    assert!(order(&load(&html)) == "cab".repeat(1100));
+}
+
 #[test]
 fn sides_are_at_the_ends_of_an_embedding() {
     check(SIDES, SIDES_STYLE, sides);
@@ -994,6 +1032,18 @@ fn controls_are_no_content() {
         assert_eq!(height(&content), height(&plain), "{content}");
     }
 
+    // Lines wrap between the spaces on both sides of the controls
+    for content in [
+        "a <bdi>  b</bdi>",
+        "a <bdi style='padding-left:1px'>  b</bdi>",
+    ] {
+        let wrapped = |content: &str| {
+            let style = "width:2ch;white-space:break-spaces";
+            height(&format!("<div style='{style}'>{content}</div>"))
+        };
+        assert_eq!(wrapped(content), 120.0, "{content}");
+    }
+
     let capitalize =
         "<main style='text-transform:capitalize'>ab<bdi>cd</bdi>ef <bdi>gh</bdi></main>";
     assert_eq!(order(&load(&format!("{STYLE}{capitalize}"))), "Abcdef_Gh");
@@ -1003,6 +1053,41 @@ fn controls_are_no_content() {
     with_layouts(&load(&format!("{STYLE}<main>{none}</main>")), |text| {
         assert!(!text.text.contains('\u{fffc}'));
     });
+}
+
+/// Chrome selects this between the points, in letters from the left or the right end of the text
+#[test]
+fn dragging_selects_up_to_the_side_of_a_letter() {
+    let cases = [
+        ("ltr", "<bdo dir=rtl>abc</bdo>", ["c", "bc", "a", "ab"]),
+        ("ltr", "x<bdo dir=rtl>abc</bdo>y", ["x", "xab", "y", "bcy"]),
+        ("rtl", "<bdo dir=ltr>abc</bdo>", ["a", "ab", "c", "bc"]),
+        ("ltr", "<bdi dir=ltr>abc</bdi>", ["a", "ab", "c", "bc"]),
+    ];
+    for (direction, content, expected) in cases {
+        let html = format!("{STYLE}<main dir={direction}>{content}</main>");
+        let mut harness = load(&html);
+        let id = harness.node("bdo, bdi");
+        let rect = harness.base().get_client_bounding_rect(id).unwrap();
+        let letter = rect.width / 3.0;
+        let side = if content.starts_with('x') {
+            letter
+        } else {
+            0.0
+        };
+        let (left, right) = (rect.x - side, rect.x + rect.width + side);
+        let drags = [
+            (left + 0.01, left + letter * 0.8),
+            (left + 0.01, left + letter * 1.8),
+            (right - 0.01, right - letter * 0.8),
+            (right - 0.01, right - letter * 1.8),
+        ];
+        let selected = drags.map(|(from, to)| {
+            harness.drag((from as f32, 20.0), (to as f32, 20.0), 2);
+            harness.base().get_selected_text().unwrap_or_default()
+        });
+        assert_eq!(selected, expected, "{content}");
+    }
 }
 
 #[test]

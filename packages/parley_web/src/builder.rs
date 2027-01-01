@@ -299,7 +299,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         );
         let range = start..self.collapser.text().len();
         let breaks = &mut self.scratch.edge_breaks;
-        breaks.push_text(range, span.line_break, white_space.wrap);
+        breaks.push_text(range, span.line_break, white_space);
     }
 
     /// Pushes one text node with a separate style for its first letter. `range` is a
@@ -368,6 +368,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
                 parent: Some(span.style),
             },
         ));
+        let start = self.collapser.text().len();
         self.collapser.push_text(
             &mut self.runs,
             parent,
@@ -378,6 +379,9 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             span.white_space,
         );
         self.collapser.first_letter = None;
+        let range = start..self.collapser.text().len();
+        let breaks = &mut self.scratch.edge_breaks;
+        breaks.push_text(range, span.line_break, span.white_space);
     }
 
     /// Pushes text generated for `node` (e.g. a list marker), which has no source offsets and
@@ -414,10 +418,10 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let index = self
             .collapser
             .push_inline_box(&mut self.runs, style, node, inline_box);
-        let wraps = self.scratch.spans.last().unwrap().white_space.wrap;
+        let white_space = self.scratch.spans.last().unwrap().white_space;
         let range = index..index + INLINE_BOX_CHAR.len_utf8();
         let breaks = &mut self.scratch.edge_breaks;
-        breaks.push_text(range, LineBreakConfig::default(), wraps);
+        breaks.push_text(range, LineBreakConfig::default(), white_space);
         self.push_word_boundary();
         index
     }
