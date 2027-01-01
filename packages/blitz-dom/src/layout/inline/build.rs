@@ -312,6 +312,11 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         .and_then(|el| el.list_item_data.as_deref())
     {
         let marker_id = inline_context_root_node_id.as_u64();
+        // `::marker { unicode-bidi: isolate }` in the UA style sheet
+        builder.push_modified_span(std::iter::empty(), CaseTransform::NONE);
+        if let Some(style) = root_node_style.as_deref() {
+            builder.embed_span(stylo_to_parley::bidi_isolate(style));
+        }
         match marker {
             // Bullet glyphs live in the bundled bullet font. The position-outside
             // path already asks for it; without the same span here a marker like
@@ -333,6 +338,7 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
             }
             Marker::String(str) => builder.push_generated_text(marker_id, str),
         }
+        builder.pop_span();
     };
     // The marker is a separate box, so words in the content don't continue from it.
     builder.push_word_boundary();

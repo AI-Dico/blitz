@@ -3,7 +3,7 @@
 //! Self-contained so that it can move into `blitz-dom` later.
 
 use blitz_dom::CopyStyleGetters;
-use blitz_dom::node::{ListItemLayoutPosition, Marker, TextBrush, TextLayout};
+use blitz_dom::node::{INLINE_BOX_CHAR, ListItemLayoutPosition, Marker, TextBrush, TextLayout};
 use blitz_dom::{Node, NodeId};
 use markup5ever::local_name;
 use style::computed_values::visibility::T as Visibility;
@@ -272,10 +272,13 @@ fn inside_marker_len(root: &Node, text: &str) -> usize {
     if !matches!(list_item.position, ListItemLayoutPosition::Inside) {
         return 0;
     }
+    // The characters that isolate the marker are before it
+    let start = text.len() - text.trim_start_matches(INLINE_BOX_CHAR).len();
     let len = match &list_item.marker {
         Marker::Char(c) => c.len_utf8() + 1,
         Marker::String(s) => s.len(),
     };
+    let len = start + len;
     if text.is_char_boundary(len.min(text.len())) {
         len.min(text.len())
     } else {

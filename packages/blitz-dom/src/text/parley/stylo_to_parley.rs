@@ -389,6 +389,16 @@ pub(crate) fn bidi_embedding(style: &stylo::ComputedValues) -> Option<parley_web
     })
 }
 
+/// What `unicode-bidi: isolate` is with this style.
+pub(crate) fn bidi_isolate(style: &stylo::ComputedValues) -> parley_web::BidiEmbedding {
+    use stylo_taffy::CopyStyleGetters;
+    parley_web::BidiEmbedding {
+        direction: base_direction(style.clone_direction(), stylo::UnicodeBidi::Normal),
+        is_isolate: true,
+        is_override: false,
+    }
+}
+
 pub(crate) fn text_align(input: stylo::TextAlignKeyword) -> parley::Alignment {
     match input {
         stylo::TextAlignKeyword::Start => parley::Alignment::Start,

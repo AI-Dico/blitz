@@ -1,6 +1,6 @@
 //! The numbers of list items, wherever they are in the list. The expected ones are those of Chrome.
 
-use blitz_dom::node::Marker;
+use blitz_dom::node::{INLINE_BOX_CHAR, Marker};
 use blitz_dom::{DocumentMutator, NodeId, QualName, local_name, ns};
 use blitz_test_harness::Harness;
 
@@ -31,7 +31,9 @@ fn markers(page: &Harness) -> Vec<String> {
         if let Some(text) = &element.inline_layout_data
             && !is_outside
         {
-            assert!(text.text.starts_with(&marker), "{:?}: {marker}", text.text);
+            // The marker is isolated from the text after it
+            let text = text.text.trim_start_matches(INLINE_BOX_CHAR);
+            assert!(text.starts_with(&marker), "{text:?}: {marker}");
         }
         markers.push(marker);
     }
