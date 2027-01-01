@@ -73,6 +73,7 @@ mod image_request_accept;
 mod ime_preedit_underline;
 mod incremental_oracle;
 mod inline_bfc_padding;
+mod inline_bidi;
 mod inline_box_baseline;
 mod inline_box_bidi;
 mod inline_box_edges;

@@ -709,8 +709,7 @@ const CASES: &[[&str; 5]] = &[
 
 /// Where this differs from Chrome. The first ones are boxes that other text tears apart on a line, or
 /// that wrap in text against the direction of the block. The sides of such a box are each beside the
-/// start or the end of its content, but not at its outer ends as in Chrome. The other ones take an
-/// inline box with `unicode-bidi: isolate`, which is not supported, so the text is in another order.
+/// start or the end of its content, but not at its outer ends as in Chrome.
 /// An empty box before a number is beside the text before it, and not at the far end of the number.
 /// A box in a number has no sides, as they would change the order of its digits.
 const DIFFERENCES: &[(&str, &str)] = &[
@@ -731,11 +730,6 @@ const DIFFERENCES: &[(&str, &str)] = &[
         "crossing start rtl",
         "def 2 ghi 0 דהו 2 אבג 0 abc b0,2 b2,5",
     ),
-    ("isolate rtl", "def 1 אבג 2 abc bdi0,3"),
-    ("isolate digits ltr", "אבג 1 abc 2 12 bdi0,3"),
-    ("isolate digits rtl", "abc 2 12 0 אבג bdi-1,2"),
-    ("isolate span ltr", "abc 1 def 0 12 1 אבג b0,1 b2,3"),
-    ("isolate span rtl", "12 1 אבג 0 abc 1 def b0,1 b2,3"),
     ("empty before digits ltr", "12 3 אבג 0 abc b0,3"),
     ("empty before digits rtl", "abc 0 12 3 אבג b0,3"),
     ("digits split ltr", "דהו 0 12 0 34 0 12 0 אבג b0,0"),

@@ -370,6 +370,25 @@ pub(crate) fn base_direction(
     }
 }
 
+/// How `unicode-bidi` embeds an inline box in the text around it, if it does.
+pub(crate) fn bidi_embedding(style: &stylo::ComputedValues) -> Option<parley_web::BidiEmbedding> {
+    use stylo::UnicodeBidi;
+    use stylo_taffy::CopyStyleGetters;
+    let (is_isolate, is_override) = match style.clone_unicode_bidi() {
+        UnicodeBidi::Normal => return None,
+        UnicodeBidi::Plaintext => return Some(parley_web::BidiEmbedding::PLAINTEXT),
+        UnicodeBidi::Embed => (false, false),
+        UnicodeBidi::Isolate => (true, false),
+        UnicodeBidi::BidiOverride => (false, true),
+        UnicodeBidi::IsolateOverride => (true, true),
+    };
+    Some(parley_web::BidiEmbedding {
+        direction: base_direction(style.clone_direction(), UnicodeBidi::Normal),
+        is_isolate,
+        is_override,
+    })
+}
+
 pub(crate) fn text_align(input: stylo::TextAlignKeyword) -> parley::Alignment {
     match input {
         stylo::TextAlignKeyword::Start => parley::Alignment::Start,

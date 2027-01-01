@@ -14,15 +14,19 @@ use parley_engine::{
 };
 
 use crate::INLINE_BOX_CHAR;
-use crate::collapse::{EDGE_BOX_CHAR, EDGE_CHARS, EDGE_LEN, Edge};
+use crate::collapse::{EDGE_BOX_CHAR, EDGE_CHARS, EDGE_LEN, Edge, EdgeContent, NO_CONTROL};
+use crate::embedding::{
+    embedding_levels, ends_paragraph, has_no_level, is_isolate_control, is_segment_separator,
+};
 
 // The first character of an edge tells whether a line can wrap before it, and the last one whether it
 // can after it. Between them is that of the box, with a direction or `FILL` on both sides. An edge
 // that is left out has `FILL` in place of its box too. The bidirectional algorithm then ignores all of
-// it, so this never changes the order of the text.
+// it, so this never changes the order of the text. The controls of a `BidiEmbedding` are in the places
+// of the box and the one before it.
 const START: char = '\u{206a}';
 const START_WRAP: char = '\u{206b}';
-const FILL: char = '\u{206e}';
+const FILL: char = NO_CONTROL;
 const END: char = '\u{206d}';
 const END_WRAP: char = '\u{206c}';
 const LEFT_TO_RIGHT: char = '\u{200e}';
@@ -62,6 +66,8 @@ pub(crate) struct EdgeBreaks {
     markers: Vec<(usize, [char; EDGE_CHARS])>,
     /// Whether each edge is on the left, or `None` if it is left out.
     left_edges: Vec<Option<bool>>,
+    /// Whether each of them is not an edge, but the controls of an embedding.
+    are_controls: Vec<bool>,
     pub(crate) base_direction: BaseDirection,
     /// The direction that the text without edges has, if it is bidirectional.
     direction: Option<BaseDirection>,
@@ -82,6 +88,7 @@ impl EdgeBreaks {
         self.unit_starts.clear();
         self.markers.clear();
         self.left_edges.clear();
+        self.are_controls.clear();
         self.direction = None;
         self.base_direction = AnalysisOptions::default().base_direction;
     }
@@ -91,8 +98,22 @@ impl EdgeBreaks {
     }
 
     pub(crate) fn edges(&self) -> impl Iterator<Item = (usize, Option<bool>)> {
-        let starts = self.markers.iter().map(|&(start, _)| start);
-        starts.zip(self.left_edges.iter().copied())
+        let sides = self.starts(false).zip(&self.left_edges);
+        sides.filter_map(|(start, side)| Some((start?, *side)))
+    }
+
+    pub(crate) fn bidi_controls(&self) -> impl Iterator<Item = usize> {
+        self.starts(true).flatten()
+    }
+
+    /// Where each of the edges or the controls starts, and `None` for the others
+    fn starts(&self, controls: bool) -> impl Iterator<Item = Option<usize>> {
+        let kinds = self.markers.iter().zip(&self.are_controls);
+        kinds.map(move |(&(start, _), &kind)| (kind == controls).then_some(start))
+    }
+
+    pub(crate) fn is_left_out(&self, index: usize) -> bool {
+        self.left_edges[index].is_none()
     }
 
     pub(crate) fn unit_starts(&self) -> &[usize] {
@@ -125,13 +146,7 @@ impl EdgeBreaks {
             end = start + EDGE_LEN;
         }
         plain.push_str(&text[end..]);
-        let plain_offset = |offset: usize| {
-            let before = edges.partition_point(|edge| edge.start < offset);
-            let inside = before.checked_sub(1).map_or(0, |last| {
-                (edges[last].start + EDGE_LEN).saturating_sub(offset)
-            });
-            offset + inside - before * EDGE_LEN
-        };
+        let plain_offset = |offset| plain_offset(edges, |edge| edge.start, offset);
         let configs = self.configs.iter_mut().map(|(range, _)| range);
         for range in configs.chain(&mut self.unwrapped) {
             *range = plain_offset(range.start)..plain_offset(range.end);
@@ -162,7 +177,8 @@ impl EdgeBreaks {
                     _ => false,
                 }
             };
-        let has_units = edges.iter().any(|edge| edge.yields);
+        let has_units = (edges.iter())
+            .any(|edge| matches!(edge.content, EdgeContent::Box { yields: true, .. }));
         let mut unit_start = 0;
         let mut last_place = None;
         let infos = self.analysis.char_info().iter().copied();
@@ -170,8 +186,9 @@ impl EdgeBreaks {
         let mut previous = None;
         let mut next = chars.next();
         // The edges with no text between them share one opportunity: before the first start edge,
-        // or else after the last end edge.
-        for (index, group) in groups(edges) {
+        // or else after the last end edge. Controls do not matter, but white space before them only hangs
+        // at the end of a line if they are on the next one.
+        for (index, group) in groups(edges, |edge| edge.start) {
             let offset = group[0].start - index * EDGE_LEN;
             // Whether a new unit starts between the previous character and the next one
             let starts_unit =
@@ -191,13 +208,19 @@ impl EdgeBreaks {
                 next = chars.next();
             }
             let can_wrap = group.iter().all(|edge| edge.wraps) && is_opportunity(previous, next);
-            let first_start = group.iter().position(|edge| !edge.is_end);
+            let side = |edge: &Edge| match edge.content {
+                EdgeContent::Box { is_end, .. } => Some(is_end),
+                EdgeContent::Controls(_) => None,
+            };
+            let first_start = group.iter().position(|edge| side(edge) == Some(false));
+            let ends = &group[..first_start.unwrap_or(group.len())];
+            let last_end = ends.iter().rposition(|edge| side(edge).is_some());
+            let before = last_end.map_or(0, |last| last + 1);
             if has_units {
                 last_place = Some(offset);
                 if previous.is_some_and(|(_, c)| is_forced(c)) {
                     unit_start = group[0].start;
                 }
-                let before = first_start.unwrap_or(group.len());
                 self.unit_starts
                     .extend(std::iter::repeat_n(unit_start, before));
                 if can_wrap && starts_unit(previous, next) {
@@ -209,36 +232,88 @@ impl EdgeBreaks {
             }
             self.markers
                 .extend(group.iter().enumerate().map(|(i, edge)| {
-                    let start = match first_start {
-                        Some(start) if can_wrap && i == start => START_WRAP,
-                        _ => START,
+                    let start = if can_wrap && i == before {
+                        START_WRAP
+                    } else {
+                        START
                     };
-                    let end = match first_start {
-                        None if can_wrap && i + 1 == group.len() => END_WRAP,
-                        _ => END,
+                    let end = if can_wrap && before == group.len() && i + 1 == before {
+                        END_WRAP
+                    } else {
+                        END
                     };
-                    (edge.start, [start, FILL, INLINE_BOX_CHAR, FILL, end])
+                    let [first, second] = match edge.content {
+                        EdgeContent::Box { .. } => [FILL, INLINE_BOX_CHAR],
+                        EdgeContent::Controls(controls) => controls,
+                    };
+                    (edge.start, [start, first, second, FILL, end])
                 }));
         }
-        self.resolve_levels(text, &plain, edges, bounds, plain_offset);
+        let is_controls = |edge: &Edge| matches!(edge.content, EdgeContent::Controls(_));
+        self.are_controls.extend(edges.iter().map(is_controls));
+        self.left_edges.resize(edges.len(), None);
+        if !self.are_controls.contains(&true) {
+            let edges = (edges.iter().enumerate())
+                .filter_map(|(index, edge)| BoxEdge::new(index, edge, bounds, |offset| offset));
+            self.resolve_levels(text, &plain, &edges.collect::<Vec<_>>());
+            return;
+        }
+
+        // The levels are those with the controls, but without the characters around them, which the
+        // bidirectional algorithm ignores.
+        let mut embedded = String::with_capacity(text.len());
+        let mut end = 0;
+        // Where the text after each of the controls starts, and where that was
+        let mut moved = vec![(0, 0)];
+        for Edge { start, content, .. } in edges {
+            if let EdgeContent::Controls(controls) = content {
+                embedded.push_str(&text[end..*start]);
+                embedded.extend(controls.iter().filter(|c| **c != NO_CONTROL));
+                end = start + EDGE_LEN;
+                moved.push((end, embedded.len()));
+            }
+        }
+        embedded.push_str(&text[end..]);
+        let new_offset = |offset: usize| {
+            let offset = offset.min(text.len());
+            let (from, to) = moved[moved.partition_point(|&(from, _)| from <= offset) - 1];
+            to + offset - from
+        };
+        let boxes = (edges.iter().enumerate())
+            .filter_map(|(index, edge)| BoxEdge::new(index, edge, bounds, new_offset));
+        let mut boxes: Vec<BoxEdge> = boxes.collect();
+        plain.clear();
+        let mut end = 0;
+        for &BoxEdge { start, .. } in &boxes {
+            plain.push_str(&embedded[end..start]);
+            end = start + EDGE_LEN;
+        }
+        plain.push_str(&embedded[end..]);
+        let options = AnalysisOptions {
+            base_direction: self.base_direction,
+            ..AnalysisOptions::default()
+        };
+        self.analyzer
+            .analyze(&plain, &options, &mut self.analysis, &sources);
+        let base = self.analysis.paragraph_level().to_u8();
+        let starts = boxes.iter().map(|edge| edge.start);
+        let lowest = embedding_levels(&embedded, base, starts);
+        for (edge, lowest) in boxes.iter_mut().zip(lowest) {
+            edge.lowest = lowest;
+        }
+        self.resolve_levels(&embedded, &plain, &boxes);
     }
 
     /// Finds the side that each edge is on, and gives it a direction if that is what it takes to be
     /// beside the content of its span.
-    fn resolve_levels(
-        &mut self,
-        text: &str,
-        plain: &str,
-        edges: &[Edge],
-        bounds: &[(usize, usize)],
-        plain_offset: impl Fn(usize) -> usize,
-    ) {
-        let is_left = |edge: &Edge, level: u8| edge.is_end == is_rtl(level);
+    fn resolve_levels(&mut self, text: &str, plain: &str, edges: &[BoxEdge]) {
+        let is_left = |edge: &BoxEdge, level: u8| edge.is_end == is_rtl(level);
         let base = self.analysis.paragraph_level().to_u8();
-        let levels = levels_of(&self.analysis);
+        let levels = levels_of(&self.analysis, plain);
         if levels.is_empty() {
-            self.left_edges
-                .extend(edges.iter().map(|edge| Some(is_left(edge, base))));
+            for edge in edges {
+                self.left_edges[edge.index] = Some(is_left(edge, base));
+            }
             return;
         }
         let direction = if is_rtl(base) {
@@ -247,15 +322,16 @@ impl EdgeBreaks {
             BaseDirection::Ltr
         };
         self.direction = Some(direction);
-        let offsets: Vec<usize> = plain.char_indices().map(|(at, _)| at).collect();
+        let with_level = plain.char_indices().filter(|&(_, c)| !has_no_level(c));
+        let offsets: Vec<usize> = with_level.map(|(at, _)| at).collect();
         let char_at = |offset: usize| {
-            let offset = plain_offset(offset.min(text.len()));
+            let offset = plain_offset(edges, |edge| edge.start, offset.min(text.len()));
             offsets.partition_point(|&at| at < offset)
         };
         let mut wanted = Vec::with_capacity(edges.len());
         let mut places = Vec::new();
         let mut is_hollow = Vec::with_capacity(edges.len());
-        for (index, group) in groups(edges) {
+        for (index, group) in groups(edges, |edge| edge.start) {
             let at = char_at(group[0].start);
             let first = wanted.len();
             let around = [
@@ -264,10 +340,9 @@ impl EdgeBreaks {
             ];
             let mut is_empty = Vec::with_capacity(group.len());
             for edge in group {
-                let (start, end) = bounds[edge.bounds];
-                let (start, end) = (char_at(start), char_at(end));
-                is_empty.push(start >= end);
-                wanted.push(edge_level(&levels, around, at, (start, end), edge.is_end));
+                let span = (char_at(edge.bounds.0), char_at(edge.bounds.1));
+                is_empty.push(span.0 >= span.1);
+                wanted.push(edge_level(&levels, around, at, span, edge));
             }
             // A span without content goes with the end of the one around it if that is here, and
             // else with the letter after it. Other characters could be changed by a direction there.
@@ -287,7 +362,7 @@ impl EdgeBreaks {
                 if !is_empty[i] && group[i].is_end {
                     end = Some(wanted[i]);
                 } else if is_empty[i] {
-                    wanted[i] = end.unwrap_or(wanted[i]);
+                    wanted[i] = end.unwrap_or(wanted[i]).max(group[i].lowest);
                 }
             }
             places.push(Place {
@@ -296,6 +371,22 @@ impl EdgeBreaks {
                 around,
             });
             is_hollow.extend(is_empty);
+        }
+
+        // White space at the end of a paragraph or before a tab has the level of the paragraph, but not
+        // with an edge after it (UAX #9 L1). That is no change of the order.
+        let char_of = |index: usize| plain[*offsets.get(index)?..].chars().next();
+        let mut is_reset = vec![false; levels.len()];
+        for place in &places {
+            if char_of(place.at).is_some_and(|c| ends_paragraph(c) || is_segment_separator(c)) {
+                let before = (0..place.at).rev().take_while(|&at| {
+                    let is_space = |c: char| c.is_whitespace() && !ends_paragraph(c);
+                    char_of(at).is_some_and(|c| is_space(c) || is_isolate_control(c))
+                });
+                for at in before {
+                    is_reset[at] = true;
+                }
+            }
         }
 
         // An edge without a direction is neutral, which mostly gives it the level that it should
@@ -310,20 +401,24 @@ impl EdgeBreaks {
         let mut analysis = Analysis::default();
         let mut marked = String::with_capacity(text.len());
         let mut states = vec![State::Neutral; edges.len()];
+        let mut markers: Vec<_> = (edges.iter())
+            .map(|edge| (edge.start, self.markers[edge.index].1))
+            .collect();
         for round in 0.. {
             marked.clear();
-            push_marked(&self.markers, text, &mut marked);
+            push_marked(&markers, text, &mut marked);
             self.analyzer
                 .analyze(&marked, &options, &mut analysis, &sources);
-            let marked_levels = levels_of(&analysis);
+            let marked_levels = levels_of(&analysis, &marked);
             let level_of = |index: usize, place: &Place| {
                 marked_levels[place.at + index * EDGE_CHARS + EDGE_BOX_CHAR]
             };
-            let changed = changed_text(&levels, &marked_levels, &places);
+            let changed = changed_text(&levels, &marked_levels, &places, &is_reset);
             let next_state = |index: usize, place: &Place, state: State| {
                 let level = level_of(index, place);
                 let [before, after] = place.around;
-                let is_beside_text = level >= before.min(after) && level <= before.max(after);
+                let is_beside_text = level >= before.min(after)
+                    && level <= before.max(after).max(edges[index].lowest);
                 match state {
                     _ if level == wanted[index] => state,
                     State::Neutral => State::Direction,
@@ -357,7 +452,7 @@ impl EdgeBreaks {
                 is_done = wrong.is_empty();
                 let is_separator = |at: &usize| {
                     let next = offsets.get(*at).and_then(|&at| plain[at..].chars().next());
-                    next.is_some_and(is_paragraph_separator)
+                    next.is_some_and(ends_paragraph)
                 };
                 let mut end = 0;
                 for at in wrong {
@@ -376,18 +471,21 @@ impl EdgeBreaks {
                 }
             }
             if is_done {
-                self.left_edges.resize(edges.len(), None);
                 for place in &places {
                     for index in place.edges.clone() {
                         if states[index] != State::LeftOut {
                             let level = level_of(index, place);
-                            self.left_edges[index] = Some(is_left(&edges[index], level));
+                            let edge = &edges[index];
+                            self.left_edges[edge.index] = Some(is_left(edge, level));
                         }
                     }
                 }
+                for (edge, (_, chars)) in edges.iter().zip(markers) {
+                    self.markers[edge.index].1 = chars;
+                }
                 return;
             }
-            for (index, (_, chars)) in self.markers.iter_mut().enumerate() {
+            for (index, (_, chars)) in markers.iter_mut().enumerate() {
                 chars[1..4].copy_from_slice(&states[index].chars(wanted[index]));
             }
         }
@@ -441,6 +539,39 @@ impl State {
     }
 }
 
+/// The edge of a box, in text where controls can have another length.
+struct BoxEdge {
+    /// Its index with the controls.
+    index: usize,
+    start: usize,
+    is_end: bool,
+    /// Where its span starts and ends.
+    bounds: (usize, usize),
+    /// The level of the embedding that it is in. It cannot have a lower one.
+    lowest: u8,
+}
+
+impl BoxEdge {
+    fn new(
+        index: usize,
+        edge: &Edge,
+        all_bounds: &[(usize, usize)],
+        new_offset: impl Fn(usize) -> usize,
+    ) -> Option<Self> {
+        let EdgeContent::Box { is_end, bounds, .. } = edge.content else {
+            return None;
+        };
+        let (start, end) = all_bounds[bounds];
+        Some(Self {
+            index,
+            start: new_offset(edge.start),
+            is_end,
+            bounds: (new_offset(start), new_offset(end)),
+            lowest: 0,
+        })
+    }
+}
+
 /// Edges without text between them.
 struct Place {
     /// The index of the character of the text without edges that they are before.
@@ -461,15 +592,20 @@ fn push_marked(markers: &[(usize, [char; EDGE_CHARS])], text: &str, marked: &mut
     marked.push_str(&text[end..]);
 }
 
-/// The parts of the text that have other levels with the edges: the number of places before each, and
-/// the characters from the first to the last one that differs.
-fn changed_text(levels: &[u8], marked: &[u8], places: &[Place]) -> Vec<(usize, Range<usize>)> {
+/// The parts of the text that have other levels with the edges, except for what is `ignored`: the number
+/// of places before each, and the characters from the first to the last one that differs.
+fn changed_text(
+    levels: &[u8],
+    marked: &[u8],
+    places: &[Place],
+    ignored: &[bool],
+) -> Vec<(usize, Range<usize>)> {
     let mut changed = Vec::new();
     for number in 0..=places.len() {
         let before = number.checked_sub(1).map(|before| &places[before]);
         let (start, edges) = before.map_or((0, 0), |place| (place.at, place.edges.end));
         let end = places.get(number).map_or(levels.len(), |place| place.at);
-        let differs = |&at: &usize| levels[at] != marked[at + edges * EDGE_CHARS];
+        let differs = |&at: &usize| !ignored[at] && levels[at] != marked[at + edges * EDGE_CHARS];
         if let Some(first) = (start..end).find(differs) {
             let last = (first..end).rev().find(differs).unwrap_or(first);
             changed.push((number, first..last + 1));
@@ -540,10 +676,6 @@ fn culprits(
     culprits
 }
 
-fn is_paragraph_separator(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{1c}'..='\u{1e}' | '\u{85}' | '\u{2029}')
-}
-
 /// The level for an edge at `at` of a span with these bounds, between text with the levels `around`.
 ///
 /// Anything between these two is beside the text there on one side. The lower it is, the further it
@@ -554,13 +686,15 @@ fn edge_level(
     around: [u8; 2],
     at: usize,
     (start, end): (usize, usize),
-    is_end: bool,
+    edge: &BoxEdge,
 ) -> u8 {
+    let is_end = edge.is_end;
     let [outer, inner] = if is_end {
         [around[1], around[0]]
     } else {
         around
-    };
+    }
+    .map(|level| level.max(edge.lowest));
     let stays_in_span = |lowest: u8| {
         let is_higher = |&level: &u8| level > lowest;
         if is_end {
@@ -576,19 +710,32 @@ fn edge_level(
         .unwrap_or(inner)
 }
 
-fn levels_of(analysis: &Analysis) -> Vec<u8> {
-    analysis.bidi_levels().iter().map(|it| it.to_u8()).collect()
+/// The levels of the characters of `text` that have one, or none if all of it is left-to-right.
+fn levels_of(analysis: &Analysis, text: &str) -> Vec<u8> {
+    let levels = analysis.bidi_levels().iter().zip(text.chars());
+    (levels.filter(|&(_, c)| !has_no_level(c)))
+        .map(|(level, _)| level.to_u8())
+        .collect()
 }
 
 fn is_rtl(level: u8) -> bool {
     level % 2 == 1
 }
 
+/// Where `offset` is without the `edges` of the text.
+fn plain_offset<E>(edges: &[E], start: impl Fn(&E) -> usize, offset: usize) -> usize {
+    let before = edges.partition_point(|edge| start(edge) < offset);
+    let inside = before.checked_sub(1).map_or(0, |last| {
+        (start(&edges[last]) + EDGE_LEN).saturating_sub(offset)
+    });
+    offset + inside - before * EDGE_LEN
+}
+
 /// Splits `edges` where there is text between two of them, with the index of each first edge.
-fn groups(edges: &[Edge]) -> impl Iterator<Item = (usize, &[Edge])> {
+fn groups<E>(edges: &[E], start: impl Fn(&E) -> usize) -> impl Iterator<Item = (usize, &[E])> {
     let mut index = 0;
     edges
-        .chunk_by(|a, b| a.start + EDGE_LEN == b.start)
+        .chunk_by(move |a, b| start(a) + EDGE_LEN == start(b))
         .map(move |group| {
             index += group.len();
             (index - group.len(), group)

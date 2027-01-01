@@ -259,15 +259,14 @@ output {
     unicode-bidi: isolate;
 }
 
-/* We need the "bdo:-moz-has-dir-attr" bit because "bdo" has lower
-   specificity than the ":-moz-has-dir-attr" selector above. */
+/* "bdo" has a lower specificity than the [dir] selectors above. */
 bdo,
-bdo:-moz-has-dir-attr {
+bdo[dir] {
     unicode-bidi: isolate-override;
 }
 
-textarea:-moz-dir-attr-like-auto,
-pre:-moz-dir-attr-like-auto {
+textarea[dir="auto" i],
+pre[dir="auto" i] {
     unicode-bidi: plaintext;
 }
 

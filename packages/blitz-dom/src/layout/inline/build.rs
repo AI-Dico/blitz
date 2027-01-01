@@ -22,7 +22,7 @@ use crate::{
     },
     text::parley::stylo_to_parley,
 };
-use parley_web::{CaseTransform, InlineBuilder, InlineBuilderScratch};
+use parley_web::{BidiEmbedding, CaseTransform, InlineBuilder, InlineBuilderScratch};
 
 type Builder<'a> = InlineBuilder<'a, TextBrush>;
 type Letter<'a> = Option<&'a (NodeId, std::ops::Range<usize>, NodeId)>;
@@ -73,22 +73,32 @@ pub(crate) fn edges_with_width(node: &crate::Node) -> [bool; 2] {
 
 /// The edges that an inline box needs in the text. Beside content of the other direction a start edge can
 /// be where the end side is, and the other way round. So a box with only one of them needs both then.
-fn edges_in_text(nodes: &crate::NodeTree, node: &crate::Node) -> [bool; 2] {
+fn edges_in_text(nodes: &crate::NodeTree, node: &crate::Node, is_embedded: bool) -> [bool; 2] {
     let edges = edges_with_width(node);
     if edges[0] == edges[1] {
         return edges;
     }
     let is_end = edges[1];
     let is_rtl = node.inline_box_style().direction().is_rtl();
-    if letter_direction(nodes, node, is_end).is_some_and(|letter| letter != is_rtl) {
+    let has_other = || letter_direction(nodes, node, is_end).is_some_and(|it| it != Some(is_rtl));
+    if is_embedded || embedding(node).is_some() || has_other() {
         [true; 2]
     } else {
         edges
     }
 }
 
-/// Whether the first or last letter in `node` is a right-to-left one.
-fn letter_direction(nodes: &crate::NodeTree, node: &crate::Node, last: bool) -> Option<bool> {
+fn embedding(node: &crate::Node) -> Option<BidiEmbedding> {
+    stylo_to_parley::bidi_embedding(&*node.primary_styles()?)
+}
+
+/// Whether the first or last letter in `node` is a right-to-left one. `unicode-bidi` on a box in `node` can
+/// change that, which is `Some(None)`.
+fn letter_direction(
+    nodes: &crate::NodeTree,
+    node: &crate::Node,
+    last: bool,
+) -> Option<Option<bool>> {
     let is_rtl = |c: char| {
         matches!(c, '\u{590}'..='\u{8ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{fefc}'
             | '\u{10800}'..='\u{10fff}' | '\u{1e800}'..='\u{1efff}')
@@ -100,12 +110,15 @@ fn letter_direction(nodes: &crate::NodeTree, node: &crate::Node, last: bool) -> 
         } else {
             letters.next()
         }
-        .map(is_rtl);
+        .map(|letter| Some(is_rtl(letter)));
     }
     let children = (node.before().into_iter())
         .chain(node.children.iter().copied())
         .chain(node.after());
-    let direction = |id| letter_direction(nodes, &nodes[id], last);
+    let direction = |id| match embedding(&nodes[id]) {
+        Some(_) => Some(None),
+        None => letter_direction(nodes, &nodes[id], last),
+    };
     if last {
         children.rev().find_map(direction)
     } else {
@@ -272,11 +285,20 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
     if omit_strut {
         builder.set_text_line_height(height);
     }
+    // `unicode-bidi` is not inherited, but that of a block also applies to the lines in anonymous ones
+    let mut block = root_node;
+    while (block.is_anonymous_block() || block.is_split_inline())
+        && let Some(parent) = block.parent_box()
+    {
+        block = parent;
+    }
+    let root_embedding = embedding(block);
     if let Some(style) = root_node_style.as_deref() {
-        builder.set_base_direction(stylo_to_parley::base_direction(
-            style.clone_direction(),
-            style.clone_unicode_bidi(),
-        ));
+        builder.set_base_direction(if root_embedding == Some(BidiEmbedding::PLAINTEXT) {
+            parley::BaseDirection::Auto
+        } else {
+            stylo_to_parley::base_direction(style.clone_direction(), style.clone_unicode_bidi())
+        });
     }
 
     // Render position-inside list items
@@ -313,6 +335,13 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
     };
     // The marker is a separate box, so words in the content don't continue from it.
     builder.push_word_boundary();
+    // The lines have the direction already, but an override also changes the order of the content
+    if let Some(embedding) = root_embedding.filter(|embedding| embedding.is_override) {
+        builder.embed_span(BidiEmbedding {
+            is_isolate: false,
+            ..embedding
+        });
+    }
     text_layout.boxes.clear();
     text_layout.edges.clear();
     let mut boxes = InlineBoxes {
@@ -370,6 +399,8 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         edge.is_left = is_left.unwrap_or_default();
         edge.is_left_out = is_left.is_none();
     }
+    text_layout.bidi_controls.clear();
+    (text_layout.bidi_controls).extend(inline_scratch.bidi_controls());
     return;
 
     fn build_inline_children<const QUIRKS: bool>(
@@ -436,6 +467,9 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
         builder.push_span(style, text_transform);
         if separate {
             builder.set_text_line_height(height);
+        }
+        if let Some(embedding) = embedding(node) {
+            builder.embed_span(embedding);
         }
         if has_start_edge {
             push_edge(builder, boxes, node, false);
@@ -513,7 +547,7 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                         if !node.is_inline_box_element() =>
                     {
                         let edge_widths = if style.is_some() {
-                            edges_in_text(nodes, node)
+                            edges_in_text(nodes, node, builder.is_embedded())
                         } else {
                             [false; 2]
                         };
@@ -536,6 +570,7 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                             || node.before().is_some()
                             || !node.children.is_empty()
                             || node.after().is_some()
+                            || embedding(node).is_some()
                         {
                             let [has_start, _] = edge_widths;
                             push_box::<QUIRKS>(builder, boxes, nodes, node, has_start, letter);

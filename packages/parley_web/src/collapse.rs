@@ -7,11 +7,12 @@
 use std::range::Range;
 
 use parley::{
-    Brush, CollapsedSpace, InlineBox, OverflowWrap, StyleProperty, StyleRunBuilder, TextStyle,
-    TextWrapMode, WhiteSpaceCollapse,
+    Brush, CollapsedSpace, InlineBox, LineHeight, OverflowWrap, StyleProperty, StyleRunBuilder,
+    TextStyle, TextWrapMode, VerticalAlign, WhiteSpaceCollapse,
 };
 
 use super::INLINE_BOX_CHAR;
+use super::embedding::{BidiEmbedding, ends_paragraph, paragraph_len};
 use super::offset_map::{TextOffsetMap, TextOffsetMapBuilder, UnitKind};
 
 /// Whether `c` is a segment break (CSS Text §4.1.1).
@@ -112,10 +113,12 @@ impl StyleTable {
     }
 }
 
-/// The style of a run of text, or the index of that of an edge in [`Collapser::edge_styles`].
+/// The style of a run of text, or the index of that of an edge in [`Collapser::edge_styles`]. That of
+/// bidirectional controls only depends on whether lines wrap.
 enum RunStyle {
     Text(u16),
     Edge(usize),
+    Controls(TextWrapMode),
 }
 
 /// A collapsible run that will collapse to one space if content follows it.
@@ -148,18 +151,57 @@ struct DeferredEdge {
     bounds: usize,
 }
 
+/// The start or end of a [`BidiEmbedding`], waiting for the content after it. Without any, the
+/// paragraph ends, and with that all of them.
+#[derive(Clone, Copy)]
+struct DeferredControls {
+    /// The [`OpenEmbedding::id`]
+    id: usize,
+    chars: [char; 2],
+    wrap: TextWrapMode,
+}
+
+enum Deferred {
+    Edge(DeferredEdge),
+    Controls(DeferredControls),
+}
+
+/// The embedding of a span that is still open.
+struct OpenEmbedding {
+    id: usize,
+    embedding: BidiEmbedding,
+    /// Whether lines wrap in the parent of the span, and in the span.
+    wrap: [TextWrapMode; 2],
+    /// Whether it is in the text of the current paragraph.
+    is_in_text: bool,
+    /// Whether it was in the one before.
+    was_in_text: bool,
+}
+
 /// The start or end edge of a span in the text. Its box is pushed when the text is complete, as that can
 /// show that there is no place for it.
 pub(crate) struct Edge {
     pub(crate) start: usize,
-    pub(crate) is_end: bool,
     /// Whether the line may wrap at the white space before it, if there is any.
     pub(crate) wraps: bool,
-    /// The index of the [bounds](Collapser::bounds) of its span.
-    pub(crate) bounds: usize,
-    pub(crate) inline_box: InlineBox,
-    pub(crate) yields: bool,
+    pub(crate) content: EdgeContent,
 }
+
+pub(crate) enum EdgeContent {
+    Box {
+        inline_box: InlineBox,
+        is_end: bool,
+        yields: bool,
+        /// The index of the [bounds](Collapser::bounds) of its span.
+        bounds: usize,
+    },
+    /// The explicit formatting characters of a [`BidiEmbedding`], which take no room. The second one can
+    /// be [`NO_CONTROL`].
+    Controls([char; 2]),
+}
+
+/// The bidirectional algorithm ignores this.
+pub(crate) const NO_CONTROL: char = '\u{206e}';
 
 /// The number of characters of an edge in the layout text: the U+FFFC of its box, and the characters
 /// around it that tell Parley how to treat it. The layout text has U+FFFC in place of these too.
@@ -182,6 +224,16 @@ pub struct TextChange {
     pub text: Range<usize>,
 }
 
+impl OpenEmbedding {
+    fn start(&self) -> DeferredControls {
+        DeferredControls {
+            id: self.id,
+            chars: self.embedding.start(),
+            wrap: self.wrap[0],
+        }
+    }
+}
+
 /// Collapses the white space of an inline formatting context's text for
 /// [`InlineBuilder`](crate::InlineBuilder) and records where each part of each source node
 /// (identified by `u64`) ended up in the layout text. Each piece of text's style is identified by
@@ -198,8 +250,17 @@ pub(crate) struct Collapser {
     /// The last style given a wrapping copy by [`Self::wrappable_style`], and that copy.
     wrappable_style: Option<(u16, u16)>,
     forced_break: Option<ForcedBreak>,
-    /// The edges that follow the pending white space.
-    deferred_edges: Vec<DeferredEdge>,
+    /// What follows the pending white space, or the text if there is none.
+    deferred: Vec<Deferred>,
+    /// The embeddings of the open spans, innermost last.
+    embeddings: Vec<OpenEmbedding>,
+    embedding_count: usize,
+    /// The ends of the embeddings of spans that have been closed since the forced break.
+    ends_before_break: Vec<DeferredControls>,
+    /// Whether each paragraph has the direction of its content, and not that of the first one.
+    is_plaintext: bool,
+    /// Whether that direction is settled by the text so far.
+    has_direction: bool,
     edges: Vec<Edge>,
     pub(crate) styles: StyleTable,
     /// The style of the edges of each span, with whether lines can wrap beside them. These are only
@@ -237,8 +298,8 @@ impl Collapser {
     /// Pushes the start or end edge of a span as the in-flow box `inline_box`. White space
     /// collapses through it, and it does not end the start of a line.
     ///
-    /// Returns where the edge is if it was inserted before a forced break at the end of the text.
-    /// Offsets after that have to go up by [`EDGE_LEN`].
+    /// Returns where the edge is if it was inserted before a forced break at the end of the text, and by
+    /// how much offsets after that have to go up.
     pub(crate) fn push_edge(
         &mut self,
         style: usize,
@@ -246,7 +307,7 @@ impl Collapser {
         is_end: bool,
         yields: bool,
         bounds: usize,
-    ) -> Option<usize> {
+    ) -> Option<(usize, usize)> {
         let edge = DeferredEdge {
             style,
             inline_box,
@@ -259,18 +320,86 @@ impl Collapser {
             && let at = self.text.len() - forced_break.len
             && self.bounds[bounds].0 <= at
         {
-            // The span ends on the line that the break ends
-            self.insert_edge(edge, at, true);
-            self.map.text_moved(at, EDGE_LEN);
-            return Some(at);
+            // The span ends on the line that the break ends, and so do the ones in it
+            let ends = std::mem::take(&mut self.ends_before_break);
+            let len = (ends.len() + 1) * EDGE_LEN;
+            for (index, controls) in ends.into_iter().enumerate() {
+                self.insert_controls(controls, at + index * EDGE_LEN, true);
+            }
+            self.insert_edge(edge, at + len - EDGE_LEN, true);
+            self.map.text_moved(at, len);
+            return Some((at, len));
         }
-        if self.pending.is_some() && !self.at_line_start {
-            self.deferred_edges.push(edge);
-        } else {
-            self.push_break_run();
-            self.insert_edge(edge, self.text.len(), true);
+        self.deferred.push(Deferred::Edge(edge));
+        if self.pending.is_none() || self.at_line_start {
+            self.push_deferred(true);
         }
         None
+    }
+
+    /// Starts the embedding of a span, or of all the text.
+    pub(crate) fn open_embedding(&mut self, embedding: BidiEmbedding, wrap: [TextWrapMode; 2]) {
+        self.embedding_count += 1;
+        let open = OpenEmbedding {
+            id: self.embedding_count,
+            embedding,
+            wrap,
+            is_in_text: false,
+            was_in_text: false,
+        };
+        self.deferred.push(Deferred::Controls(open.start()));
+        self.embeddings.push(open);
+    }
+
+    /// Ends the innermost embedding.
+    pub(crate) fn close_embedding(&mut self) {
+        let Some(open) = self.embeddings.pop() else {
+            return;
+        };
+        let end = DeferredControls {
+            id: open.id,
+            chars: open.embedding.end(),
+            wrap: open.wrap[1],
+        };
+        self.deferred.push(Deferred::Controls(end));
+        if self.forced_break.is_some() && open.was_in_text {
+            self.ends_before_break.push(end);
+        }
+    }
+
+    /// The number of embeddings that are open.
+    pub(crate) fn embedding_depth(&self) -> usize {
+        self.embeddings.len()
+    }
+
+    /// Has each paragraph take its direction from its content. This is only right if the base
+    /// direction is automatic, which is that of the first paragraph.
+    pub(crate) fn set_plaintext(&mut self) {
+        self.is_plaintext = true;
+    }
+
+    /// The bidirectional algorithm ends all embeddings at the end of a paragraph, so the open ones
+    /// start again after that.
+    fn end_paragraph(&mut self) {
+        self.deferred.clear();
+        self.ends_before_break.clear();
+        if self.is_plaintext {
+            // Parley has one base direction for all paragraphs, so the others are isolates in it
+            let text = self.text.trim_end_matches(ends_paragraph);
+            let paragraph = text.rsplit(ends_paragraph).next().unwrap_or_default();
+            self.has_direction |= paragraph.contains(|c: char| !c.is_whitespace());
+            if self.has_direction {
+                self.deferred.push(Deferred::Controls(DeferredControls {
+                    id: 0,
+                    chars: BidiEmbedding::PLAINTEXT.start(),
+                    wrap: TextWrapMode::Wrap,
+                }));
+            }
+        }
+        for open in &mut self.embeddings {
+            open.was_in_text = std::mem::take(&mut open.is_in_text);
+            self.deferred.push(Deferred::Controls(open.start()));
+        }
     }
 
     /// Adds the style of the edges of a span.
@@ -280,25 +409,40 @@ impl Collapser {
     }
 
     fn insert_edge(&mut self, edge: DeferredEdge, at: usize, wraps: bool) {
-        for _ in 0..EDGE_CHARS {
-            self.text.insert(at, INLINE_BOX_CHAR);
-        }
-        self.style_runs
-            .push((RunStyle::Edge(edge.style), at..at + EDGE_LEN));
-        self.edges.push(Edge {
-            start: at,
-            is_end: edge.is_end,
-            wraps,
-            bounds: edge.bounds,
+        let content = EdgeContent::Box {
             inline_box: edge.inline_box,
+            is_end: edge.is_end,
             yields: edge.yields,
-        });
+            bounds: edge.bounds,
+        };
+        self.insert(RunStyle::Edge(edge.style), content, at, wraps);
         let bounds = &mut self.bounds[edge.bounds];
         if edge.is_end {
             bounds.1 = at;
         } else {
             bounds.0 = at;
         }
+    }
+
+    fn insert_controls(&mut self, controls: DeferredControls, at: usize, wraps: bool) {
+        let content = EdgeContent::Controls(controls.chars);
+        self.insert(RunStyle::Controls(controls.wrap), content, at, wraps);
+        let mut open = self.embeddings.iter_mut().rev();
+        if let Some(open) = open.find(|open| open.id == controls.id) {
+            open.is_in_text = true;
+        }
+    }
+
+    fn insert(&mut self, style: RunStyle, content: EdgeContent, at: usize, wraps: bool) {
+        for _ in 0..EDGE_CHARS {
+            self.text.insert(at, INLINE_BOX_CHAR);
+        }
+        self.style_runs.push((style, at..at + EDGE_LEN));
+        self.edges.push(Edge {
+            start: at,
+            wraps,
+            content,
+        });
     }
 
     /// Adds the bounds of a span that starts at `start`.
@@ -313,17 +457,29 @@ impl Collapser {
         *end = (*end).min(self.text.len());
     }
 
-    /// Pushes the edges after white space that has been kept or removed.
-    fn push_deferred_edges(&mut self, wraps: bool) {
-        for edge in std::mem::take(&mut self.deferred_edges) {
-            self.insert_edge(edge, self.text.len(), wraps);
+    /// Pushes what is deferred after white space that has been kept or removed.
+    fn push_deferred(&mut self, wraps: bool) {
+        if self.deferred.is_empty() {
+            return;
+        }
+        self.push_break_run();
+        for deferred in std::mem::take(&mut self.deferred) {
+            let at = self.text.len();
+            match deferred {
+                Deferred::Edge(edge) => self.insert_edge(edge, at, wraps),
+                Deferred::Controls(controls) => self.insert_controls(controls, at, wraps),
+            }
         }
     }
 
-    /// Removes the pending white space.
+    /// Removes the pending white space. Controls after the last edge still wait for content.
     fn drop_pending(&mut self) {
         self.pending = None;
-        self.push_deferred_edges(true);
+        let is_edge = |deferred: &Deferred| matches!(deferred, Deferred::Edge(_));
+        let end = self.deferred.iter().rposition(is_edge);
+        let rest = self.deferred.split_off(end.map_or(0, |last| last + 1));
+        self.push_deferred(true);
+        self.deferred = rest;
     }
 
     /// Pushes the style run of a forced break once nothing can go before it anymore.
@@ -379,6 +535,7 @@ impl Collapser {
         self.map.push(UnitKind::Identity, 0, self.text.len());
         self.text.push('\n');
         self.at_line_start = true;
+        self.end_paragraph();
         self.map.end_node(1, self.text.len());
     }
 
@@ -431,10 +588,28 @@ impl Collapser {
                 self.styles.push_modified(runs, style, parent, properties)
             })
             .collect();
+        let mut control_styles = [None; 2];
         for (style, range) in self.style_runs.drain(..) {
             let style = match style {
                 RunStyle::Text(style) => style,
                 RunStyle::Edge(index) => edge_styles[index],
+                RunStyle::Controls(wrap) => {
+                    let styles = &mut self.styles;
+                    *control_styles[usize::from(wrap == TextWrapMode::Wrap)].get_or_insert_with(
+                        || {
+                            // Missing metrics have no effect on the height of the line
+                            let properties = [
+                                StyleProperty::LineHeight(LineHeight::Absolute(f32::NAN)),
+                                StyleProperty::VerticalAlign(VerticalAlign::BASELINE),
+                                StyleProperty::TextWrapMode(wrap),
+                                StyleProperty::OverflowWrap(OverflowWrap::Normal),
+                                StyleProperty::LetterSpacing(0.0),
+                                StyleProperty::WordSpacing(0.0),
+                            ];
+                            styles.push_modified(runs, 0, Some(0), properties)
+                        },
+                    )
+                }
             };
             runs.push_style_run(style, range);
         }
@@ -466,18 +641,28 @@ impl Collapser {
     ) {
         let mode = white_space.collapse;
         if !is_collapsible(mode, ' ') && !is_collapsible(mode, '\n') {
-            // Preserved white space: only a preserved segment break drops a pending run.
-            if text.starts_with(is_segment_break) {
-                self.drop_pending();
+            let mut start = 0;
+            while start < text.len() {
+                // Only controls have to go between the paragraphs
+                let len = if self.embeddings.is_empty() && !self.is_plaintext {
+                    text.len()
+                } else {
+                    paragraph_len(&text[start..])
+                };
+                let range = Range::from(start..start + len);
+                // Preserved white space: only a preserved segment break drops a pending run.
+                if text[range].starts_with(is_segment_break) {
+                    self.drop_pending();
+                }
+                if !text[range].starts_with(ends_paragraph) {
+                    self.flush(runs);
+                }
+                self.commit(style, text, changes, range, UnitKind::Identity);
+                if text[range].ends_with(ends_paragraph) {
+                    self.end_paragraph();
+                }
+                start += len;
             }
-            self.flush(runs);
-            self.commit(
-                style,
-                text,
-                changes,
-                Range::from(0..text.len()),
-                UnitKind::Identity,
-            );
             return;
         }
 
@@ -499,6 +684,9 @@ impl Collapser {
                     Range::from(pos..pos + c.len_utf8()),
                     UnitKind::Identity,
                 );
+                if ends_paragraph(c) {
+                    self.end_paragraph();
+                }
                 pos += c.len_utf8();
             } else {
                 let mut len = content_len(rest, mode);
@@ -540,6 +728,10 @@ impl Collapser {
             pending.wrap |= white_space.wrap;
             self.map.push(UnitKind::Variable, source, self.text.len());
             return;
+        }
+        // At the start of a line the white space is removed, so it is no content
+        if !self.at_line_start {
+            self.push_deferred(true);
         }
         let style = match &self.first_letter {
             Some((letter, style)) if letter.contains(&pos) => *style,
@@ -584,12 +776,11 @@ impl Collapser {
     /// Resolves a pending run: it collapses to one space unless it is at the start of the
     /// formatting context or follows a preserved segment break, in which case it is removed.
     fn flush(&mut self, runs: &mut StyleRunBuilder<'_, impl Brush>) {
-        let Some(pending) = self.pending.take() else {
+        let pending = self.pending.take().filter(|_| !self.at_line_start);
+        let Some(pending) = pending else {
+            self.push_deferred(true);
             return;
         };
-        if self.at_line_start {
-            return;
-        }
         let start = self.text.len();
         self.text.push_str(pending.space);
         let range = start..self.text.len();
@@ -600,7 +791,7 @@ impl Collapser {
         };
         self.push_run(style, range);
         self.map.shift(pending.kept_unit + 1, pending.space.len());
-        self.push_deferred_edges(pending.wrap);
+        self.push_deferred(pending.wrap);
     }
 
     /// Commits `text[range]` unchanged, mapping the parts outside `changes` as `exact`.

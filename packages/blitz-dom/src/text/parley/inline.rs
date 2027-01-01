@@ -56,6 +56,8 @@ pub struct TextLayout {
     pub(crate) boxes: Vec<InlineLayoutBox>,
     /// The edges of the non-atomic inline boxes in text order.
     pub(crate) edges: Vec<InlineEdge>,
+    /// Where the characters for `unicode-bidi` start in the text, each time as many as for an edge.
+    pub(crate) bidi_controls: Vec<usize>,
     /// Block-axis offset (in CSS px) of the line boxes from the top of the container's content
     /// box, as applied by `align-content`.
     pub block_offset: f32,
@@ -104,6 +106,14 @@ impl TextLayout {
             .map_or(NodeId::from_u64(box_id), |edge| edge.node_id)
     }
 
+    /// Whether `byte_index` of `text` is in the characters for `unicode-bidi`.
+    pub(crate) fn is_bidi_control(&self, byte_index: usize) -> bool {
+        self.bidi_controls
+            .partition_point(|&start| start <= byte_index)
+            .checked_sub(1)
+            .is_some_and(|i| byte_index < self.bidi_controls[i] + InlineEdge::TEXT_LEN)
+    }
+
     /// Whether `byte_index` of `text` is in an edge of an inline box.
     pub(crate) fn is_edge_char(&self, byte_index: usize) -> bool {
         self.edges
@@ -113,7 +123,7 @@ impl TextLayout {
     }
 
     /// Whether `byte_index` of `text` is a U+FFFC character that stands in for an in-flow
-    /// inline box or an edge of one.
+    /// inline box or an edge of one, or for `unicode-bidi`.
     pub fn is_inline_box_char(&self, byte_index: usize) -> bool {
         self.text
             .get(byte_index..)
@@ -122,7 +132,8 @@ impl TextLayout {
                 .boxes
                 .iter()
                 .any(|b| b.text_index == byte_index && b.kind == InlineLayoutBoxKind::Inline)
-                || self.is_edge_char(byte_index))
+                || self.is_edge_char(byte_index)
+                || self.is_bidi_control(byte_index))
     }
 
     /// The byte index in `text` of the U+FFFC character that stands in for `node_id`, if it is

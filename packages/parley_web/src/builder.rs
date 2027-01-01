@@ -7,9 +7,11 @@ use parley::{
 };
 use parley_engine::LineBreakConfig;
 
-use crate::collapse::{Collapser, EDGE_BOX_CHAR, EDGE_LEN, SpanStyle, WhiteSpace};
+use crate::collapse::{Collapser, EDGE_BOX_CHAR, EDGE_LEN, EdgeContent, SpanStyle, WhiteSpace};
 use crate::edge_breaks::{EDGE_BREAKS, EdgeBreaks};
-use crate::{CaseTransform, INLINE_BOX_CHAR, TextChange, TextOffsetMap, TextTransformer};
+use crate::{
+    BidiEmbedding, CaseTransform, INLINE_BOX_CHAR, TextChange, TextOffsetMap, TextTransformer,
+};
 
 /// Buffers an [`InlineBuilder`] reuses between inline formatting contexts. Keep one around and
 /// pass it to each [`InlineBuilder::new`] to avoid reallocating them for every context.
@@ -28,6 +30,12 @@ impl InlineBuilderScratch {
     /// left out, because it would change the order of the text around it.
     pub fn edges(&self) -> impl Iterator<Item = (usize, Option<bool>)> {
         self.edge_breaks.edges()
+    }
+
+    /// Where the characters of each [embedding](InlineBuilder::embed_span) start in the last text
+    /// that was built. They take up as much of it as an edge, [`EDGE_LEN`].
+    pub fn bidi_controls(&self) -> impl Iterator<Item = usize> {
+        self.edge_breaks.bidi_controls()
     }
 }
 
@@ -64,6 +72,7 @@ struct Span {
     start: usize,
     /// The index of its bounds in the collapser, if it has an edge.
     bounds: Option<usize>,
+    is_embedded: bool,
 }
 
 fn line_break_config<B: Brush>(style: &TextStyle<'_, '_, B>) -> LineBreakConfig {
@@ -104,6 +113,7 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             edge_style: None,
             start: 0,
             bounds: None,
+            is_embedded: false,
         });
         Self {
             runs,
@@ -168,7 +178,36 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             edge_style: None,
             start: self.collapser.text().len(),
             bounds: None,
+            is_embedded: false,
         });
+    }
+
+    /// Gives the content of the current span, which has none yet, a direction of its own in the
+    /// bidirectional algorithm, up to where the span is closed. The content includes the edges of the
+    /// span, so that they are at its ends. In the root span, this is for all of the text.
+    ///
+    /// It takes up some of the text, but only beside content.
+    pub fn embed_span(&mut self, embedding: BidiEmbedding) {
+        // Embeddings that are deeper have no level of their own (UAX #9 BD2), and all of them start
+        // again in each paragraph
+        if self.collapser.embedding_depth() >= 125 {
+            return;
+        }
+        let spans = &self.scratch.spans;
+        let wrap = [spans.len().saturating_sub(2), spans.len() - 1].map(|index| {
+            if spans[index].white_space.wrap {
+                TextWrapMode::Wrap
+            } else {
+                TextWrapMode::NoWrap
+            }
+        });
+        self.collapser.open_embedding(embedding, wrap);
+        self.scratch.spans.last_mut().unwrap().is_embedded = true;
+    }
+
+    /// Whether the current span is in one with an [embedding](Self::embed_span), or has one itself.
+    pub fn is_embedded(&self) -> bool {
+        self.collapser.embedding_depth() > 0
     }
 
     /// Give only the text emitted by the collapser this line height. Child spans,
@@ -192,7 +231,13 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
             self.scratch.spans.len() > 1,
             "InlineBuilder::pop_span called without an open span"
         );
-        if let Some(bounds) = self.scratch.spans.pop().and_then(|span| span.bounds) {
+        let Some(span) = self.scratch.spans.pop() else {
+            return;
+        };
+        if span.is_embedded {
+            self.collapser.close_embedding();
+        }
+        if let Some(bounds) = span.bounds {
             self.collapser.close_bounds(bounds);
         }
     }
@@ -421,8 +466,8 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         let moved = self
             .collapser
             .push_edge(style, inline_box, is_end, yields, bounds);
-        if let Some(at) = moved {
-            self.scratch.transformer.text_moved(at, EDGE_LEN);
+        if let Some((at, len)) = moved {
+            self.scratch.transformer.text_moved(at, len);
         }
     }
 
@@ -468,8 +513,12 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         self.collapser.has_pending_whitespace()
     }
 
-    /// Sets the base direction of the paragraph.
+    /// Sets the base direction of the text. If it is automatic, each paragraph has the order for the
+    /// direction of its own content, but all of them are aligned in the direction of the first one.
     pub fn set_base_direction(&mut self, base_direction: BaseDirection) {
+        if base_direction == BaseDirection::Auto {
+            self.collapser.set_plaintext();
+        }
         self.runs.set_base_direction(base_direction);
         self.scratch.edge_breaks.base_direction = base_direction;
     }
@@ -495,18 +544,24 @@ impl<'a, B: Brush> InlineBuilder<'a, B> {
         if let Some(direction) = breaks.direction() {
             self.runs.set_base_direction(direction);
         }
-        let edges = collapser.edges().iter().zip(breaks.edges());
-        for (number, (edge, (start, side))) in edges.enumerate() {
-            if side.is_none() {
+        for (number, edge) in collapser.edges().iter().enumerate() {
+            let EdgeContent::Box {
+                inline_box, yields, ..
+            } = &edge.content
+            else {
+                continue;
+            };
+            if breaks.is_left_out(number) {
                 continue;
             }
+            let start = edge.start;
             self.runs.push_inline_box(InlineBox {
                 index: start + EDGE_BOX_CHAR * INLINE_BOX_CHAR.len_utf8(),
-                ..edge.inline_box.clone()
+                ..inline_box.clone()
             });
-            if edge.yields {
+            if *yields {
                 for index in [breaks.unit_starts()[number], start + EDGE_LEN] {
-                    let id = edge.inline_box.id;
+                    let id = inline_box.id;
                     self.runs.push_floated_box(FloatedBox { id, index });
                 }
             }

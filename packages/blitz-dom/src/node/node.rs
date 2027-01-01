@@ -2034,8 +2034,16 @@ impl Node {
             if let Some(ild) = element_data.inline_layout_data.as_ref() {
                 let y = y - ild.block_offset;
 
+                // Controls have no width, so the text at this point is beside them
+                let text_cluster = || {
+                    let (mut cluster, _side) = self.text_cluster_at_point(x, y, true)?;
+                    while ild.is_bidi_control(cluster.text_range().start) {
+                        cluster = cluster.next_visual()?;
+                    }
+                    Some(cluster)
+                };
                 if !clips_point
-                    && let Some((cluster, _side)) = self.text_cluster_at_point(x, y, true)
+                    && let Some(cluster) = text_cluster()
                     && !ild.is_edge_char(cluster.text_range().start)
                 {
                     let node_id = cluster.style().brush.id;

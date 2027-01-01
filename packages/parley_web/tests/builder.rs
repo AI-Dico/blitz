@@ -5,8 +5,8 @@ use parley::{
     TextStyle, TextWrapMode, WhiteSpaceCollapse, WordBreak,
 };
 use parley_web::{
-    CaseTransform, EDGE_LEN, InlineBuilder, InlineBuilderScratch, TextCase, TextOffsetMap,
-    TextTransform,
+    BidiEmbedding, CaseTransform, EDGE_LEN, InlineBuilder, InlineBuilderScratch, TextCase,
+    TextOffsetMap, TextTransform,
 };
 use std::range::Range;
 
@@ -679,5 +679,139 @@ fn offsets_follow_the_edges_that_go_before_a_break() {
         for edge in edges {
             assert!(text[edge.index - 6..].starts_with(&"\u{fffc}".repeat(5)));
         }
+    }
+}
+
+/// Random trees of embeddings, compared with text that has the same controls in it. Edges on the same
+/// spans must not change the order, and the lines must be those of the text alone.
+#[test]
+fn embeddings_are_like_controls_in_the_text() {
+    const PARTS: [&str; 8] = ["ab ", "אב", "12", " ", "! ", "(אב)", "\n", "c"];
+    const CONTROLS: [(bool, bool, [[&str; 2]; 2]); 4] = [
+        (
+            true,
+            false,
+            [["\u{2066}", "\u{2069}"], ["\u{2067}", "\u{2069}"]],
+        ),
+        (
+            false,
+            false,
+            [["\u{202a}", "\u{202c}"], ["\u{202b}", "\u{202c}"]],
+        ),
+        (
+            false,
+            true,
+            [["\u{202d}", "\u{202c}"], ["\u{202e}", "\u{202c}"]],
+        ),
+        (
+            true,
+            true,
+            [
+                ["\u{2066}\u{202d}", "\u{202c}\u{2069}"],
+                ["\u{2067}\u{202e}", "\u{202c}\u{2069}"],
+            ],
+        ),
+    ];
+    let mut font_cx = FontContext::new();
+    let mut seed = 1u32;
+    let mut random = |below: usize| {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (seed >> 16) as usize % below
+    };
+    for _ in 0..300 {
+        // `Ok` is text, and `Err` the start of a span with this embedding, or its end
+        let mut pieces = Vec::new();
+        let mut open = Vec::new();
+        for _ in 0..3 + random(9) {
+            match random(4) {
+                0 if open.len() < 4 => {
+                    let span = (random(4), random(2));
+                    open.push(span);
+                    pieces.push(Err(Some(span)));
+                }
+                1 if open.pop().is_some() => pieces.push(Err(None)),
+                _ => pieces.push(Ok(PARTS[random(PARTS.len())])),
+            }
+        }
+        pieces.extend(open.iter().map(|_| Err(None)));
+        let base = [BaseDirection::Ltr, BaseDirection::Rtl][random(2)];
+
+        let mut lay_out = |embeds: bool, with_edges: bool, wraps: bool| {
+            let (text, mut layout, _) = build_with(&mut font_cx, CaseTransform::NONE, |b| {
+                b.set_base_direction(base);
+                b.push_span(TextStyle::default(), CaseTransform::NONE);
+                let mut open = Vec::new();
+                for (node, piece) in pieces.iter().enumerate() {
+                    match *piece {
+                        Ok(text) if embeds => b.push_text(node as u64, text),
+                        Ok(text) => {
+                            // Each paragraph has controls of its own
+                            let [ends, starts] = [1, 0].map(|i| -> Vec<&str> {
+                                let all = open
+                                    .iter()
+                                    .map(|&(k, d): &(usize, usize)| CONTROLS[k].2[d][i]);
+                                all.collect()
+                            });
+                            let ends: String = ends.into_iter().rev().collect();
+                            let between = format!("{ends}\n{}", starts.concat());
+                            b.push_text(node as u64, &text.replace('\n', &between));
+                        }
+                        Err(Some((kind, direction))) => {
+                            open.push((kind, direction));
+                            b.push_span(TextStyle::default(), CaseTransform::NONE);
+                            let (is_isolate, is_override, controls) = CONTROLS[kind];
+                            if embeds {
+                                b.embed_span(BidiEmbedding {
+                                    direction: [BaseDirection::Ltr, BaseDirection::Rtl][direction],
+                                    is_isolate,
+                                    is_override,
+                                });
+                            } else {
+                                b.push_text(node as u64, controls[direction][0]);
+                            }
+                            if with_edges {
+                                b.push_start_edge(edge());
+                            }
+                        }
+                        Err(None) => {
+                            if with_edges {
+                                b.push_end_edge(edge(), false);
+                            }
+                            let (kind, direction) = open.pop().unwrap();
+                            if !embeds {
+                                b.push_text(node as u64, CONTROLS[kind].2[direction][1]);
+                            }
+                            b.pop_span();
+                        }
+                    }
+                }
+                b.pop_span();
+            });
+            layout.break_all_lines(wraps.then_some(0.0));
+            let is_control = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{fffc}');
+            let lines = layout.lines().map(|line| {
+                let clusters = line.runs().flat_map(|run| run.visual_clusters());
+                let text: String = clusters.map(|it| &text[it.text_range()]).collect();
+                text.replace(is_control, "")
+            });
+            lines.collect::<Vec<_>>()
+        };
+        let expected = lay_out(false, false, false);
+        assert_eq!(lay_out(true, false, false), expected, "{base:?} {pieces:?}");
+        // White space before an edge is not at the end of its line, so it can be in another place there
+        let words = |lines: Vec<String>| lines.concat().replace(' ', "");
+        let with_edges = words(lay_out(true, true, false));
+        assert_eq!(with_edges, words(expected), "{base:?} {pieces:?}");
+
+        // Where lines wrap does not depend on the controls
+        let text: String = pieces.iter().filter_map(|piece| piece.ok()).collect();
+        let lines = lay_out(true, false, true).len();
+        let (_, mut plain, _) = build_with(&mut font_cx, CaseTransform::NONE, |b| {
+            b.push_span(TextStyle::default(), CaseTransform::NONE);
+            b.push_text(1, &text);
+            b.pop_span();
+        });
+        plain.break_all_lines(Some(0.0));
+        assert_eq!(lines, plain.len(), "{pieces:?}");
     }
 }
