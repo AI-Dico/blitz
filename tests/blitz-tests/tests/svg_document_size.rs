@@ -42,12 +42,24 @@ fn in_html(attrs: &str) -> HtmlDocument {
     load(&source, HtmlDocument::from_html)
 }
 
+fn paint(doc: &mut HtmlDocument) -> Scene {
+    let mut scene = Scene::new();
+    paint_scene(&mut scene, doc.as_mut(), 1.0, 1600, 1200, 0, 0);
+    scene
+}
+
+fn paints_red(scene: &Scene) -> bool {
+    scene.commands.iter().any(|command| {
+        matches!(command, RenderCommand::Fill(fill) if matches!(&fill.brush,
+            anyrender::Paint::Solid(c) if c.to_rgba8().to_u8_array() == [255, 0, 0, 255]))
+    })
+}
+
 /// The size of the `<svg>`, and where its two shapes are painted
 fn measure(doc: &mut HtmlDocument) -> [[f64; 4]; 3] {
     let svg = doc.query_selector("svg").unwrap().unwrap();
     let size = doc.get_node(svg).unwrap().final_layout().size;
-    let mut scene = Scene::new();
-    paint_scene(&mut scene, doc.as_mut(), 1.0, 800, 600, 0, 0);
+    let scene = paint(doc);
     let mut shapes = [[255, 0, 0, 255], [0, 0, 255, 255]].map(|color| {
         let mut found = scene.commands.iter().filter_map(|command| match command {
             RenderCommand::Fill(fill) => match &fill.brush {
@@ -284,4 +296,82 @@ fn a_percentage_width_adds_nothing_to_the_min_content_size() {
             assert_eq!((size.width, size.height), expected, "{selector} in {style}");
         }
     }
+}
+
+#[test]
+fn content_is_scaled_to_device_pixels() {
+    let mut doc = in_html("width='200' height='100'");
+    doc.set_viewport(Viewport::new(1600, 1200, 2.0, ColorScheme::Light));
+    doc.resolve_at_time_origin();
+    assert_eq!(
+        measure(&mut doc),
+        [
+            [0.0, 0.0, 200.0, 100.0],
+            [80.0, 40.0, 120.0, 160.0],
+            [0.0, 0.0, 200.0, 100.0]
+        ]
+    );
+}
+
+#[test]
+fn an_empty_viewport_or_view_box_draws_nothing() {
+    for attrs in ["width='0' height='100'", "viewBox='0 0 0 100'"] {
+        for load in [svg_document, in_html] {
+            let scene = paint(&mut load(attrs));
+            assert!(!paints_red(&scene), "{attrs}");
+        }
+    }
+}
+
+fn size_of(source: &str, parse: Parse, selector: &str) -> (f32, f32) {
+    let doc = load(source, parse);
+    let node = doc.query_selector(selector).unwrap().unwrap();
+    let size = doc.get_node(node).unwrap().final_layout().size;
+    (size.width, size.height)
+}
+
+#[test]
+fn the_box_does_not_depend_on_the_content() {
+    for (svg, expected) in [
+        (
+            "<svg width='50' height='40'><rect width='a'/></svg>",
+            (50.0, 40.0),
+        ),
+        (
+            "<svg width='2em' height='1em' style='width:100px;height:auto'></svg>",
+            (100.0, 50.0),
+        ),
+        ("<svg width='-10' height='50'></svg>", (0.0, 50.0)),
+    ] {
+        let source = format!("<!DOCTYPE html><div style='font-size:20px'>{svg}</div>");
+        assert_eq!(
+            size_of(&source, HtmlDocument::from_html, "svg"),
+            expected,
+            "{svg}"
+        );
+    }
+    let source = "<html xmlns='http://www.w3.org/1999/xhtml'><body>\
+        <svg xmlns='http://www.w3.org/2000/svg' xmlns:m='urn:m' m:width='40' height='50'/></body></html>";
+    assert_eq!(
+        size_of(source, HtmlDocument::from_xml, "svg"),
+        (300.0, 50.0)
+    );
+}
+
+#[test]
+fn a_percentage_width_keeps_the_automatic_minimum_size() {
+    let source = "<!DOCTYPE html><div style='display:flex;width:200px;align-items:flex-start'>\
+        <canvas style='width:100%'></canvas><div style='flex:none;width:100px'></div></div>";
+    assert_eq!(
+        size_of(source, HtmlDocument::from_html, "canvas"),
+        (200.0, 100.0)
+    );
+}
+
+#[test]
+fn style_sheets_in_the_content_see_the_attributes() {
+    let source = "<!DOCTYPE html><svg width='30' height='20'>\
+        <style>svg[width='30'] rect { fill: #f00 }</style><rect width='20' height='20'/></svg>";
+    let scene = paint(&mut load(source, HtmlDocument::from_html));
+    assert!(paints_red(&scene));
 }

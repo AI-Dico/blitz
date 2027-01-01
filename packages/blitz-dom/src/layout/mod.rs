@@ -669,6 +669,30 @@ impl LayoutPassState<'_> {
 
                     // Get the element's intrinsic dimensions and default object size
                     let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
+                        // An `<svg>` as the root element fills the viewport in each axis
+                        // without a size, whatever its `viewBox`
+                        #[cfg(feature = "svg")]
+                        SpecialElementData::Image(_) | SpecialElementData::None
+                            if root_svg_size.is_some() =>
+                        {
+                            (IntrinsicSizes::default(), root_svg_size.unwrap())
+                        }
+                        #[cfg(feature = "svg")]
+                        SpecialElementData::Image(_) | SpecialElementData::None
+                            if element_data.name.local == local_name!("svg") =>
+                        {
+                            let font_size = font_size.unwrap_or(16.0);
+                            let (width, height, ratio) =
+                                crate::node::inline_svg_sizes(element_data, font_size, zoom);
+                            (
+                                IntrinsicSizes {
+                                    width,
+                                    height,
+                                    ratio,
+                                },
+                                DEFAULT_OBJECT_SIZE.map(|it| it * zoom),
+                            )
+                        }
                         SpecialElementData::Image(image_data) => match &**image_data {
                             ImageData::Raster(image) => {
                                 let (width, height) = (image.width as f32, image.height as f32);
@@ -679,26 +703,6 @@ impl LayoutPassState<'_> {
                                         ratio: Some(width / height),
                                     },
                                     DEFAULT_OBJECT_SIZE,
-                                )
-                            }
-                            // An `<svg>` as the root element fills the viewport in each axis
-                            // without a size, whatever its `viewBox`
-                            #[cfg(feature = "svg")]
-                            ImageData::Svg(_) if root_svg_size.is_some() => {
-                                (IntrinsicSizes::default(), root_svg_size.unwrap())
-                            }
-                            #[cfg(feature = "svg")]
-                            ImageData::Svg(svg)
-                                if element_data.name.local == local_name!("svg") =>
-                            {
-                                let (width, height, ratio) = svg.inline_intrinsic_sizes();
-                                (
-                                    IntrinsicSizes {
-                                        width: width.map(|it| it * zoom),
-                                        height: height.map(|it| it * zoom),
-                                        ratio,
-                                    },
-                                    DEFAULT_OBJECT_SIZE.map(|it| it * zoom),
                                 )
                             }
                             #[cfg(feature = "svg")]

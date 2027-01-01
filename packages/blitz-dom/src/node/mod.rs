@@ -35,4 +35,6 @@ pub use scrollbar::{ScrollbarColor, ScrollbarRef, ScrollbarWidth};
 pub use stylo_data::ComputedStyleRef;
 #[cfg(feature = "svg")]
 pub use svg::{SvgImageData, SvgIntrinsicDimensions, SvgParser, SvgSource};
+#[cfg(feature = "svg")]
+pub(crate) use svg::{inline_svg_sizes, svg_attr};
 pub use text::{GeneratedTextInputEvent, TextInputData, TextInputPlaceholder};

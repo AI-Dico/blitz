@@ -285,9 +285,11 @@ pub fn compute_replaced_layout(
     .maybe_max(min_size);
 
     // A percentage of a width that depends on this one is zero in the min-content contribution,
-    // which the parent can't tell from the content size.
+    // which the parent can't tell from the content size. It measures the content size in the same
+    // way for the automatic minimum size, where this is wrong, but a scroll container has none.
     // See https://www.w3.org/TR/css-sizing-3/#replaced-percentage-min-contribution
     let is_compressible = available_space.width == AvailableSpace::MinContent
+        && style.overflow().x.is_scroll_container()
         && parent_size.width.is_none()
         && style_size.width.is_some()
         && size_style

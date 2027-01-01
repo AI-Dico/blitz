@@ -1828,6 +1828,11 @@ impl ElementCx<'_, '_> {
         let height = content_box.height() as f32;
         let svg_size = svg.tree.size();
 
+        // See https://www.w3.org/TR/SVG2/coords.html#ViewBoxAttribute
+        if !(width > 0.0 && height > 0.0) || svg.intrinsic_dimensions.degenerate_view_box {
+            return;
+        }
+
         let x = content_box.origin().x;
         let y = content_box.origin().y;
 
@@ -1866,7 +1871,7 @@ impl ElementCx<'_, '_> {
         let is_inline = self.node.data.is_element_with_tag_name(&local_name!("svg"));
         // Only a `viewBox` scales the content of an inline `<svg>` to its size, and `zoom` does
         let viewport = if is_inline && svg.viewbox_aspect_ratio().is_none() {
-            Affine::scale(self.style.effective_zoom.value().into())
+            Affine::scale(self.scale * f64::from(self.style.effective_zoom.value()))
         } else {
             svg_viewport_affine(svg, paint_size.width, paint_size.height)
         };

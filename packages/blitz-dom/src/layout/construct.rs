@@ -544,21 +544,30 @@ fn parse_inline_svg(
     size: Option<taffy::Size<f32>>,
 ) -> Result<crate::SvgImageData, String> {
     let node = &doc.nodes[node_id];
-    let source = node.svg_source_with_size(size);
+    // Selectors of a `<style>` in the content can match the attributes. Leave them if they will do.
+    let source_size = size.filter(|size| {
+        let declared = node
+            .element_data()
+            .map(|it| crate::node::inline_svg_sizes(it, f32::NAN, 1.0));
+        !declared.is_some_and(|it| (it.0, it.1) == (Some(size.width), Some(size.height)))
+    });
+    let source = node.svg_source_with_size(source_size);
     let context = crate::util::SvgContext::Inline(doc);
     let result = crate::util::parse_svg(source.as_bytes(), &doc.font_ctx, Some(context));
     #[cfg(feature = "tracing")]
     if let Err(err) = &result {
         tracing::warn!(?node_id, html = source, error = ?err, "SVG parse failed");
     }
-    let mut svg = result?;
-    if size.is_some() {
-        // The size in the source is not what the element declares
-        let declared = |name| node.attr(name)?.parse().ok();
-        svg.intrinsic_dimensions.width = declared(local_name!("width"));
-        svg.intrinsic_dimensions.height = declared(local_name!("height"));
+    result
+}
+
+/// Nothing is drawn for a source that was refused
+#[cfg(feature = "svg")]
+fn inline_svg_data(result: Result<crate::SvgImageData, String>) -> SpecialElementData {
+    match result {
+        Ok(svg) => SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg))),
+        Err(_) => SpecialElementData::None,
     }
-    Ok(svg)
 }
 
 /// The size in CSS px of an inline `<svg>` without a `viewBox`, as far as its style tells.
@@ -566,10 +575,8 @@ fn parse_inline_svg(
 fn guess_inline_svg_size(doc: &BaseDocument, node_id: NodeId) -> Option<taffy::Size<f32>> {
     use style::values::{computed::Size, generics::length::GenericSize};
     let node = &doc.nodes[node_id];
-    let has_view_box = node
-        .attr(local_name!("viewBox"))
-        .is_some_and(|value| value.parse::<svgtypes::ViewBox>().is_ok());
-    if has_view_box {
+    let view_box = crate::node::svg_attr(node.element_data()?, local_name!("viewBox"));
+    if view_box.is_some_and(|value| value.parse::<svgtypes::ViewBox>().is_ok()) {
         return None;
     }
     let style = node.primary_styles()?;
@@ -601,11 +608,14 @@ impl BaseDocument {
     pub(crate) fn resolve_inline_svg_sizes(&mut self) {
         let mut sizes = std::mem::take(&mut self.inline_svg_sizes);
         sizes.retain(|&node_id, parsed| {
-            let Some(node) = self.nodes.get(node_id) else {
+            // One that gets a box again is constructed again
+            let node = self.nodes.get(node_id);
+            let Some(node) = node.filter(|it| it.flags.is_in_document()) else {
                 return false;
             };
-            let Some(zoom) = node.primary_styles().map(|it| it.effective_zoom.value()) else {
-                return true;
+            let zoom = match node.primary_styles() {
+                Some(style) if !style.clone_display().is_none() => style.effective_zoom.value(),
+                _ => return false,
             };
             let layout = node.final_layout();
             let size = taffy::Size {
@@ -619,11 +629,9 @@ impl BaseDocument {
                 return true;
             }
             *parsed = size;
-            if let Ok(svg) = parse_inline_svg(self, node_id, Some(size)) {
-                let element = self.nodes[node_id].element_data_mut().unwrap();
-                element.special_data =
-                    SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg)));
-            }
+            let data = inline_svg_data(parse_inline_svg(self, node_id, Some(size)));
+            let element = self.nodes[node_id].element_data_mut().unwrap();
+            element.special_data = data;
             true
         });
         self.inline_svg_sizes = sizes;
@@ -853,10 +861,7 @@ fn collect_layout_children_with_wrap(
             });
 
             let size = guess_inline_svg_size(doc, container_node_id);
-            let data = match parse_inline_svg(doc, container_node_id, size) {
-                Ok(svg) => SpecialElementData::Image(Box::new(crate::node::ImageData::Svg(svg))),
-                Err(_) => SpecialElementData::None,
-            };
+            let data = inline_svg_data(parse_inline_svg(doc, container_node_id, size));
             match size {
                 Some(size) => doc.inline_svg_sizes.insert(container_node_id, size),
                 None => doc.inline_svg_sizes.remove(&container_node_id),
