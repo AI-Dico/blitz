@@ -13,6 +13,7 @@ mod anonymous_block_out_of_flow;
 mod anonymous_block_percentage_height;
 mod anonymous_block_restyle;
 mod anonymous_block_transform;
+mod auto_direction;
 mod autofocus_attribute;
 mod auxclick;
 mod background_size;

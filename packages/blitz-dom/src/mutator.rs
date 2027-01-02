@@ -9,6 +9,7 @@ use std::mem;
 use std::ops::{Deref, DerefMut};
 use std::range::Range;
 
+use crate::auto_direction::hides_text;
 use crate::layout::damage::ALL_DAMAGE;
 use crate::net::{ResourceHandler, StylesheetHandler};
 use crate::node::{CanvasData, NodeFlags, SpecialElementData};
@@ -290,6 +291,7 @@ impl DocumentMutator<'_> {
                 parent.insert_damage(ALL_DAMAGE);
             }
 
+            self.doc.auto_direction_text_changed(node_id, None);
             self.maybe_record_node(parent_id);
         }
     }
@@ -320,6 +322,7 @@ impl DocumentMutator<'_> {
                         MutationRecord::CharacterDataChanged(CharacterDataChanged { node_id })
                     );
                 }
+                self.doc.auto_direction_text_changed(node_id, Some(text));
                 if let Some(parent_id) = parent_id {
                     if substantial_changed {
                         self.restyle_quirks_margins(parent_id, node_id);
@@ -402,6 +405,7 @@ impl DocumentMutator<'_> {
             && name.local == local_name!("type")
             && element.attr(local_name!("type")) != Some(value);
         let had_checked = element.has_attr(local_name!("checked"));
+        let hid_text = name.local == local_name!("dir") && hides_text(element);
         element.attrs.set(name.clone(), value);
         if matches!(name.expanded(), nsname!("required") | nsname!("type")) {
             element.flush_required_state();
@@ -422,6 +426,11 @@ impl DocumentMutator<'_> {
                     name: blitz_traits::SmolStr::new(&*name.local),
                 })
             );
+        }
+
+        if name.local == local_name!("dir") {
+            self.doc.auto_direction_dir_changed(node_id, hid_text);
+            return;
         }
 
         // Focusability is cached on the element and comes from these
@@ -577,6 +586,7 @@ impl DocumentMutator<'_> {
             return;
         };
 
+        let hid_text = name.local == local_name!("dir") && hides_text(element);
         let removed_attr = element.attrs.remove(&name);
         let had_attr = removed_attr.is_some();
         if !had_attr {
@@ -604,6 +614,11 @@ impl DocumentMutator<'_> {
             widget_data
                 .widget
                 .attribute_changed(&name.local, old_value, None);
+        }
+
+        if name.local == local_name!("dir") {
+            self.doc.auto_direction_dir_changed(node_id, hid_text);
+            return;
         }
 
         if name.expanded() == nsname!("id") {
@@ -636,6 +651,7 @@ impl DocumentMutator<'_> {
         if name.local == local_name!("value") {
             if element.is_button_input() {
                 self.remove_input_children(node_id);
+                self.doc.invalidate_auto_direction(node_id);
                 return;
             } else if let Some(input_data) = element.text_input_data_mut() {
                 if input_data.editor.raw_text() != "" {
@@ -748,6 +764,7 @@ impl DocumentMutator<'_> {
         // Process the subtree *before* severing the parent link so that
         // interaction state referencing removed nodes can retarget to the
         // nearest surviving ancestor.
+        self.doc.auto_direction_content_removed(node_id);
         self.process_removed_subtree(node_id);
 
         let node = &mut self.doc.nodes[node_id];
@@ -785,6 +802,7 @@ impl DocumentMutator<'_> {
         if node_is_in_document {
             self.doc.invalidate_relative_selectors_for_removal(node_id);
         }
+        self.doc.auto_direction_content_removed(node_id);
         self.process_removed_subtree(node_id);
 
         let node = self.doc.drop_node_ignoring_parent_with(node_id, on_drop);
@@ -821,6 +839,7 @@ impl DocumentMutator<'_> {
             self.doc
                 .invalidate_relative_selectors_for_range(node_id, 0..len);
         }
+        self.doc.auto_direction_content_cleared(node_id);
         let parent = &mut self.doc.nodes[node_id];
         let children = mem::take(&mut parent.children);
         self.mutations_occurred |= parent_is_in_doc && !children.is_empty();
@@ -1073,6 +1092,7 @@ impl DocumentMutator<'_> {
             if child_was_in_doc {
                 self.doc.invalidate_relative_selectors_for_removal(child_id);
             }
+            self.doc.auto_direction_content_removed(child_id);
             let child = &mut self.doc.nodes[child_id];
             self.mutations_occurred |= child_was_in_doc;
             let Some(old_parent_id) = child.parent.take() else {
@@ -1152,6 +1172,8 @@ impl DocumentMutator<'_> {
                 self.process_removed_subtree(child_id);
             }
         }
+
+        self.doc.auto_direction_content_added(parent_id, child_ids);
 
         if sheets_may_have_moved {
             self.doc.reposition_moved_stylesheets(parent_id, child_ids);

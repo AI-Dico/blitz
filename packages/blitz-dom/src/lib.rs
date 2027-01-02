@@ -39,6 +39,7 @@ mod document;
 /// The nodes themsleves, and their data.
 pub mod node;
 
+mod auto_direction;
 mod config;
 /// CSSOM stylesheet access (`document.styleSheets`, `CSSStyleSheet`, `CSSRule`)
 mod cssom;

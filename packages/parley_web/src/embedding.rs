@@ -164,3 +164,21 @@ fn starts_rtl(content: &str) -> bool {
     }
     false
 }
+
+/// The first strongly directional character of `text`: whether it is right-to-left, or `None` if
+/// there is none. Unlike in UAX #9 P2, those in isolates and after a paragraph's end count, as HTML
+/// wants for `dir=auto`.
+/// <https://html.spec.whatwg.org/multipage/dom.html#text-node-directionality>
+pub fn first_strong_is_rtl(text: &str) -> Option<bool> {
+    let classes = CodePointMapData::<BidiClass>::new();
+    text.chars().find_map(|c| {
+        if c.is_ascii() {
+            return c.is_ascii_alphabetic().then_some(false);
+        }
+        match classes.get(c) {
+            BidiClass::LeftToRight => Some(false),
+            BidiClass::RightToLeft | BidiClass::ArabicLetter => Some(true),
+            _ => None,
+        }
+    })
+}

@@ -94,6 +94,10 @@ bitflags! {
         /// do. Set by the construction of the table.
         const COLLAPSED_CELL = 1 << 15;
         const CUT_CELL = 1 << 16;
+        /// The element decides its `direction` from its content or its value (`auto_direction.rs`).
+        const HAS_AUTO_DIRECTION = 1 << 17;
+        /// What it decided.
+        const AUTO_DIRECTION_IS_RTL = 1 << 18;
     }
 }
 

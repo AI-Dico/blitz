@@ -300,6 +300,10 @@ pub struct BaseDocument {
     pub(crate) quirks_bases: HashMap<NodeId, (bool, Option<f32>)>,
     /// Tables whose color can depend on the body across an intervening color override.
     pub(crate) quirks_tables: HashSet<NodeId>,
+    /// The elements that decide their `direction` from their content, and those of them to look at
+    /// before the next style traversal. See `auto_direction.rs`.
+    pub(crate) auto_directions: HashMap<NodeId, crate::auto_direction::AutoDirection>,
+    pub(crate) stale_auto_directions: Vec<NodeId>,
 
     // Events
     pub(crate) tx: Sender<DocumentEvent>,
@@ -606,6 +610,8 @@ impl BaseDocument {
             quirks_override: config.quirks_mode.is_some(),
             quirks_floors: Default::default(),
             quirks_tables: HashSet::new(),
+            auto_directions: HashMap::new(),
+            stale_auto_directions: Vec::new(),
             quirks_bases: HashMap::new(),
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
@@ -1484,6 +1490,7 @@ impl BaseDocument {
         let id = self
             .nodes
             .insert_with_key(|id| Node::new(tree_ptr, id, guard, node_data));
+        self.update_has_auto_direction(id);
 
         self.has_changes = true;
         id
@@ -1520,6 +1527,7 @@ impl BaseDocument {
         }
         self.quirks_bases.remove(&node_id);
         self.parser_form_owners.remove(&node_id);
+        self.auto_directions.remove(&node_id);
         self.nodes.remove(node_id)
     }
 
@@ -3827,12 +3835,13 @@ impl BaseDocument {
         self.find_element_by_tag_name(&local_name!("title"))
     }
 
-    /// Show or hide the placeholder according to the current value. Call it after
-    /// changing the editor of a text control directly.
+    /// Show or hide the placeholder according to the current value, which `dir=auto` follows
+    /// too. Call it after changing the editor of a text control directly.
     ///
     /// Before the first layout the value comes from markup. After that, preedit
     /// text also displaces the hint, even in a masked editor.
     pub fn sync_placeholder(&mut self, id: NodeId) {
+        self.invalidate_auto_direction(id);
         let Some(node) = self.nodes.get(id) else {
             return;
         };

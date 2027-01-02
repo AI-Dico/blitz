@@ -39,7 +39,7 @@ mod text_transform;
 pub use builder::{InlineBuilder, InlineBuilderScratch};
 pub use collapse::{EDGE_LEN, TextChange};
 pub use editor::{TextEditor, TextEditorDriver};
-pub use embedding::BidiEmbedding;
+pub use embedding::{BidiEmbedding, first_strong_is_rtl};
 pub use first_letter::{FirstLetter, first_letter};
 pub use offset_map::{Affinity, TextOffsetMap};
 pub use text_transform::{

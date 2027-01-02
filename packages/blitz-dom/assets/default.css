@@ -18,8 +18,8 @@
  * spec's bidi rendering section rather than Gecko's internal pseudo-classes
  * (:-moz-dir-attr-rtl and friends), which this engine's selector parser
  * does not know: it dropped these rules, and the dir attribute did nothing.
- * dir=auto keeps its isolation but not the content-based direction, which
- * needs bidi analysis no selector can express.
+ * The direction that dir=auto and bdi decide from their content, which no
+ * selector can express, is a presentational hint (auto_direction.rs).
  */
 
 [dir="ltr" i] {
@@ -56,7 +56,8 @@ a[href] {
 }
 
 /* https://html.spec.whatwg.org/#bidi-rendering */
-input[type=tel]:dir(ltr) {
+/* :where() lets the rules for [dir] win. */
+:where(input[type="tel" i]) {
     direction: ltr;
 }
 

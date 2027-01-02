@@ -7,6 +7,7 @@ use selectors::sink::Push;
 use style::Atom;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::color::AbsoluteColor;
+use style::computed_values::direction::T as Direction;
 use style::context::QuirksMode;
 use style::dom::TDocument;
 use style::properties::{Importance, PropertyDeclaration, PropertyDeclarationBlock};
@@ -24,7 +25,7 @@ use style::values::specified::{
 
 use super::BlitzNode;
 
-use crate::node::{ElementData, Node};
+use crate::node::{ElementData, Node, NodeFlags};
 use crate::{matches_tag, nsname};
 
 /// One declaration per listed longhand, each set to `value`.
@@ -129,6 +130,15 @@ fn compute_presentational_hints(node: &Node, elem: &ElementData) -> Presentation
     let expanded_name = elem.name.expanded();
 
     let mut hints = Hints(PropertyDeclarationBlock::new());
+
+    if node.flags.contains(NodeFlags::HAS_AUTO_DIRECTION) {
+        let is_rtl = node.flags.contains(NodeFlags::AUTO_DIRECTION_IS_RTL);
+        hints.push(PropertyDeclaration::Direction(if is_rtl {
+            Direction::Rtl
+        } else {
+            Direction::Ltr
+        }));
+    }
 
     /// The HTML "rules for parsing a legacy colour value" -- Stylo's
     /// implementation of them. They take more than CSS does: color
