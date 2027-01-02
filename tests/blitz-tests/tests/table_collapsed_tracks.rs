@@ -588,7 +588,8 @@ fn clipped_content_takes_no_hits() {
             "</div>",
         ),
         (
-            "<div id=box style='overflow:clip;display:flow-root;width:60px;border:10px solid".to_string(),
+            "<div id=box style='overflow:clip;display:flow-root;width:60px;border:10px solid"
+                .to_string(),
             "</div>",
         ),
     ] {
