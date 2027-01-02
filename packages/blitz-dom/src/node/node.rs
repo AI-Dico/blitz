@@ -35,7 +35,7 @@ use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::SharedRwLock;
 use style::stylesheets::UrlExtraData;
 use style::values::computed::Display as StyloDisplay;
-use style::values::computed::Rotate;
+use style::values::computed::{Contain, Rotate};
 use style::values::generics::transform::{Scale, Translate};
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use style_dom::ElementState;
@@ -47,6 +47,19 @@ use thin_vec::ThinVec;
 
 use super::stylo_data::{ComputedStyleRef, StyloData};
 use super::{Attribute, DocumentData, ElementData, LayoutData, ListItemLayout};
+
+/// A clip without bounds
+pub(crate) const UNCLIPPED: KurboRect = KurboRect {
+    x0: f64::NEG_INFINITY,
+    y0: f64::NEG_INFINITY,
+    x1: f64::INFINITY,
+    y1: f64::INFINITY,
+};
+
+/// Whether a point is inside of a clip or on its edge
+fn clip_contains(clip: KurboRect, x: f32, y: f32) -> bool {
+    (clip.x0..=clip.x1).contains(&(x as f64)) && (clip.y0..=clip.y1).contains(&(y as f64))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayOuter {
@@ -766,6 +779,92 @@ impl Node {
                 y: style.clone_overflow_y(),
             },
         )
+    }
+
+    /// The axes in which this box clips its content. That of the root element is clipped by the
+    /// viewport.
+    pub fn clipped_axes(&self) -> crate::Point<bool> {
+        let Some(styles) = self.primary_styles() else {
+            return crate::Point { x: false, y: false };
+        };
+        let contain_paint = styles
+            .get_box()
+            .slow_clone_contain()
+            .contains(Contain::PAINT)
+            && {
+                let display = styles.clone_display();
+                let is_internal_table_box_other_than_cell = display.outside()
+                    == DisplayOutside::InternalTable
+                    && display.inside() != DisplayInside::TableCell;
+                !display.is_inline_flow() && !is_internal_table_box_other_than_cell
+            };
+        let clips_both_axes = contain_paint
+            || self.is_cut_cell()
+            || self.element_data().is_some_and(|element| {
+                element.raster_image_data().is_some()
+                    || element.sub_doc_data().is_some()
+                    || element.text_input_data().is_some()
+            });
+        // Any axis whose overflow is not `visible` clips, which covers scroll containers
+        // (hidden, scroll, auto) as well as `clip`. Scroll containers always clip both axes,
+        // because those values force a `visible` partner axis to compute to `auto`. So only
+        // `overflow: clip` can leave one axis clipped and the other visible.
+        let overflow = self.used_overflow();
+        let x = clips_both_axes || overflow.x != Overflow::Visible;
+        let y = clips_both_axes || overflow.y != Overflow::Visible;
+        // `overflow` does not apply to non-atomic inline boxes
+        let applies = (x || y) && !self.is_split_inline() && !self.is_root_element();
+        crate::Point {
+            x: x && applies,
+            y: y && applies,
+        }
+    }
+
+    /// What this box clips its content to, but not the rendered legend of a fieldset: the padding
+    /// box, without bounds in an axis that is not clipped. Relative to the border box.
+    pub(crate) fn overflow_clip_rect(&self) -> Option<KurboRect> {
+        let clipped = self.clipped_axes();
+        if !clipped.x && !clipped.y {
+            return None;
+        }
+        let size = self.final_layout().size;
+        let inset = self.scrollport_inset();
+        let mut rect = UNCLIPPED;
+        if clipped.x {
+            (rect.x0, rect.x1) = (inset.left as f64, (size.width - inset.right) as f64);
+        }
+        if clipped.y {
+            (rect.y0, rect.y1) = (inset.top as f64, (size.height - inset.bottom) as f64);
+        }
+        Some(rect)
+    }
+
+    /// The rectangle of the CSS 2 `clip` property, which clips the box with all of its content, if
+    /// it applies: it is only for absolutely positioned boxes. Relative to the border box, whose
+    /// edges `auto` stands for.
+    pub fn css_clip_rect(&self) -> Option<KurboRect> {
+        use style::values::computed::LengthOrAuto;
+        use style::values::generics::ClipRectOrAuto;
+
+        let style = self.primary_styles()?;
+        if !matches!(
+            style.get_box().position,
+            Position::Absolute | Position::Fixed
+        ) {
+            return None;
+        }
+        let ClipRectOrAuto::Rect(rect) = &style.get_effects().clip else {
+            return None;
+        };
+        let size = self.final_layout().size;
+        let resolve = |component: &LengthOrAuto, auto: f32| match component {
+            LengthOrAuto::Auto => auto as f64,
+            LengthOrAuto::LengthPercentage(length) => length.px() as f64,
+        };
+        let (x0, y0) = (resolve(&rect.left, 0.0), resolve(&rect.top, 0.0));
+        let x1 = resolve(&rect.right, size.width);
+        let y1 = resolve(&rect.bottom, size.height);
+        Some(KurboRect::new(x0, y0, x1.max(x0), y1.max(y0)))
     }
 
     /// Whether this is an anonymous block, and not generated content.
@@ -1907,6 +2006,11 @@ impl Node {
             x = (p.x / scale) as f32;
             y = (p.y / scale) as f32;
         }
+        // `clip` is for the whole box, and a box clipped to nothing is not painted.
+        if (self.css_clip_rect()).is_some_and(|it| it.is_zero_area() || !clip_contains(it, x, y)) {
+            return None;
+        }
+        let (unscrolled_x, unscrolled_y) = (x, y);
         // The scroll translation is inside the box's transform.
         x += self.scroll_offset().x as f32;
         y += self.scroll_offset().y as f32;
@@ -2001,41 +2105,24 @@ impl Node {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
-        // The content is clipped to the padding box on axes where overflow is not visible, as it is
-        // in painting. The overflow of the root element is that of the viewport.
-        let is_cut_cell = self.is_cut_cell();
-        let overflow = self.used_overflow();
-        let clips_point = !self.is_root_element() && !self.is_split_inline() && {
-            let x = x - self.scroll_offset().x as f32;
-            let y = y - self.scroll_offset().y as f32;
-            ((is_cut_cell || overflow.x != Overflow::Visible)
-                && (x < layout.border.left || x > size.width - layout.border.right))
-                || ((is_cut_cell || overflow.y != Overflow::Visible)
-                    && (y < layout.border.top || y > size.height - layout.border.bottom))
-        };
-
-        // What a fieldset clips starts below its legend.
-        let has_legend = self.rendered_legend().is_some();
-        let is_beside_legend = has_legend && {
-            let inset = self.scrollport_inset();
-            let (x, y) = (
-                x - self.scroll_offset().x as f32,
-                y - self.scroll_offset().y as f32,
-            );
-            (overflow.x != Overflow::Visible && (x < inset.left || x > size.width - inset.right))
-                || (overflow.y != Overflow::Visible
-                    && (y < inset.top || y > size.height - inset.bottom))
-        };
-        let is_clipped = |id: NodeId| match has_legend {
-            true => is_beside_legend && !self.rendered_legend_contains(id),
-            false => clips_point,
+        // The content is clipped as in painting, but not to rounded corners.
+        let clips_point = self
+            .overflow_clip_rect()
+            .is_some_and(|rect| !clip_contains(rect, unscrolled_x, unscrolled_y));
+        let is_clipped = |id: NodeId| clips_point && !self.rendered_legend_contains(id);
+        // `x` and `y` are in the coordinates that hoisted children are placed in.
+        let is_hoisted_clipped = |child: &HoistedPaintChild, hoisted: &StackingContext| {
+            is_clipped(child.node_id)
+                || hoisted
+                    .clip(child, self.tree(), self.id)
+                    .is_some_and(|rect| !clip_contains(rect, x, y))
         };
 
         // Positive z_index hoisted children
         if matches_hoisted_content {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.pos_z_hoisted_children().rev() {
-                    if is_clipped(hoisted_child.node_id) {
+                    if is_hoisted_clipped(hoisted_child, hoisted) {
                         continue;
                     }
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {
@@ -2084,7 +2171,7 @@ impl Node {
         if matches_hoisted_content {
             if let Some(hoisted) = &self.stacking_context {
                 for hoisted_child in hoisted.neg_z_hoisted_children().rev() {
-                    if is_clipped(hoisted_child.node_id) {
+                    if is_hoisted_clipped(hoisted_child, hoisted) {
                         continue;
                     }
                     let Some(child) = self.tree().get(hoisted_child.node_id) else {

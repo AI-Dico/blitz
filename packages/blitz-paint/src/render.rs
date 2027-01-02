@@ -6,6 +6,7 @@ mod form_controls;
 mod mask;
 
 use blitz_dom::CopyStyleGetters;
+use blitz_dom::Point as BlitzPoint;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -23,12 +24,14 @@ use crate::text::{DrawTextContext, TextPaintOptions};
 use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{AntiAliasing, PaintScene, Scene};
 use blitz_dom::node::{
-    ListItemLayout, ListItemLayoutPosition, Marker, NodeData, NodeFlags, RasterImageData,
-    TextInputData, TextLayout, TextNodeData, TextOverflowCut,
+    LegendGeometry, ListItemLayout, ListItemLayoutPosition, Marker, NodeData, NodeFlags,
+    RasterImageData, SpecialElementData, TextInputData, TextLayout, TextNodeData, TextOverflowCut,
 };
-use blitz_dom::{BaseDocument, ElementData, Node, NodeId, local_name};
+use blitz_dom::{
+    AncestorClip, BaseDocument, ElementData, HoistedPaintChild, Node, NodeId, StackingContext,
+    local_name,
+};
 use blitz_traits::devtools::DevtoolSettings;
-use blitz_traits::events::Point as BlitzPoint;
 use parley::PositionedLayoutItem;
 
 use style::values::computed::{BorderCornerRadius, ColorOrAuto, OutlineStyle};
@@ -38,7 +41,7 @@ use style::{
         style_structs::Font,
     },
     values::{
-        computed::{CSSPixelLength, Contain, Overflow},
+        computed::CSSPixelLength,
         specified::box_::{DisplayInside, DisplayOutside},
         specified::image::ImageRendering,
     },
@@ -130,8 +133,6 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) height: u32,
     pub(crate) initial_x: f64,
     pub(crate) initial_y: f64,
-    /// The id of the document's root element (cached to avoid re-resolving it for every element)
-    pub(crate) root_element_id: Option<NodeId>,
     pub(crate) canvas_background_node_id: Option<NodeId>,
     /// Scrollbar hover/drag state, resolved once per scene like the root element
     #[cfg(feature = "scrollbars")]
@@ -174,7 +175,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             .collect();
 
         let layer_manager = LayerManager::default();
-        let root_element_id = dom.try_root_element().map(|el| el.id);
         let canvas_background_node_id = dom.try_root_element().and_then(|root| {
             let styles = root.primary_styles();
             let color = styles
@@ -203,7 +203,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             initial_y: origin.y,
             #[cfg(feature = "svg")]
             svg_budget,
-            root_element_id,
             canvas_background_node_id,
             #[cfg(feature = "scrollbars")]
             hovered_scrollbar: dom.hovered_scrollbar(),
@@ -388,39 +387,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         );
     }
 
-    /// The axes in which a node clips its overflow.
-    fn clipped_axes(&self, node: &Node, styles: &ComputedValues) -> BlitzPoint<bool> {
-        // `overflow` does not apply to non-atomic inline boxes
-        if self.root_element_id == Some(node.id) || node.is_split_inline() {
-            return BlitzPoint { x: false, y: false };
-        }
-        let box_style = styles.get_box();
-        let contain_paint = box_style.slow_clone_contain().contains(Contain::PAINT) && {
-            let display = styles.clone_display();
-            let is_internal_table_box_other_than_cell = display.outside()
-                == DisplayOutside::InternalTable
-                && display.inside() != DisplayInside::TableCell;
-            !display.is_inline_flow() && !is_internal_table_box_other_than_cell
-        };
-        let element = node.element_data();
-        let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
-            || element.and_then(|e| e.sub_doc_data()).is_some()
-            || element.and_then(|e| e.text_input_data()).is_some()
-            || node.is_cut_cell()
-            || contain_paint;
-        if clips_both_axes {
-            return BlitzPoint { x: true, y: true };
-        }
-        // Any axis whose overflow is not `visible` clips, which covers scroll containers
-        // (hidden, scroll, auto) as well as `clip`. Scroll containers always clip both axes,
-        // because those values force a `visible` partner axis to compute to `auto`. So only
-        // `overflow: clip` can leave one axis clipped and the other visible.
-        BlitzPoint {
-            x: !matches!(node.used_overflow().x, Overflow::Visible),
-            y: !matches!(node.used_overflow().y, Overflow::Visible),
-        }
-    }
-
     fn draw_text_mask(
         &self,
         scene: &mut impl PaintScene,
@@ -440,7 +406,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
         let cx = self.element_cx(node, *node.final_layout(), transform, None);
-        let clipped_axes = self.clipped_axes(node, &styles);
+        let clipped_axes = node.clipped_axes();
         let clip = if cx.text_input.is_some() {
             cx.frame.text_input_clip_shape()
         } else {
@@ -567,7 +533,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         let has_opacity = opacity < 1.0;
 
-        let clipped_axes = self.clipped_axes(node, &styles);
+        let clipped_axes = node.clipped_axes();
         let should_clip = clipped_axes.x || clipped_axes.y;
         let is_text_input = node
             .element_data()
@@ -653,27 +619,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // The border and the background of a fieldset start at the middle of its legend, and only
         // its content is clipped.
         let legend = node.legend_geometry();
-        let snap = |inset: taffy::Rect<f32>| {
-            insets_from_taffy_rect(inset.map(|v| (f64::from(v) * self.scale).round()))
-        };
         let mut own_box = legend.map(|legend| {
             let frame = &cx.frame;
             CssBox::new(
-                frame.border_box - snap(legend.border_inset),
+                frame.border_box - snapped_insets(legend.border_inset, self.scale),
                 frame.border_width,
                 frame.padding_width,
                 frame.border_radii,
             )
         });
-        let content_box = legend.map(|legend| {
-            let frame = &cx.frame;
-            CssBox::new(
-                frame.border_box,
-                add_insets(frame.border_width, snap(legend.content_inset)),
-                frame.padding_width,
-                frame.border_radii,
-            )
-        });
+        let content_box = legend.map(|legend| fieldset_content_box(&cx.frame, &legend, self.scale));
 
         // If this element clips its overflow it establishes a scrollport: narrow the clip
         // rectangle passed to descendants to the visible (clipped) region so that content
@@ -699,7 +654,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
         // the element's rendering (including outlines and shadows), so it is the outermost layer.
-        let css_clip_rect = cx.css_clip_rect();
+        let css_clip_rect = (node.css_clip_rect()).map(|rect| rect.scale_from_origin(self.scale));
         if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
             return;
         }
@@ -993,7 +948,7 @@ fn paints_inline_box(node: &Node) -> bool {
                 .iter()
                 .any(|side| side.into_raw().value() > 0.0)
             || !style.get_effects().box_shadow.0.is_empty()
-            || matches!(style.get_outline().outline_style, OutlineStyle::BorderStyle(it) if !it.none_or_hidden()))
+            || has_outline(&style))
 }
 
 fn to_image_quality(image_rendering: ImageRendering) -> peniko::ImageQuality {
@@ -1765,22 +1720,9 @@ impl ElementCx<'_, '_> {
 
         // Negative z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
-            for hoisted_child in hoisted.neg_z_hoisted_children() {
-                if is_hidden(hoisted_child.node_id) {
-                    continue;
-                }
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
-                    scene,
-                    hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
-                    clip_rect,
-                );
-            }
+            let children = hoisted.neg_z_hoisted_children();
+            let children = children.filter(|child| !is_hidden(child.node_id));
+            self.draw_hoisted_children(scene, hoisted, children, parent_style_transform, clip_rect);
         }
 
         // Regular children
@@ -1814,23 +1756,189 @@ impl ElementCx<'_, '_> {
 
         // Positive z_index hoisted nodes
         if let Some(hoisted) = &self.node.stacking_context {
-            for hoisted_child in hoisted.pos_z_hoisted_children() {
-                if is_hidden(hoisted_child.node_id) {
-                    continue;
-                }
-                let position = hoisted_child.position(self.node.tree(), self.node.id);
-                let pos = kurbo::Vec2 {
-                    x: position.x as f64 * self.scale,
-                    y: position.y as f64 * self.scale,
-                };
-                self.render_node(
-                    scene,
-                    hoisted_child.node_id,
-                    parent_style_transform.pre_translate(pos),
-                    clip_rect,
-                );
-            }
+            let children = hoisted.pos_z_hoisted_children();
+            let children = children.filter(|child| !is_hidden(child.node_id));
+            self.draw_hoisted_children(scene, hoisted, children, parent_style_transform, clip_rect);
         }
+    }
+
+    /// Draw children inside of the clips of the boxes between them and this stacking-context root.
+    /// Neighbours with the same clips share the layers.
+    fn draw_hoisted_children<'b>(
+        &self,
+        scene: &mut impl PaintScene,
+        hoisted: &StackingContext,
+        children: impl Iterator<Item = &'b HoistedPaintChild>,
+        transform: Affine,
+        clip_rect: Rect,
+    ) {
+        let tree = self.node.tree();
+        let mut visible_area = None;
+        // The clips of the last child, and how many layers there are for them
+        let mut current: Option<HoistedClip> = None;
+        let mut layers = 0;
+        for child in children {
+            let position = child.position(tree, self.node.id);
+            let position = Vec2::new(position.x as f64, position.y as f64) * self.scale;
+            let child_transform = transform.pre_translate(position);
+
+            let key = (child.clipped_by(), hoisted.clip(child, tree, self.node.id));
+            if current.as_ref().is_some_and(|it| it.key != key) {
+                current = None;
+                self.pop_layers(scene, std::mem::take(&mut layers));
+            }
+            let Some(bounds) = key.1 else {
+                self.render_node(scene, child.node_id, child_transform, clip_rect);
+                continue;
+            };
+            let clip = current.get_or_insert_with(|| {
+                let visible_area = *visible_area.get_or_insert_with(|| {
+                    let origin = Vec2::new(self.context.initial_x, self.context.initial_y);
+                    (transform.inverse()).transform_rect_bbox(clip_rect + origin)
+                });
+                HoistedClip {
+                    key,
+                    ..self.hoisted_clip(child, bounds, visible_area)
+                }
+            });
+            if clip.bounds.is_zero_area() {
+                continue;
+            }
+            if layers == 0 && !self.paints_within(&tree[child.node_id], position, clip.uncut) {
+                layers = self.push_hoisted_clip(scene, clip, transform);
+            }
+            let bounds = transform.transform_rect_bbox(clip.bounds)
+                - Vec2::new(self.context.initial_x, self.context.initial_y);
+            let clip_rect = clip_rect.intersect(bounds);
+            self.render_node(scene, child.node_id, child_transform, clip_rect);
+        }
+        self.pop_layers(scene, layers);
+    }
+
+    fn pop_layers(&self, scene: &mut impl PaintScene, count: usize) {
+        for _ in 0..count {
+            self.layer_manager.maybe_pop_layer(scene, true);
+        }
+    }
+
+    /// The clips of a hoisted child of this stacking-context root, which are all in `bounds`. Leaves
+    /// out what does not cut anything in `visible_area`, which is in device pixels relative to the
+    /// root. Empty if nothing is visible.
+    fn hoisted_clip(
+        &self,
+        child: &HoistedPaintChild,
+        bounds: Rect,
+        visible_area: Rect,
+    ) -> HoistedClip {
+        let bounds = bounds.scale_from_origin(self.scale);
+        // The area is not finite if the transform is not invertible.
+        if !visible_area.is_finite() || bounds.intersect(visible_area).is_zero_area() {
+            return HoistedClip::default();
+        }
+        let unbounded = Rect::new(
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::INFINITY,
+            f64::INFINITY,
+        );
+        // An axis without a clip gets edges that are far enough away.
+        let reach = visible_area.inflate(UNCLIPPED_REACH, UNCLIPPED_REACH);
+        let mut clip = HoistedClip {
+            bounds: bounds.intersect(reach),
+            uncut: unbounded,
+            ..Default::default()
+        };
+        let mut rect = reach;
+        let mut rounded_bounds = visible_area;
+        child.visit_clips(self.node.tree(), self.node.id, |it| {
+            let bounds = it.rect.scale_from_origin(self.scale);
+            let shape = self.rounded_overflow_clip(&it);
+            let uncut = shape.as_ref().map_or(bounds, |(_, shape)| {
+                bounds.intersect(rounded_rect_inside(shape) + it.position * self.scale)
+            });
+            if contains_rect(uncut, visible_area) {
+                return;
+            }
+            clip.uncut = clip.uncut.intersect(uncut);
+            if let Some(shape) = shape {
+                rounded_bounds = rounded_bounds.intersect(bounds);
+                clip.rounded.push(shape);
+            } else {
+                rect = rect.intersect(bounds);
+            }
+        });
+        clip.rect = (!contains_rect(rect, rounded_bounds)).then_some(rect);
+        clip
+    }
+
+    /// The overflow clip of a box around a hoisted child, if it has rounded corners, and where it is
+    fn rounded_overflow_clip(
+        &self,
+        clip: &AncestorClip,
+    ) -> Option<(Vec2, anyrender::NonUniformRoundedRect)> {
+        let styles = clip.node.primary_styles().filter(|_| clip.is_overflow)?;
+        let mut frame = create_css_rect(&styles, clip.node.final_layout(), self.scale);
+        if !frame.has_border_radius() {
+            return None;
+        }
+        if let Some(legend) = clip.node.legend_geometry() {
+            frame = fieldset_content_box(&frame, &legend, self.scale);
+        }
+        let shape = overflow_clip_shape(&frame, clip.node.clipped_axes());
+        Some((clip.position * self.scale, shape))
+    }
+
+    /// Push the layers of a clip, and return their number.
+    fn push_hoisted_clip(
+        &self,
+        scene: &mut impl PaintScene,
+        clip: &HoistedClip,
+        transform: Affine,
+    ) -> usize {
+        let mut count = 0;
+        let mut push = |transform, shape: &anyrender::NonUniformRoundedRect| {
+            count += self.layer_manager.maybe_push_layer(
+                scene,
+                true,
+                BlendMode::default(),
+                1.0,
+                transform,
+                shape,
+                None,
+                None,
+            ) as usize;
+        };
+        if let Some(rect) = clip.rect {
+            push(transform, &rect.into());
+        }
+        for (position, shape) in &clip.rounded {
+            push(transform.pre_translate(*position), shape);
+        }
+        count
+    }
+
+    /// Whether a box paints only inside of `area`. Just looks at the box itself, so the answer is
+    /// no for boxes with content.
+    fn paints_within(&self, node: &Node, position: Vec2, area: Rect) -> bool {
+        let (Some(element), Some(style)) = (node.element_data(), node.primary_styles()) else {
+            return false;
+        };
+        let size = node.final_layout().size;
+        let location = node.visual_location();
+        let origin = Point::new(location.x as f64, location.y as f64);
+        let border_box = Rect::from_origin_size(origin, (size.width as f64, size.height as f64));
+        contains_rect(area, border_box.scale_from_origin(self.scale) + position)
+            && node.paint_children.borrow().iter().flatten().next().is_none()
+            && (node.stacking_context.as_ref()).is_none_or(|it| it.children.is_empty())
+            && element.inline_layout_data.is_none()
+            && element.list_item_data.is_none()
+            && matches!(element.special_data, SpecialElementData::None)
+            // The borders of a cell can reach out of it
+            && style.clone_display().inside() != DisplayInside::TableCell
+            && node.transform().is_none()
+            && style.get_effects().filter.0.is_empty()
+            && style.get_effects().box_shadow.0.is_empty()
+            && !has_outline(&style)
     }
 
     #[cfg(feature = "svg")]
@@ -2100,6 +2208,64 @@ fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
         x1: input.right,
         y1: input.bottom,
     }
+}
+
+/// The clips that the boxes around a hoisted child have, in device pixels relative to the border box
+/// of the stacking-context root
+#[derive(Default)]
+struct HoistedClip {
+    /// Children with the same innermost clipping box and bounds are in the same clips.
+    key: (Option<NodeId>, Option<Rect>),
+    /// All of them, but for rounded corners
+    bounds: Rect,
+    /// A box in here is not cut.
+    uncut: Rect,
+    /// The layers: all clips that are rectangles, and the others with the positions of their boxes
+    rect: Option<Rect>,
+    rounded: SmallVec<[(Vec2, anyrender::NonUniformRoundedRect); 1]>,
+}
+
+/// Whether `inner` is in `outer`, but for rounding errors
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    const TOLERANCE: f64 = 0.01;
+    outer.x0 <= inner.x0 + TOLERANCE
+        && outer.y0 <= inner.y0 + TOLERANCE
+        && outer.x1 >= inner.x1 - TOLERANCE
+        && outer.y1 >= inner.y1 - TOLERANCE
+}
+
+/// A rectangle that the rounded corners of a shape do not cut
+fn rounded_rect_inside(shape: &anyrender::NonUniformRoundedRect) -> Rect {
+    // It touches the ellipses of the corners in the middle.
+    const INSET: f64 = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let (rect, radii) = (shape.rect, shape.radii);
+    Rect {
+        x0: rect.x0 + INSET * radii.top_left.x.max(radii.bottom_left.x),
+        y0: rect.y0 + INSET * radii.top_left.y.max(radii.top_right.y),
+        x1: rect.x1 - INSET * radii.top_right.x.max(radii.bottom_right.x),
+        y1: rect.y1 - INSET * radii.bottom_left.y.max(radii.bottom_right.y),
+    }
+}
+
+fn has_outline(style: &ComputedValues) -> bool {
+    matches!(style.get_outline().outline_style, OutlineStyle::BorderStyle(it) if !it.none_or_hidden())
+}
+
+fn snapped_insets(inset: taffy::Rect<f32>, scale: f64) -> Insets {
+    insets_from_taffy_rect(inset.map(|v| (f64::from(v) * scale).round()))
+}
+
+/// The box of a fieldset with a rendered legend that its content is clipped to
+fn fieldset_content_box(frame: &CssBox, legend: &LegendGeometry, scale: f64) -> CssBox {
+    CssBox::new(
+        frame.border_box,
+        add_insets(
+            frame.border_width,
+            snapped_insets(legend.content_inset, scale),
+        ),
+        frame.padding_width,
+        frame.border_radii,
+    )
 }
 
 /// Convert Stylo and Taffy types into Kurbo types

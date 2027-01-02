@@ -67,6 +67,7 @@ mod hidden_checkbox_input;
 mod hit_inline_embedded_box;
 mod hit_test_dropped_nodes;
 mod hoisted_child_removal;
+mod hoisted_clip;
 mod hover_dom_ancestors;
 mod html_parsing;
 mod iframe_link_target;

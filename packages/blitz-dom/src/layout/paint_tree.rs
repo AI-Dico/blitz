@@ -9,6 +9,7 @@
 //! subtree can never paint or hit-test a box where layout no longer puts it.
 
 use blitz_traits::node_id::NodeId;
+use kurbo::{Rect as KurboRect, Vec2};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::range::Range;
@@ -16,7 +17,7 @@ use stylo_taffy::CopyStyleGetters;
 use thin_vec::ThinVec;
 
 use crate::layout::damage::ALL_DAMAGE;
-use crate::node::NodeFlags;
+use crate::node::{NodeFlags, UNCLIPPED};
 use crate::tree::NodeTree;
 use crate::{BaseDocument, Node};
 use style::properties::generated::longhands::position::computed_value::T as Position;
@@ -80,6 +81,17 @@ pub struct HoistedPaintChild {
     /// `(geometry generation, offset from the stacking-context root)`, see
     /// [`Self::position`]. Generation `0` is never current.
     position: Cell<(u64, Point<f32>)>,
+    /// Boxed, as few children are clipped
+    clip: Option<Box<HoistedChildClip>>,
+}
+
+#[derive(Debug, Clone)]
+struct HoistedChildClip {
+    /// The innermost box that clips the child on its way to the stacking-context root. All boxes
+    /// that do are between this one and the root, on the containing block chain.
+    clipped_by: NodeId,
+    /// The same as `position` for [`StackingContext::clip`]
+    rect: Cell<(u64, KurboRect)>,
 }
 
 impl HoistedPaintChild {
@@ -89,6 +101,7 @@ impl HoistedPaintChild {
             z_index,
             place: node_id,
             position: Cell::new((0, Point::ZERO)),
+            clip: None,
         }
     }
 
@@ -106,10 +119,76 @@ impl HoistedPaintChild {
         position
     }
 
+    /// The innermost box that clips the child, if there is one below the stacking-context root
+    pub fn clipped_by(&self) -> Option<NodeId> {
+        self.clip.as_ref().map(|clip| clip.clipped_by)
+    }
+
+    /// Call `visit` for all clips that [`StackingContext::clip`] is made of, from the inside out.
+    pub fn visit_clips<'a>(
+        &self,
+        tree: &'a NodeTree,
+        sc_root_id: NodeId,
+        mut visit: impl FnMut(AncestorClip<'a>),
+    ) {
+        // A DOM mutation since the last `resolve` can have dropped the box.
+        let Some(mut node) = self.clipped_by().and_then(|id| tree.get(id)) else {
+            return;
+        };
+        let position = hoisted_child_position(tree, sc_root_id, node.id);
+        let mut position = Vec2::new(position.x as f64, position.y as f64);
+        let mut content = self.node_id;
+        loop {
+            let location = node.visual_location();
+            let location = Vec2::new(location.x as f64, location.y as f64);
+            let mut visit = |rect: Option<KurboRect>, is_overflow| {
+                if let Some(rect) = rect {
+                    visit(AncestorClip {
+                        node,
+                        position: position + location,
+                        rect: rect + position + location,
+                        is_overflow,
+                    });
+                }
+            };
+            let overflow = node.overflow_clip_rect();
+            visit(
+                overflow.filter(|_| !node.rendered_legend_contains(content)),
+                true,
+            );
+            visit(node.css_clip_rect(), false);
+
+            let Some(outer) = node
+                .containing_block()
+                .filter(|&id| id != sc_root_id)
+                .and_then(|id| tree.get(id))
+            else {
+                break;
+            };
+            // `position` is the sum of `location - scroll_offset` of the boxes further out.
+            let location = outer.visual_location();
+            let scroll_offset = *outer.scroll_offset();
+            position.x -= location.x as f64 - scroll_offset.x;
+            position.y -= location.y as f64 - scroll_offset.y;
+            (content, node) = (node.id, outer);
+        }
+    }
+
     /// Whether [`Self::position`] is memoised for the current geometry generation.
     pub fn position_is_cached(&self, tree: &NodeTree) -> bool {
         self.position.get().0 == tree.geometry_generation()
     }
+}
+
+/// A box that clips a hoisted child, see [`HoistedPaintChild::visit_clips`]
+pub struct AncestorClip<'a> {
+    pub node: &'a Node,
+    /// The border box of `node` in CSS pixels relative to the stacking-context root, like `rect`
+    pub position: Vec2,
+    pub rect: KurboRect,
+    /// Whether this is the overflow clip, which can have rounded corners, and not that of the
+    /// `clip` property
+    pub is_overflow: bool,
 }
 
 #[derive(Debug)]
@@ -120,6 +199,9 @@ pub struct StackingContext {
     /// `(geometry generation, bounding box of the hoisted children)`, see
     /// [`Self::hoisted_content_bbox`].
     hoisted_content_bbox: Cell<(u64, Rect<f32>)>,
+    /// `(geometry generation, clipping box, clip)`: the last result of [`Self::clip`], as
+    /// neighbours are often in the same box.
+    last_clip: Cell<(u64, Option<NodeId>, KurboRect)>,
 }
 
 impl StackingContext {
@@ -129,16 +211,44 @@ impl StackingContext {
             children,
             negative_z_count: 0,
             hoisted_content_bbox: Cell::new((0, Rect::ZERO)),
+            last_clip: Cell::new((0, None, UNCLIPPED)),
         };
         sc.sort();
         sc
     }
 
+    /// What the boxes between a hoisted child and the stacking-context root (`sc_root_id`) clip it
+    /// to, in CSS pixels relative to the border box of the root. Without rounded corners, and
+    /// without bounds where there is no clip. Computed at most once per geometry generation.
+    pub fn clip(
+        &self,
+        child: &HoistedPaintChild,
+        tree: &NodeTree,
+        sc_root_id: NodeId,
+    ) -> Option<KurboRect> {
+        let HoistedChildClip { clipped_by, rect } = child.clip.as_deref()?;
+        let generation = tree.geometry_generation();
+        let (stamp, cached) = rect.get();
+        if stamp == generation {
+            return Some(cached);
+        }
+        // A fieldset clips less of its legend than of its content.
+        let has_legend = (tree.get(*clipped_by)).is_some_and(|it| it.rendered_legend().is_some());
+        let (stamp, last, mut clip) = self.last_clip.get();
+        if has_legend || stamp != generation || last != Some(*clipped_by) {
+            clip = UNCLIPPED;
+            child.visit_clips(tree, sc_root_id, |it| clip = clip.intersect(it.rect));
+            self.last_clip.set((generation, Some(*clipped_by), clip));
+        }
+        rect.set((generation, clip));
+        Some(clip)
+    }
+
     /// Bounding box (in CSS pixels relative to the stacking-context root
     /// `sc_root_id`, unscrolled) of the scrollable overflow of all hoisted
-    /// children, including their transforms. `scale` is the device pixel
-    /// ratio `scrollable_overflow` is stored in. Computed at most once per
-    /// geometry generation.
+    /// children, including their transforms and the clips of the boxes around
+    /// them. `scale` is the device pixel ratio `scrollable_overflow` is stored
+    /// in. Computed at most once per geometry generation.
     pub fn hoisted_content_bbox(
         &self,
         tree: &NodeTree,
@@ -161,12 +271,19 @@ impl StackingContext {
             }
             let left = position.x + location.x;
             let top = position.y + location.y;
-            Some(Rect {
+            let mut rect = Rect {
                 left: left + (overflow.x0 / scale) as f32,
                 top: top + (overflow.y0 / scale) as f32,
                 right: left + (overflow.x1 / scale) as f32,
                 bottom: top + (overflow.y1 / scale) as f32,
-            })
+            };
+            if let Some(clip) = self.clip(child, tree, sc_root_id) {
+                rect.left = rect.left.max(clip.x0 as f32);
+                rect.top = rect.top.max(clip.y0 as f32);
+                rect.right = rect.right.min(clip.x1 as f32);
+                rect.bottom = rect.bottom.min(clip.y1 as f32);
+            }
+            Some(rect)
         };
 
         // Children dropped by a DOM mutation since the last `resolve` yield
@@ -487,6 +604,20 @@ impl BaseDocument {
             *node.layout_children.borrow_mut() = Some(children);
         }
 
+        // All entries are on the way through this box, which is a containing block for each of them.
+        if stacking_context.is_some() && !entries.is_empty() {
+            let node = &self.nodes[node_id];
+            let clipped = node.clipped_axes();
+            if clipped.x || clipped.y || node.css_clip_rect().is_some() {
+                for entry in entries.iter_mut().filter(|it| it.clip.is_none()) {
+                    entry.clip = Some(Box::new(HoistedChildClip {
+                        clipped_by: node_id,
+                        rect: Cell::new((0, UNCLIPPED)),
+                    }));
+                }
+            }
+        }
+
         let node = &mut self.nodes[node_id];
         if let Some(stacking_context) = stacking_context {
             node.stacking_context = None;
@@ -730,23 +861,11 @@ impl Node {
     /// boxes, and boxes that clip their contents. Stacking-context roots are
     /// handled by the caller.
     fn is_paint_layer_root(&self) -> bool {
-        use style::values::computed::{Contain, Overflow};
-
         let Some(style) = self.primary_styles() else {
             return true;
         };
-        let box_style = style.get_box();
-        let overflow = self.used_overflow();
-        style.clone_position() != Position::Static
-            || !matches!(overflow.x, Overflow::Visible)
-            || !matches!(overflow.y, Overflow::Visible)
-            || box_style.slow_clone_contain().contains(Contain::PAINT)
-            || self.is_cut_cell()
-            || self.element_data().is_some_and(|e| {
-                e.raster_image_data().is_some()
-                    || e.sub_doc_data().is_some()
-                    || e.text_input_data().is_some()
-            })
+        let clipped = self.clipped_axes();
+        style.clone_position() != Position::Static || clipped.x || clipped.y
     }
 
     fn is_positioned(&self) -> bool {

@@ -91,7 +91,9 @@ pub mod util;
 mod accessibility;
 
 pub use crate::layout::LayoutPassState;
-pub use crate::layout::paint_tree::{HoistedPaintChild, StackingContext, hoisted_child_position};
+pub use crate::layout::paint_tree::{
+    AncestorClip, HoistedPaintChild, StackingContext, hoisted_child_position,
+};
 pub use crate::layout::replaced::IntrinsicSizes;
 #[cfg(feature = "custom-widget")]
 pub use crate::node::Widget;
