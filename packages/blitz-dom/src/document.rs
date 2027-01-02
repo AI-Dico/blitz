@@ -327,6 +327,8 @@ pub struct BaseDocument {
     /// The Stylo engine
     pub(crate) stylist: Stylist,
     pub(crate) animations: DocumentAnimationSet,
+    pub(crate) web_animations: Vec<crate::web_animations::WebAnimation>,
+    pub(crate) last_web_animation_id: u64,
     /// Stylo shared lock
     pub(crate) guard: SharedRwLock,
     /// Stylo invalidation map. We insert into this map prior to mutating nodes.
@@ -608,6 +610,8 @@ impl BaseDocument {
             root_node_id: NodeId::default(),
             stylist,
             animations: DocumentAnimationSet::default(),
+            web_animations: Vec::new(),
+            last_web_animation_id: 0,
             snapshots,
             nodes_to_id,
             sticky_nodes: HashMap::new(),
@@ -3327,7 +3331,7 @@ impl BaseDocument {
             | self.scrollbars_animating()
     }
 
-    /// Whether `node_id` currently has any running or pending CSS animations or
+    /// Whether `node_id` currently has any running or pending script or CSS animations or
     /// transitions (excluding pseudo-elements).
     ///
     /// Reflects the state as of the last style resolve (call
@@ -3339,10 +3343,19 @@ impl BaseDocument {
         let Some(node) = self.nodes.get(node_id) else {
             return false;
         };
-        if !node.flags.is_in_document()
-            || !node
-                .element_data()
-                .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
+        if !node.flags.is_in_document() {
+            return false;
+        }
+        if self
+            .web_animations
+            .iter()
+            .any(|a| a.target == node_id && a.running(self.animation_time()))
+        {
+            return true;
+        }
+        if !node
+            .element_data()
+            .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
         {
             return false;
         }

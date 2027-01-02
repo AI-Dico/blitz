@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 use crate::StyleThreading;
 use crate::node::{Node, NodeFlags};
+use crate::web_animations::{WebAnimation, compose, rules_match, set_values};
 use style::global_style_data::STYLE_THREAD_POOL;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::{
@@ -83,6 +84,8 @@ impl crate::document::BaseDocument {
             registered_speculative_painters: &RegisteredPaintersImpl,
         };
 
+        self.web_animations
+            .retain(|a| self.nodes.contains_key(a.target));
         // components/layout_2020/lib.rs:983
         let root = BlitzNode(self.root_element());
         // dbg!(root);
@@ -92,7 +95,7 @@ impl crate::document::BaseDocument {
         let mut newly_hidden_nodes = Vec::new();
         let mut placeholder_nodes = Vec::new();
         let mut list_items = Vec::new();
-        if token.should_traverse() {
+        if token.should_traverse() || !self.web_animations.is_empty() {
             // Style the elements, resolving their data
             let mut traverser = RecalcStyle::<QUIRKS_TABLES>::new(context);
             // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
@@ -105,7 +108,9 @@ impl crate::document::BaseDocument {
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
             let before = QUIRKS_TABLES.then(|| self.stylist.device().body_text_color());
-            style::driver::traverse_dom(&traverser, token, rayon_pool);
+            if token.should_traverse() {
+                style::driver::traverse_dom(&traverser, token, rayon_pool);
+            }
             if let Some(before) = before {
                 // Stylo updates -moz-inherit-from-body, but does not invalidate its
                 // users when normal inheritance stops at an intervening element.
@@ -130,6 +135,29 @@ impl crate::document::BaseDocument {
                     }
                 }
             }
+            if !self.web_animations.is_empty() {
+                let mut effects: Vec<_> = self
+                    .web_animations
+                    .iter()
+                    .filter(|a| self.nodes[a.target].flags.is_in_document())
+                    .collect();
+                effects.sort_by_cached_key(|a| self.tree_path(a.target));
+                let targets: Vec<_> = effects.chunk_by(|a, b| a.target == b.target).collect();
+                // Each pass can change the inherited base of the next nested target. A target whose
+                // transition starts over on that change takes one more, because Stylo then puts
+                // CSS values only into its rules.
+                for _ in 0..=2 * targets.len() {
+                    if !compose_web_animations(&mut self.nodes, &targets, &traverser.context) {
+                        break;
+                    }
+                    let root = BlitzNode(self.root_element());
+                    let token =
+                        RecalcStyle::<QUIRKS_TABLES>::pre_traverse(root, &traverser.context);
+                    if token.should_traverse() {
+                        style::driver::traverse_dom(&traverser, token, rayon_pool);
+                    }
+                }
+            }
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
             // A subtree that becomes `display: none` skips the out-of-flow pass.
@@ -138,6 +166,14 @@ impl crate::document::BaseDocument {
             newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
             placeholder_nodes = traverser.placeholder_nodes.into_inner().unwrap();
             list_items = traverser.list_items.into_inner().unwrap();
+            // A later pass may have made an animated display visible again.
+            if !self.web_animations.is_empty() {
+                newly_hidden_nodes.retain(|&id| {
+                    self.nodes[id]
+                        .primary_styles()
+                        .is_none_or(|s| s.get_box().display.is_none())
+                });
+            }
             for &node_id in &newly_hidden_nodes {
                 self.clear_subtree_hoisted_children(node_id);
             }
@@ -170,7 +206,11 @@ impl crate::document::BaseDocument {
             self.queue_event(event);
         }
         let sets = self.animations.sets.read();
-        self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks());
+        self.has_active_animations = sets.values().any(|state| state.needs_animation_ticks())
+            || self
+                .web_animations
+                .iter()
+                .any(|a| self.nodes[a.target].flags.is_in_document() && a.running(now));
         drop(sets);
 
         // Garbage collect the rule tree if Stylo's free-count heuristic says it is worthwhile.
@@ -236,6 +276,34 @@ impl crate::document::BaseDocument {
 
         Some(styles.primary().clone())
     }
+}
+
+fn compose_web_animations(
+    nodes: &mut crate::NodeTree,
+    targets: &[&[&WebAnimation]],
+    shared: &SharedStyleContext,
+) -> bool {
+    let mut changes = Vec::new();
+    for effects in targets {
+        let id = effects[0].target;
+        let el = BlitzNode(&nodes[id]);
+        let values = compose(el, effects, shared);
+        let old = el
+            .element_data()
+            .and_then(|e| e.web_animation_values.as_deref());
+        let stale = || {
+            el.primary_styles()
+                .is_some_and(|s| !rules_match(el, &s, shared))
+        };
+        if values.as_ref() != old || (old.is_some() && stale()) {
+            changes.push((id, values));
+        }
+    }
+    let changed = !changes.is_empty();
+    for (id, values) in changes {
+        set_values(&mut nodes[id], values);
+    }
+    changed
 }
 
 /// Handle custom painters like images for layouting
@@ -312,7 +380,10 @@ impl<'dom, const QUIRKS_TABLES: bool> DomTraversal<BlitzNode<'dom>>
         note_child: F,
     ) {
         if let Some(el) = node.as_element() {
-            // let mut data = el.mutate_data().unwrap();
+            #[cfg(test)]
+            if el.0.is_root_element() {
+                crate::web_animations::TRAVERSALS.with(|count| count.set(count.get() + 1));
+            }
             let mut data = unsafe { el.ensure_data() };
             let was_displayed =
                 data.styles.get_primary().is_some() && !data.styles.is_display_none();

@@ -76,6 +76,7 @@ pub mod traversal;
 mod tree;
 
 mod url;
+pub mod web_animations;
 
 pub use cssom::{CssRuleInfo, CssomError, StylesheetRef};
 pub use quirks::QuirksMode;

@@ -126,6 +126,8 @@ pub struct ElementData {
     /// element (or its pseudo-elements). Lets Stylo skip the animation lookups
     /// for elements that have never animated.
     pub may_have_animations: AtomicBool,
+    pub(crate) web_animation_values:
+        Option<Arc<style::properties::animated_properties::AnimationValueMap>>,
 
     // Pseudo element nodes
     pub before: Option<NodeId>,
@@ -385,6 +387,7 @@ impl Clone for ElementData {
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
             may_have_animations: AtomicBool::new(false),
+            web_animation_values: None,
             before: None,
             after: None,
             first_letter: None,
@@ -511,6 +514,7 @@ impl ElementData {
             dirty_descendants: AtomicBool::new(true),
             damaged_descendants: AtomicBool::new(true),
             may_have_animations: AtomicBool::new(false),
+            web_animation_values: None,
             before: None,
             after: None,
             first_letter: None,

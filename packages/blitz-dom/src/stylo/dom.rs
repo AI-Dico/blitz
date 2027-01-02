@@ -19,7 +19,7 @@ use style::animation::AnimationSetKey;
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::bloom::each_relevant_element_hash;
 use style::data::{ElementDataMut, ElementDataRef};
-use style::properties::ComputedValues;
+use style::properties::{ComputedValues, Importance};
 use style::selector_parser::PseudoElement;
 use style::selector_parser::RestyleDamage;
 use style::stylesheets::scope_rule::ImplicitScopeRoot;
@@ -41,6 +41,36 @@ use style_dom::ElementState;
 /// the tree structure in the nodes themselves, and temporarily give out pointers during the layout phase.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BlitzNode<'a>(pub(crate) &'a Node);
+
+impl BlitzNode<'_> {
+    fn with_web_values(
+        &self,
+        context: &SharedStyleContext,
+        css: Option<Arc<Locked<PropertyDeclarationBlock>>>,
+        transition: bool,
+    ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
+        let web = self
+            .element_data()
+            .and_then(|data| data.web_animation_values.as_ref());
+        let Some(web) = web else {
+            return css;
+        };
+        let mut block = if transition {
+            PropertyDeclarationBlock::default()
+        } else {
+            PropertyDeclarationBlock::from_animation_value_map(web)
+        };
+        if let Some(css) = css {
+            let css = css.read_with(context.guards.author);
+            for decl in css.normal_declaration_iter() {
+                if !web.contains_key(&decl.id().to_owned()) {
+                    block.push(decl.clone(), Importance::Normal);
+                }
+            }
+        }
+        (!block.is_empty()).then(|| Arc::new(self.guard().wrap(block)))
+    }
+}
 
 impl std::ops::Deref for BlitzNode<'_> {
     type Target = Node;
@@ -632,8 +662,9 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn may_have_animations(&self) -> bool {
-        self.element_data()
-            .is_some_and(|data| data.may_have_animations.load(Ordering::Relaxed))
+        self.element_data().is_some_and(|data| {
+            data.may_have_animations.load(Ordering::Relaxed) || data.web_animation_values.is_some()
+        })
     }
 
     fn set_may_have_animations(&self) {
@@ -643,6 +674,12 @@ impl<'a> TElement for BlitzNode<'a> {
     }
 
     fn has_animations(&self, context: &SharedStyleContext) -> bool {
+        if self
+            .element_data()
+            .is_some_and(|e| e.web_animation_values.is_some())
+        {
+            return true;
+        }
         if !self.may_have_animations() {
             return false;
         }
@@ -681,11 +718,12 @@ impl<'a> TElement for BlitzNode<'a> {
         context: &SharedStyleContext,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
         let opaque = TNode::opaque(&TElement::as_node(self));
-        context.animations.get_animation_declarations(
+        let css = context.animations.get_animation_declarations(
             &AnimationSetKey::new_for_non_pseudo(opaque),
             context.current_time_for_animations,
             self.guard(),
-        )
+        );
+        self.with_web_values(context, css, false)
     }
 
     fn transition_rule(
@@ -693,11 +731,12 @@ impl<'a> TElement for BlitzNode<'a> {
         context: &SharedStyleContext,
     ) -> Option<Arc<Locked<PropertyDeclarationBlock>>> {
         let opaque = TNode::opaque(&TElement::as_node(self));
-        context.animations.get_transition_declarations(
+        let css = context.animations.get_transition_declarations(
             &AnimationSetKey::new_for_non_pseudo(opaque),
             context.current_time_for_animations,
             self.guard(),
-        )
+        );
+        self.with_web_values(context, css, true)
     }
 
     fn shadow_root(&self) -> Option<<Self::ConcreteNode as TNode>::ConcreteShadowRoot> {
