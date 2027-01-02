@@ -144,6 +144,12 @@ pub struct StylesheetHandler {
     pub abort_signal: Option<AbortSignal>,
 }
 
+/// The address of a loaded sheet and the base of the URLs in it: where the response came from,
+/// after any redirect.
+fn sheet_url(resolved_url: &str, request_url: &Url) -> Url {
+    Url::parse(resolved_url).unwrap_or_else(|_| request_url.clone())
+}
+
 impl NetHandler for ResourceHandler<StylesheetHandler> {
     fn error(self: Box<Self>, url: String, error: String) {
         self.respond(url, Err(error));
@@ -155,7 +161,7 @@ impl NetHandler for ResourceHandler<StylesheetHandler> {
 
         let sheet = Stylesheet::from_bytes(
             &bytes,
-            self.request_url.clone().into(),
+            sheet_url(&resolved_url, &self.request_url).into(),
             None,
             None,
             Origin::Author,
@@ -279,7 +285,7 @@ impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
 
         let sheet = ServoArc::new(Stylesheet::from_bytes(
             &bytes,
-            self.request_url.clone().into(),
+            sheet_url(&resolved_url, &self.request_url).into(),
             None,
             None,
             Origin::Author,

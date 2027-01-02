@@ -914,6 +914,10 @@ impl BaseDocument {
             }
         };
 
+        if let CssRule::Namespace(_) = &removed_rule {
+            self.refresh_namespaces(&sheet);
+        }
+        let lock = &self.guard;
         let guard = lock.read();
         let ancestor_refs: Vec<CssRuleRef> = ancestors.iter().map(CssRuleRef::from).collect();
         self.stylist
