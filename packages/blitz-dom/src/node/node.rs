@@ -98,6 +98,8 @@ bitflags! {
         const HAS_AUTO_DIRECTION = 1 << 17;
         /// What it decided.
         const AUTO_DIRECTION_IS_RTL = 1 << 18;
+        /// It has to decide again before the next style traversal.
+        const AUTO_DIRECTION_IS_STALE = 1 << 19;
     }
 }
 

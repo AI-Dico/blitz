@@ -1174,6 +1174,9 @@ impl DocumentMutator<'_> {
         }
 
         self.doc.auto_direction_content_added(parent_id, child_ids);
+        for &id in child_ids {
+            self.doc.directionality_changed(id);
+        }
 
         if sheets_may_have_moved {
             self.doc.reposition_moved_stylesheets(parent_id, child_ids);
@@ -1863,6 +1866,7 @@ impl<'doc> DocumentMutator<'doc> {
     }
 
     fn input_type_changed(&mut self, id: NodeId) {
+        self.doc.directionality_changed(id);
         let element = self.doc.nodes[id].element_data_mut().unwrap();
         element.flush_is_focussable();
         #[cfg(feature = "custom-widget")]

@@ -41,11 +41,13 @@ static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
 impl crate::document::BaseDocument {
     pub fn resolve_stylist(&mut self, now: f64) {
         self.flush_auto_directions();
+        self.flush_directionalities();
         if self.quirks_tables.is_empty() {
             self.resolve_stylist_inner::<false>(now);
         } else {
             self.resolve_stylist_inner::<true>(now);
         }
+        self.track_directionality_if_used();
     }
 
     fn resolve_stylist_inner<const QUIRKS_TABLES: bool>(&mut self, now: f64) {

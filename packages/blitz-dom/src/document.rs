@@ -304,6 +304,10 @@ pub struct BaseDocument {
     /// before the next style traversal. See `auto_direction.rs`.
     pub(crate) auto_directions: HashMap<NodeId, crate::auto_direction::AutoDirection>,
     pub(crate) stale_auto_directions: Vec<NodeId>,
+    /// Whether the directionality is kept in the state of the elements, as a stylesheet uses `:dir()`,
+    /// and then the elements where it may have changed
+    pub(crate) tracks_directionality: bool,
+    pub(crate) stale_directionalities: Vec<NodeId>,
 
     // Events
     pub(crate) tx: Sender<DocumentEvent>,
@@ -612,6 +616,8 @@ impl BaseDocument {
             quirks_tables: HashSet::new(),
             auto_directions: HashMap::new(),
             stale_auto_directions: Vec::new(),
+            tracks_directionality: false,
+            stale_directionalities: Vec::new(),
             quirks_bases: HashMap::new(),
             devtool_settings: DevtoolSettings::default(),
             url: base_url,

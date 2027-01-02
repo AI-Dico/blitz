@@ -110,6 +110,12 @@ fn directionality_does_not_depend_on_style() {
         let doc = harness.base();
         let node = doc.get_node(harness.node("#t")).unwrap();
         assert_eq!(node.directionality_is_rtl(), expected, "{markup}");
+        let other = if expected { "ltr" } else { "rtl" };
+        let dir = if expected { "RTL" } else { "ltr" };
+        let matches = |selector: &str| doc.matches_selector(node.id, selector).unwrap();
+        assert!(matches(&format!(":dir({dir})")), "{markup}");
+        assert!(!matches(&format!(":dir({other})")), "{markup}");
+        assert!(!matches(":dir(auto)"), "{markup}");
     }
     let harness = Harness::from_html("<p id=t>א</p>");
     let doc = harness.base();
@@ -235,7 +241,9 @@ fn describe(harness: &Harness, id: NodeId, markup: &mut String, directions: &mut
     let direction = direction_of(harness, id);
     // They are the same as long as the page has no style for `direction`
     assert_eq!(node.directionality_is_rtl(), direction == "rtl");
-    directions.push(format!("{name} {dir} {direction}"));
+    let by_selector =
+        ["order", "flex-grow", "flex-shrink"].map(|it| doc.resolved_style_value(id, it));
+    directions.push(format!("{name} {dir} {direction} {by_selector:?}"));
     for &child in &node.children {
         describe(harness, child, markup, directions);
     }
@@ -247,9 +255,26 @@ fn unlaid(html: &str) -> Harness<HtmlDocument> {
     Harness::wrap(HtmlDocument::from_html(html, DocumentConfig::default()))
 }
 
-/// After any mutations the directions are those of the same page parsed anew.
+/// After any mutations the directions, and what `:dir()` matches, are those of the same page parsed
+/// anew.
 #[test]
 fn mutations_match_a_fresh_parse() {
+    check_mutations(0..4);
+}
+
+#[test]
+fn mutations_match_a_fresh_parse_2() {
+    check_mutations(4..8);
+}
+
+#[test]
+fn mutations_match_a_fresh_parse_3() {
+    check_mutations(8..12);
+}
+
+fn check_mutations(seeds: std::ops::Range<u64>) {
+    const STYLE: &str = "<style>:dir(rtl) { order: 2 } :dir(rtl) + * { flex-grow: 3 }\
+        div:has(> div:dir(rtl)) { flex-shrink: 4 }</style>";
     const TEXTS: [&str; 7] = ["א", "a", "1", "-", "", "1א", "2b"];
     const DIRS: [Option<&str>; 6] = [
         None,
@@ -260,7 +285,7 @@ fn mutations_match_a_fresh_parse() {
         Some("foo"),
     ];
     const TAGS: [&str; 5] = ["div", "div", "bdi", "textarea", "script"];
-    for seed in 0..12u64 {
+    for seed in seeds {
         let mut state = seed + 1;
         let mut random = |n: usize| {
             state = state
@@ -268,7 +293,9 @@ fn mutations_match_a_fresh_parse() {
                 .wrapping_add(1442695040888963407);
             (state >> 33) as usize % n
         };
-        let mut harness = unlaid("<body dir=rtl><div id=host dir=auto><div>1</div></div></body>");
+        let mut harness = unlaid(&format!(
+            "{STYLE}<body dir=rtl><div id=host dir=auto><div>1</div></div></body>"
+        ));
         let host = harness.node("#host");
         // All nodes, with those out of the document
         let mut pool = vec![host];
@@ -357,7 +384,7 @@ fn mutations_match_a_fresh_parse() {
             harness.base_mut().resolve_stylist(0.0);
             let (mut markup, mut found) = (String::new(), Vec::new());
             describe(&harness, host, &mut markup, &mut found);
-            let mut fresh = unlaid(&format!("<body dir=rtl>{markup}</body>"));
+            let mut fresh = unlaid(&format!("{STYLE}<body dir=rtl>{markup}</body>"));
             fresh.base_mut().resolve_stylist(0.0);
             let (mut again, mut expected) = (String::new(), Vec::new());
             let parsed = fresh.node("body > div");
@@ -486,5 +513,122 @@ fn many_changes_take_little_time() {
             println!("{change} {first} {text}... {last}: {auto:?}, without dir=auto {plain:?}");
             assert!(auto < plain * 3 + Duration::from_secs(1));
         }
+    }
+}
+
+/// The rules with `:dir()` must follow each change as if the page had just been parsed.
+#[test]
+fn dir_selector_follows_changes() {
+    const CSS: &str = "
+        b { width: 1px; height: 5px; display: block }
+        b:dir(rtl) { width: 2px }
+        i:dir(rtl) + b { width: 3px }
+        div:has(> u:dir(rtl)) > b { width: 4px }
+        input:dir(rtl) + b { width: 6px }
+        b:dir(rtl):hover { width: 5px }";
+    const BODY: &str = "<section id=s><div id=d><i></i><b></b><p id=p></p><b></b></div>\
+        <div><u id=u></u><b></b></div><input id=n><b></b></section>";
+    let widths = |harness: &Harness| {
+        let doc = harness.base();
+        let bold = harness.query_all("b").into_iter();
+        bold.map(|id| doc.resolved_style_value(id, "width"))
+            .collect::<Vec<_>>()
+    };
+    let hover = |harness: &mut Harness, index: usize| {
+        let id = harness.query_all("b")[index];
+        let rect = harness.base().get_client_bounding_rect(id).unwrap();
+        harness.move_mouse_to(rect.x as f32 + 1.0, rect.y as f32 + 1.0);
+        harness.pump();
+    };
+    // The direction never changes here
+    let mut harness = Harness::from_html(&format!("<style>{CSS}</style><body dir=rtl><b></b>"));
+    hover(&mut harness, 0);
+    assert_eq!(widths(&harness), ["5px"]);
+    harness.move_mouse_to(1.0, 500.0);
+    harness.pump();
+    assert_eq!(widths(&harness), ["2px"]);
+
+    // With the rules from the start, and added after the first style traversal
+    for late in [false, true] {
+        let mut harness = if late {
+            Harness::from_html(BODY)
+        } else {
+            Harness::from_html(&format!("<!DOCTYPE html><style>{CSS}</style>{BODY}"))
+        };
+        if late {
+            let body = harness.node("body");
+            let mut doc = harness.base_mut();
+            let mut mutator = doc.mutate();
+            let style = mutator.create_element(html("style"), Vec::new());
+            let text = mutator.create_text_node(CSS);
+            mutator.append_children(style, &[text]);
+            mutator.append_children(body, &[style]);
+            drop(mutator);
+            drop(doc);
+            harness.pump();
+        }
+        let set = |harness: &mut Harness, selector: &str, name: &str, value: Option<&str>| {
+            let id = harness.node(selector);
+            let mut doc = harness.base_mut();
+            let mut mutator = doc.mutate();
+            match value {
+                Some(value) => mutator.set_attribute(id, attr(name), value),
+                None => mutator.clear_attribute(id, attr(name)),
+            }
+            drop(mutator);
+            drop(doc);
+            harness.pump();
+        };
+        let ltr = ["1px"; 4];
+        assert_eq!(widths(&harness), ltr, "{late}");
+        set(&mut harness, "#s", "dir", Some("rtl"));
+        assert_eq!(widths(&harness), ["3px", "2px", "4px", "6px"], "{late}");
+        set(&mut harness, "#n", "type", Some("tel"));
+        assert_eq!(widths(&harness)[3], "2px", "{late}");
+        set(&mut harness, "#n", "type", None);
+        set(&mut harness, "#d", "dir", Some("ltr"));
+        assert_eq!(widths(&harness), ["1px", "1px", "4px", "6px"], "{late}");
+        set(&mut harness, "#d", "dir", None);
+        set(&mut harness, "#s", "dir", Some("auto"));
+        assert_eq!(widths(&harness), ltr, "{late}");
+
+        // The content decides, and a new element is in it
+        let (p, u) = (harness.node("#p"), harness.node("#u"));
+        let mut doc = harness.base_mut();
+        let mut mutator = doc.mutate();
+        let text = mutator.create_text_node("א");
+        let bold = mutator.create_element(html("b"), Vec::new());
+        mutator.append_children(p, &[text, bold]);
+        drop(mutator);
+        drop(doc);
+        // Before the next style traversal too
+        assert!(harness.base().matches_selector(u, ":dir(rtl)").unwrap());
+        harness.pump();
+        let rtl = ["3px", "2px", "2px", "4px", "6px"];
+        assert_eq!(widths(&harness), rtl, "{late}");
+
+        // Another state of elements that matched, one of them new
+        let mut doc = harness.base_mut();
+        let mut mutator = doc.mutate();
+        mutator.remove_node(bold);
+        let bold = mutator.create_element(html("b"), Vec::new());
+        mutator.append_children(p, &[bold]);
+        drop(mutator);
+        drop(doc);
+        harness.pump();
+        for index in [1, 4] {
+            hover(&mut harness, index);
+            assert_eq!(widths(&harness)[index], "5px", "{late}");
+            harness.move_mouse_to(500.0, 500.0);
+            harness.pump();
+            assert_eq!(widths(&harness), rtl, "{late}");
+        }
+
+        // Out of the element that decided, which has nothing strong then
+        let mut doc = harness.base_mut();
+        doc.mutate().remove_node(text);
+        drop(doc);
+        harness.pump();
+        assert_eq!(widths(&harness), ["1px"; 5], "{late}");
     }
 }
