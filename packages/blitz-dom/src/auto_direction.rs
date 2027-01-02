@@ -11,6 +11,7 @@
 //! it, the elements also have it in their state, which is what Stylo's invalidation compares.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 
 use blitz_traits::node_id::NodeId;
 use markup5ever::{local_name, ns};
@@ -169,8 +170,9 @@ impl BaseDocument {
 
     /// Update the state that `:dir()` depends on, before a style traversal.
     pub(crate) fn flush_directionalities(&mut self) {
+        let mut updated = HashSet::new();
         for id in std::mem::take(&mut self.stale_directionalities) {
-            self.update_directionality(id, true);
+            self.update_directionality(id, true, &mut updated);
         }
     }
 
@@ -179,11 +181,18 @@ impl BaseDocument {
     pub(crate) fn track_directionality_if_used(&mut self) {
         if !self.tracks_directionality && self.style_depends_on_state(DIRECTIONS) {
             self.tracks_directionality = true;
-            self.update_directionality(self.root_node_id, false);
+            self.update_directionality(self.root_node_id, false, &mut HashSet::new());
         }
     }
 
-    fn update_directionality(&mut self, id: NodeId, invalidate: bool) {
+    /// Update the state of `id` and the elements in it. `updated` has those done before, with all that
+    /// is in them, as the same element or one around it may have changed too.
+    fn update_directionality(
+        &mut self,
+        id: NodeId,
+        invalidate: bool,
+        updated: &mut HashSet<NodeId>,
+    ) {
         let Some(node) = self.nodes.get(id) else {
             return;
         };
@@ -192,6 +201,9 @@ impl BaseDocument {
         }
         let mut stack = vec![(id, node.directionality_is_rtl())];
         while let Some((id, is_rtl)) = stack.pop() {
+            if !updated.insert(id) {
+                continue;
+            }
             let node = &self.nodes[id];
             for &child in &node.children {
                 let node = &self.nodes[child];
@@ -309,7 +321,7 @@ impl BaseDocument {
                 let decider = self.auto_directions.get(&node.id)?.decider;
                 return (decider != Some(node.id)).then_some((node.id, decider));
             }
-            if node.element_data().is_some_and(hides_text) {
+            if node.element_data().is_some_and(hides_text) || node.is_generated_label() {
                 return None;
             }
             next = node.parent;
@@ -504,13 +516,16 @@ impl Node {
         None
     }
 
-    fn own_strength(&self) -> Strength {
-        // The label of a button is not in the DOM as far as the page knows
-        if self
-            .parent_node()
+    /// Whether the node is the label of a button or a part of a file input, which are not in the DOM
+    /// as far as the page knows
+    fn is_generated_label(&self) -> bool {
+        self.parent_node()
             .and_then(Node::element_data)
             .is_some_and(|parent| parent.input_children.contains(&self.id))
-        {
+    }
+
+    fn own_strength(&self) -> Strength {
+        if self.is_generated_label() {
             return Strength::None;
         }
         match &self.data {
@@ -530,4 +545,104 @@ enum Strength {
     Strong(bool),
     /// An element whose content counts
     OfChildren,
+}
+
+#[cfg(test)]
+mod test {
+    use crate::{BaseDocument, DocumentConfig, node::NodeFlags, qual_name};
+    use std::time::{Duration, Instant};
+    use style_dom::ElementState;
+
+    /// However often and wherever in a subtree the direction changes, one look at each element is
+    /// enough. Styling the elements would take longer than that.
+    #[test]
+    fn many_dir_changes_update_each_element_once() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        document.tracks_directionality = true;
+        let root = document.root_node().id;
+        let mut mutator = document.mutate();
+        let nested: Vec<_> = (0..1_000)
+            .map(|_| mutator.create_element(qual_name!("div", html), Vec::new()))
+            .collect();
+        mutator.append_children(root, &nested[..1]);
+        for pair in nested.windows(2) {
+            mutator.append_children(pair[0], &pair[1..]);
+        }
+        let leaves: Vec<_> = (0..20_000)
+            .map(|_| mutator.create_element(qual_name!("i", html), Vec::new()))
+            .collect();
+        mutator.append_children(nested[999], &leaves);
+        drop(mutator);
+        document.flush_directionalities();
+
+        let same = vec![nested[0]; 20_001];
+        let inner_first = nested.iter().rev().copied().collect();
+        for (name, changed, expected) in [
+            ("the same element", same, ElementState::RTL),
+            ("nested elements", inner_first, ElementState::LTR),
+        ] {
+            let mut mutator = document.mutate();
+            for (i, &id) in changed.iter().enumerate() {
+                let is_rtl = expected == ElementState::RTL && i % 2 == 0;
+                mutator.set_attribute(id, qual_name!("dir"), if is_rtl { "rtl" } else { "ltr" });
+            }
+            drop(mutator);
+            let started = Instant::now();
+            document.flush_directionalities();
+            let time = started.elapsed();
+            println!("{name}: {time:?}");
+            for &id in nested.iter().chain(&leaves) {
+                let state = document.nodes[id].element_data().unwrap().element_state;
+                assert!(state.contains(expected), "{name}");
+            }
+            assert!(time < Duration::from_secs(1), "{name}: {time:?}");
+        }
+    }
+
+    /// The button and the label of a file input are not content, however deep their text is.
+    // Here because the integration tests run without this feature
+    #[cfg(feature = "file-input")]
+    #[test]
+    fn file_input_labels_do_not_decide() {
+        let mut document = BaseDocument::new(DocumentConfig::default());
+        let root = document.root_node().id;
+        let mut mutator = document.mutate();
+        let html = mutator.create_element(qual_name!("html", html), Vec::new());
+        let div = mutator.create_element(qual_name!("div", html), Vec::new());
+        mutator.set_attribute(div, qual_name!("dir"), "auto");
+        let input = mutator.create_element(qual_name!("input", html), Vec::new());
+        let text = mutator.create_text_node("\u{5D0}");
+        mutator.append_children(div, &[input, text]);
+        mutator.append_children(html, &[div]);
+        mutator.append_children(root, &[html]);
+        drop(mutator);
+        let check = |document: &mut BaseDocument, expected, step| {
+            document.flush_auto_directions();
+            let flags = document.nodes[div].flags;
+            let is_rtl = flags.contains(NodeFlags::AUTO_DIRECTION_IS_RTL);
+            assert_eq!(is_rtl, expected, "{step}");
+        };
+        check(&mut document, true, "text");
+
+        let mut mutator = document.mutate();
+        mutator.set_attribute(input, qual_name!("type"), "file");
+        drop(mutator);
+        check(&mut document, true, "file");
+
+        // The name of a chosen file is in the label
+        let label = document.nodes[input].children[1];
+        let name = document.nodes[label].children[0];
+        document.mutate().set_node_text(name, "a.txt");
+        check(&mut document, true, "file name");
+
+        let mut mutator = document.mutate();
+        let other = mutator.create_element(qual_name!("input", html), Vec::new());
+        mutator.set_attribute(other, qual_name!("type"), "file");
+        mutator.prepend_nodes(div, &[other]);
+        drop(mutator);
+        check(&mut document, true, "inserted");
+
+        document.mutate().remove_node(text);
+        check(&mut document, false, "no text");
+    }
 }
