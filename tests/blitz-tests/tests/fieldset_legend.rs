@@ -322,6 +322,14 @@ fn content_over_the_legend_is_hit_unless_it_is_clipped() {
         let hit = doc.hit(40.0, 20.0).unwrap().node_id;
         assert_eq!(hit, id(&doc, target), "{style}");
     }
+    // Beside the fieldset, too
+    for (style, is_hit) in [("", true), ("overflow:hidden", false)] {
+        let doc = parse(&format!(
+            "<fieldset style='min-width:0;{style}'><legend></legend><p style='width:400px;height:99px'></p>"
+        ));
+        let hit = doc.hit(300.0, 60.0).map(|it| it.node_id);
+        assert_eq!(hit == Some(id(&doc, "p")), is_hit, "{style}");
+    }
 }
 
 #[test]

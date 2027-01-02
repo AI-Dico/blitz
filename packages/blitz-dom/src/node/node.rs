@@ -2683,20 +2683,46 @@ impl Node {
 
         // Non-scroll containers retain both sides for propagation and hit testing, but do not
         // carry scroll-origin flags. CSSOM still measures their scrolling area from its origin.
+        let reversed = self.overflow_is_reversed();
+        let overflow = layout.scrollable_overflow_rect;
+        taffy::Size {
+            width: if reversed.x {
+                self.client_width() - overflow.left()
+            } else {
+                self.client_width().max(overflow.right())
+            },
+            height: if reversed.y {
+                self.client_height() - overflow.top()
+            } else {
+                self.client_height().max(overflow.bottom())
+            },
+        }
+    }
+
+    /// The axes on which the scrolling area of a box that is no scroll container goes on to the left or
+    /// to the top. For the root element it is that of the viewport, whose origin only depends on the
+    /// principal writing mode.
+    pub(crate) fn overflow_is_reversed(&self) -> crate::Point<bool> {
         let mut inline = false;
         let mut block = false;
         let mut vertical = false;
         if let Some(style) = self.primary_styles() {
-            let wm = style.writing_mode;
+            let is_root = self.is_root_element();
+            let wm = match is_root {
+                true => crate::scrolling::principal_writing_mode(self),
+                false => style.writing_mode,
+            };
             inline = wm.direction().is_rtl();
             block = wm.block_left_is_end();
             vertical = wm.swaps_axes();
-            if self.display_style().is_some_and(|display| {
-                matches!(
-                    display.inside(),
-                    DisplayInside::Flex | DisplayInside::WebkitBox
-                )
-            }) {
+            if !is_root
+                && self.display_style().is_some_and(|display| {
+                    matches!(
+                        display.inside(),
+                        DisplayInside::Flex | DisplayInside::WebkitBox
+                    )
+                })
+            {
                 let position = style.get_position();
                 let row = matches!(
                     position.flex_direction,
@@ -2713,24 +2739,12 @@ impl Node {
                 block ^= if row { wrap_reverse } else { reverse };
             }
         }
-        let (reverse_x, reverse_y) = if vertical {
+        let (x, y) = if vertical {
             (block, inline)
         } else {
             (inline, block)
         };
-        let overflow = layout.scrollable_overflow_rect;
-        taffy::Size {
-            width: if reverse_x {
-                self.client_width() - overflow.left()
-            } else {
-                self.client_width().max(overflow.right())
-            },
-            height: if reverse_y {
-                self.client_height() - overflow.top()
-            } else {
-                self.client_height().max(overflow.bottom())
-            },
-        }
+        crate::Point { x, y }
     }
 
     /// Signed CSSOM scroll offsets, with zero at the initial scroll position.

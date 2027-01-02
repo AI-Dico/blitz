@@ -7,6 +7,7 @@ use blitz_traits::events::{BlitzScrollEvent, DomEvent, DomEventData, EventDispat
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
 use markup5ever::{local_name, ns};
+use style::logical_geometry::WritingMode;
 use style::values::computed::Overflow;
 use stylo_taffy::CopyStyleGetters;
 
@@ -33,25 +34,34 @@ fn node_scroll_range(node: &Node, include_hidden: bool) -> (Point<f64>, Point<f6
     (Point { x: x.0, y: y.0 }, Point { x: x.1, y: y.1 })
 }
 
-/// The `body` whose `overflow` applies to the viewport, as the root element leaves that to it
-/// (css-overflow-3 §3.3). Like in browsers, a later `body` does not step in for the first.
-fn viewport_body(root: &Node) -> Option<&Node> {
+/// The `body` whose properties propagate to the viewport. Containment on either element stops that
+/// (css-contain-2 §2). Like in browsers, a later `body` does not step in for the first.
+fn propagating_body(root: &Node) -> Option<&Node> {
     let is_html = |node: &Node, name| {
         (node.element_data()).is_some_and(|el| el.name.ns == ns!(html) && el.name.local == name)
     };
-    let overflow = root.primary_styles()?;
-    if !is_html(root, local_name!("html"))
-        || (overflow.clone_overflow_x(), overflow.clone_overflow_y())
-            != (Overflow::Visible, Overflow::Visible)
-        || !root.has_boxes()
-        || root.has_containment()
-    {
+    if !is_html(root, local_name!("html")) || !root.has_boxes() || root.has_containment() {
         return None;
     }
     (root.children.iter())
         .map(|&id| &root.tree()[id])
         .find(|node| is_html(node, local_name!("body")))
         .filter(|body| body.has_boxes() && !body.has_containment())
+}
+
+/// The `body` whose `overflow` applies to the viewport, as the root element leaves that to it
+/// (css-overflow-3 §3.3).
+fn viewport_body(root: &Node) -> Option<&Node> {
+    let style = root.primary_styles()?;
+    let overflow = (style.clone_overflow_x(), style.clone_overflow_y());
+    propagating_body(root).filter(|_| overflow == (Overflow::Visible, Overflow::Visible))
+}
+
+/// The principal writing mode (css-writing-modes-3 §8), with the `direction`. The page starts at its
+/// start edges, and the viewport scrolls from there.
+pub(crate) fn principal_writing_mode(root: &Node) -> WritingMode {
+    (propagating_body(root).unwrap_or(root).primary_styles())
+        .map_or(WritingMode::empty(), |style| style.writing_mode)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -722,11 +732,25 @@ impl BaseDocument {
                 let scale = self.viewport.scale() as f64;
                 let window_width = self.viewport.window_size.0 as f64 / scale;
                 let window_height = self.viewport.window_size.1 as f64 / scale;
-                let max = Point {
+                let mut max = Point {
                     x: (content_width - window_width).max(0.0),
                     y: (content_height - window_height).max(0.0),
                 };
-                let (current, mut min, mut max) = (self.viewport_scroll(), Point::ZERO, max);
+                let (current, mut min) = (self.viewport_scroll(), Point::ZERO);
+                if let Some(root) = self.try_root_element() {
+                    // The far edge of the page is on the left or at the top then
+                    let reversed = root.overflow_is_reversed();
+                    let layout = root.final_layout();
+                    let overflow = layout.scrollable_overflow_rect;
+                    if reversed.x {
+                        let left = (layout.border.left + overflow.left()).min(0.0);
+                        (min.x, max.x) = ((layout.location.x + left).min(0.0) as f64, 0.0);
+                    }
+                    if reversed.y {
+                        let top = (layout.border.top + overflow.top()).min(0.0);
+                        (min.y, max.y) = ((layout.location.y + top).min(0.0) as f64, 0.0);
+                    }
+                }
                 if !include_hidden {
                     let hidden = self.viewport_is_hidden();
                     if hidden.x {

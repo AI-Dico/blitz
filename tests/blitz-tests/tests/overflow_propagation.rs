@@ -173,6 +173,8 @@ fn display_of_the_body() {
         ("display:inline;overflow:hidden", 0.),
         ("display:inline;overflow:hidden;contain:paint", 0.),
         ("display:table;overflow:hidden;contain:size", 0.),
+        ("display:table-row;overflow:hidden;contain:paint", 0.),
+        ("display:table-row;overflow:hidden;contain:style", 700.),
         ("display:flex;overflow:hidden", 0.),
     ] {
         let source = format!("<!DOCTYPE html><body style='margin:0;{body}'>{tall}</body>");
@@ -215,7 +217,12 @@ fn the_body_is_not_part_of_the_scroll_chain() {
     for y in [170., 150., 130.] {
         h.touch_move(0, 50., y);
     }
-    assert_eq!(h.base().viewport_scroll().y, 0.);
+    h.touch_up(0, 50., 130.);
+    h.touch_down(0, 90., 50.);
+    for x in [70., 50., 30.] {
+        h.touch_move(0, x, 50.);
+    }
+    assert_eq!(h.base().viewport_scroll(), Point::ZERO);
 }
 
 /// A body that does not clip leaves its positioned boxes to the root element, which paints them above
