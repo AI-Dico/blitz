@@ -327,7 +327,7 @@ impl ElementCx<'_, '_> {
                 continue;
             };
             // What is behind a cell is painted if the cell is visible, as in browsers
-            if node.is_in_flow_positioned_cell() || node.is_hidden() {
+            if node.is_in_flow_positioned_cell() || node.is_hidden() || node.is_collapsed_cell() {
                 continue;
             }
             let layout = node.final_layout();

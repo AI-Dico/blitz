@@ -90,6 +90,10 @@ bitflags! {
         /// The box is hidden and has nothing visible in it, so painting and hit testing skip it. Set
         /// with the paint lists.
         const HIDES_SUBTREE = 1 << 14;
+        /// For a table cell: all of its rows or columns have `visibility: collapse`, or some of them
+        /// do. Set by the construction of the table.
+        const COLLAPSED_CELL = 1 << 15;
+        const CUT_CELL = 1 << 16;
     }
 }
 
@@ -1847,6 +1851,9 @@ impl Node {
             || x > size.width + self.scroll_offset().x as f32
             || y < self.scroll_offset().y as f32
             || y > size.height + self.scroll_offset().y as f32);
+        if !matches_self && self.is_cut_cell() {
+            return None;
+        }
 
         let layout = self.final_layout();
         let overflow_rect = layout.scrollable_overflow_rect;

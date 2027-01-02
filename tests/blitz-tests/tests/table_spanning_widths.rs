@@ -324,3 +324,31 @@ fn a_colspan_can_reach_into_a_rowspan() {
         ],
     );
 }
+
+/// In a narrow container the columns take their min-content widths. Those that a spanning cell adds
+/// to them follow the rules for a wide table: columns keep to their own width first. The numbers
+/// are Chrome's.
+#[test]
+fn unbreakable_spanning_cell_respects_the_widths_of_its_columns() {
+    let content = |min, rest| {
+        format!(
+            r#"<div style="float:left;width:{min}px;height:5px"></div><div style="float:left;width:{rest}px;height:5px"></div>"#
+        )
+    };
+    for (width, span, expected) in [
+        ("65px", 80, [40.0, 40.0]),
+        ("65px", 120, [65.0, 55.0]),
+        ("65px", 300, [65.0, 235.0]),
+        ("20%", 90, [20.0, 70.0]),
+        ("20%", 150, [30.0, 120.0]),
+        ("auto", 100, [36.0, 64.0]),
+    ] {
+        let (a, b) = (content(20, 20), content(40, 30));
+        let html = format!(
+            r#"<div style="width:10px"><table cellpadding="0" cellspacing="0">
+            <tr><td id="a" style="width:{width}">{a}</td><td id="b">{b}</td></tr>
+            <tr><td colspan="2"><div style="width:{span}px;height:5px"></div></td></tr></table></div>"#
+        );
+        assert_eq!(widths(&html, ["#a", "#b"]), expected, "{width}, {span}");
+    }
+}

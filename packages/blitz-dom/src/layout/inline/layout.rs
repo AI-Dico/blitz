@@ -724,8 +724,10 @@ impl LayoutPassState<'_> {
     /// Whether the margins or the size of an atomic inline or a float depend on the width of the
     /// container in a way that does not count for that width
     fn depends_on_container_width(&self, box_id: u64) -> bool {
-        let style = self.child_layout_style(&self.nodes[NodeId::from_u64(box_id)]);
+        let node = &self.nodes[NodeId::from_u64(box_id)];
+        let style = self.child_layout_style(node);
         self.has_percentage_margin(box_id)
+            || (node.table_context()).is_some_and(|table| table.has_hidden_columns())
             || (KeywordLimits::applies_to(&style)
                 && (style.min_size().width.is_stretch() || style.max_size().width.is_stretch()))
     }

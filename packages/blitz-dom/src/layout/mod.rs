@@ -477,8 +477,13 @@ impl LayoutPassState<'_> {
     }
 
     /// Whether `table` is an item of a flex or grid container that would take the height of its
-    /// style as its height, even if the rows need more.
+    /// style as its height, even if the rows need more. The same goes for an out-of-flow table that
+    /// needs less, as some of its rows are hidden.
     pub(super) fn parent_measures_table(&self, table: &Node) -> bool {
+        let context = table.table_context();
+        if table.is_out_of_flow() && context.is_some_and(|it| it.hidden_tracks.is_some()) {
+            return true;
+        }
         let Some(parent) = table.layout_parent.get().map(|id| &self.nodes[id]) else {
             return false;
         };
@@ -842,6 +847,8 @@ impl LayoutPassState<'_> {
                         style_override: None,
                         cell_candidates: Vec::new(),
                         moved_overflow: None,
+                        full_grid: None,
+                        keeps_width: false,
                     };
                     let mut output = table_wrapper.layout(node_id, inputs);
 

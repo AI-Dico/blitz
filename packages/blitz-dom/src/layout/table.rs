@@ -1,6 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use std::{collections::HashMap, range, sync::Arc};
 use style::computed_values::position::T as Position;
+use style::computed_values::visibility::T as Visibility;
 use style::logical_geometry::WritingMode;
 use style::properties::ComputedValues;
 use stylo_taffy::{CopyStyleGetters, WritingModeExt};
@@ -8,7 +9,7 @@ use stylo_taffy::{CopyStyleGetters, WritingModeExt};
 use atomic_refcell::AtomicRefCell;
 use markup5ever::local_name;
 use style::properties::style_structs::Border;
-use style::selector_parser::PseudoElement;
+use style::selector_parser::{PseudoElement, RestyleDamage};
 use style::servo_arc::Arc as ServoArc;
 use style::typed_om::NumericBaseType;
 use style::values::computed::calc::CalcPercentageLeaf;
@@ -26,13 +27,14 @@ use style::{
 use style_traits::values::specified::AllowedNumericType;
 use taffy::{
     AvailableSpace, Baselines, CalcHandle, CoreStyle as _, DetailedGridInfo, Layout, LayoutInput,
-    LayoutOutput, LayoutPartialTree as _, MaybeResolve as _, OofCandidate, OofCandidates,
-    OofPositioningArea, Point, RequestedAxis, RequestedBaselines, ResolveOrZero, RunMode, Size,
-    TrackSizingFunction, compute_grid_layout, compute_oof_layout_for_area, style_helpers,
+    LayoutOutput, LayoutPartialTree as _, MaybeMath as _, MaybeResolve as _, OofCandidate,
+    OofCandidates, OofPositioningArea, Point, RequestedAxis, RequestedBaselines, ResolveOrZero,
+    RunMode, Size, TrackSizingFunction, compute_grid_layout, compute_oof_layout_for_area,
+    style_helpers,
 };
 
 use crate::layout::LayoutPassState;
-use crate::node::SpecialElementData;
+use crate::node::{NodeFlags, SpecialElementData};
 use crate::traversal::iter_children_and_pseudos;
 use crate::{BaseDocument, Node};
 
@@ -53,6 +55,19 @@ pub struct TableTreeWrapper<'a, 'doc> {
     pub(super) cell_candidates: Vec<(usize, OofCandidates)>,
     /// The area of the parts that `position: relative` moved, relative to the padding box
     pub(super) moved_overflow: Option<taffy::Rect<f32>>,
+    /// Where the grid puts the cells while hidden tracks still take space (see
+    /// [`Self::layout_visible_tracks`])
+    pub(super) full_grid: Option<FullGrid>,
+    /// Whether the width stays that of all columns even if some are hidden
+    pub(super) keeps_width: bool,
+}
+
+/// A grid whose cells are not laid out yet
+#[derive(Default)]
+pub(super) struct FullGrid {
+    /// The inputs to lay out each cell with, and its box
+    cells: Vec<(LayoutInput, Layout)>,
+    info: Option<DetailedGridInfo<Atom>>,
 }
 
 impl TableTreeWrapper<'_, '_> {
@@ -291,7 +306,20 @@ impl TableTreeWrapper<'_, '_> {
         };
         for (column, colspan, cell_min, cell_max) in spanning {
             let range = column..column + colspan;
-            widen(&mut min[range.clone()], cell_min, &|_| true);
+            // A narrow table is as wide as its columns' min-content widths, so they get the widths
+            // here that they have in it.
+            let space = cell_min - gap * (colspan - 1) as f32;
+            let (columns_min, columns_max) = (&mut min[range.clone()], &max[range.clone()]);
+            let widths = distribute_auto_table_width(
+                space,
+                columns_min,
+                columns_max,
+                &columns[range.clone()],
+                &[],
+            );
+            for (min, width) in columns_min.iter_mut().zip(widths) {
+                *min = min.max(width);
+            }
             // Columns with a width of their own keep it if there are others to grow.
             let columns = &mut columns[range.clone()];
             let has_auto = columns.contains(&ColumnWidth::Auto);
@@ -696,6 +724,8 @@ pub struct TableContext {
     pub computed_grid_info: AtomicRefCell<Option<DetailedGridInfo<Atom>>>,
     /// Where the last full layout moved the rows from their place in the grid
     pub row_shifts: AtomicRefCell<Vec<RowShift>>,
+    /// The rows and columns with `visibility: collapse`, if there are any
+    pub(super) hidden_tracks: Option<HiddenTracks>,
     pub border_style: Option<ServoArc<Border>>,
     pub border_collapse: BorderCollapse,
     /// Whether the table uses the fixed table layout algorithm
@@ -718,7 +748,104 @@ pub struct RowShift {
     pub row: Point<f32>,
 }
 
+/// The rows and columns that `visibility: collapse` hides
+#[derive(Debug)]
+pub(super) struct HiddenTracks {
+    rows: HiddenAxis,
+    columns: HiddenAxis,
+}
+
+impl HiddenTracks {
+    /// Whether nothing of a cell is rendered. As in browsers it goes with the row that it starts in.
+    fn hides(&self, cell: &TableCell) -> bool {
+        let columns = cell.columns();
+        self.rows.is_hidden(cell.row as usize)
+            || self.columns.count_in(columns.clone()) == columns.len()
+    }
+
+    /// Whether a cell loses a part of its box
+    fn cuts(&self, cell: &TableCell) -> bool {
+        !self.hides(cell)
+            && self.rows.count_in(cell.rows()) + self.columns.count_in(cell.columns()) > 0
+    }
+}
+
+/// The number of hidden tracks before each track, and before the end
+#[derive(Debug)]
+struct HiddenAxis(Vec<usize>);
+
+impl HiddenAxis {
+    fn new(hidden: impl Iterator<Item = bool>) -> Self {
+        let mut before = vec![0];
+        before.extend(hidden.scan(0, |count, is_hidden| {
+            *count += usize::from(is_hidden);
+            Some(*count)
+        }));
+        Self(before)
+    }
+
+    fn count_in(&self, tracks: std::ops::Range<usize>) -> usize {
+        self.0[tracks.end] - self.0[tracks.start]
+    }
+
+    fn is_hidden(&self, track: usize) -> bool {
+        self.count_in(track..track + 1) > 0
+    }
+
+    fn any(&self) -> bool {
+        self.count_in(0..self.0.len() - 1) > 0
+    }
+
+    /// Whether there are visible tracks before `start` and from `end` on
+    fn is_visible_around(&self, tracks: std::ops::Range<usize>) -> (bool, bool) {
+        let after = tracks.end..self.0.len() - 1;
+        (
+            self.count_in(0..tracks.start) < tracks.start,
+            self.count_in(after.clone()) < after.len(),
+        )
+    }
+
+    /// Close up the tracks where hidden ones were, along with the spacing beside these. Returns
+    /// how much space that saves at the end, which is on the left if the tracks are `reversed`.
+    fn take_out(&self, tracks: &mut [taffy::Line<f32>], reversed: bool) -> f32 {
+        let sign = if reversed { -1.0 } else { 1.0 };
+        let (mut old_end, mut end) = (None, None);
+        for (index, track) in tracks.iter_mut().enumerate() {
+            let (start, size) = if reversed {
+                (track.end, track.end - track.start)
+            } else {
+                (track.start, track.end - track.start)
+            };
+            let gap = old_end.map_or(0.0, |old_end| start - old_end);
+            old_end = Some(start + sign * size);
+            let is_first = self.count_in(0..index) == index;
+            let new_start = match end {
+                None => start,
+                Some(end) if is_first || self.is_hidden(index) => end,
+                Some(end) => end + gap,
+            };
+            let size = if self.is_hidden(index) { 0.0 } else { size };
+            let new_end = new_start + sign * size;
+            end = Some(new_end);
+            // Tracks before the first hidden one stay exactly where they are
+            if self.count_in(0..index + 1) > 0 {
+                *track = taffy::Line {
+                    start: new_start.min(new_end),
+                    end: new_start.max(new_end),
+                };
+            }
+        }
+        let saved = old_end.zip(end).map_or(0.0, |(old, new)| old - new);
+        saved * sign
+    }
+}
+
 impl TableContext {
+    /// Whether the table is narrower than its columns are together, as some are hidden
+    pub(super) fn has_hidden_columns(&self) -> bool {
+        (self.hidden_tracks.as_ref()).is_some_and(|tracks| tracks.columns.any())
+    }
+
     /// The indices of the first and the last row of a row or row group
     fn rows_of_part(&self, part: NodeId) -> Option<(usize, usize)> {
         let is_in_part = |row: &TableRow| row.node_id == Some(part) || row.group == Some(part);
@@ -765,6 +892,34 @@ impl Node {
                     | DisplayInside::TableColumnGroup
             )
         })
+    }
+
+    /// Whether this table part has `visibility: collapse`
+    fn is_collapsed_part(&self) -> bool {
+        self.primary_styles()
+            .is_some_and(|style| style.clone_visibility() == Visibility::Collapse)
+    }
+
+    /// Whether this is a row or row group that is hidden by its own `visibility: collapse`, or by
+    /// that of the group around it
+    pub(super) fn is_in_collapsed_part(&self) -> bool {
+        self.is_collapsed_part() || self.parts_around().any(Node::is_collapsed_part)
+    }
+
+    /// Whether this is a cell in collapsed tracks only. Nothing of it is rendered, not even its
+    /// descendants with `visibility: visible`.
+    pub fn is_collapsed_cell(&self) -> bool {
+        self.flags.contains(NodeFlags::COLLAPSED_CELL) && self.is_table_cell()
+    }
+
+    /// Whether this is a cell that spans collapsed tracks. Its content is clipped.
+    pub fn is_cut_cell(&self) -> bool {
+        self.flags.contains(NodeFlags::CUT_CELL) && self.is_table_cell()
+    }
+
+    fn is_table_cell(&self) -> bool {
+        self.display_style()
+            .is_some_and(|display| display.inside() == DisplayInside::TableCell)
     }
 
     /// The row and the row group of a cell that is laid out in a table
@@ -853,6 +1008,33 @@ pub struct TableCell {
 }
 
 impl TableCell {
+    /// The indices of the rows that the cell spans
+    fn rows(&self) -> std::ops::Range<usize> {
+        self.row as usize..(self.row + self.rowspan) as usize
+    }
+
+    /// The indices of the columns that the cell spans
+    fn columns(&self) -> std::ops::Range<usize> {
+        self.column as usize..self.column as usize + self.colspan as usize
+    }
+
+    /// The area of the cell between the given tracks. A right-to-left table has its columns in
+    /// reverse order.
+    fn area(
+        &self,
+        columns: &[taffy::Line<f32>],
+        rows: &[taffy::Line<f32>],
+    ) -> Option<taffy::Rect<f32>> {
+        let (columns, rows) = (columns.get(self.columns())?, rows.get(self.rows())?);
+        let (first, last) = (columns.first()?, columns.last()?);
+        Some(taffy::Rect {
+            left: first.start.min(last.start),
+            right: first.end.max(last.end),
+            top: rows.first()?.start,
+            bottom: rows.last()?.end,
+        })
+    }
+
     /// The smallest and the largest border-box width that the cell's `min-width` and
     /// `max-width` allow, if they are lengths
     fn width_limits(&self) -> (f32, f32) {
@@ -1468,6 +1650,21 @@ pub(crate) fn build_table_context(
         };
     }
 
+    let tracks = style.grid_template_columns.as_track_list();
+    let num_tracks = tracks.map_or(0, |tracks| tracks.len());
+    let hidden_tracks = find_hidden_tracks(doc, table_root_node_id, &rows, &columns, num_tracks);
+    for cell in &cells {
+        let hides = (hidden_tracks.as_ref()).is_some_and(|tracks| tracks.hides(cell));
+        let cuts = (hidden_tracks.as_ref()).is_some_and(|tracks| tracks.cuts(cell));
+        let node = &mut doc.nodes[cell.node_id];
+        if node.flags.contains(NodeFlags::CUT_CELL) != cuts {
+            // A box that clips its content has other paint lists. The cell itself may be unchanged.
+            node.insert_damage(RestyleDamage::REBUILD_STACKING_CONTEXT);
+        }
+        node.flags.set(NodeFlags::CUT_CELL, cuts);
+        node.flags.set(NodeFlags::COLLAPSED_CELL, hides);
+    }
+
     if collapsed {
         style.size.height = style_helpers::length(0.);
         style.min_size.height = style_helpers::length(0.);
@@ -1508,6 +1705,7 @@ pub(crate) fn build_table_context(
             columns,
             computed_grid_info: AtomicRefCell::new(None),
             row_shifts: AtomicRefCell::new(Vec::new()),
+            hidden_tracks,
             border_collapse,
             border_style: first_cell_border,
             is_fixed,
@@ -1516,6 +1714,31 @@ pub(crate) fn build_table_context(
         },
         layout_children,
     )
+}
+
+/// The tracks with `visibility: collapse`. Rows are hidden along with their group, whatever their own
+/// `visibility` is. Columns only inherit it from their group, as in browsers.
+fn find_hidden_tracks(
+    doc: &BaseDocument,
+    table: NodeId,
+    rows: &[TableRow],
+    columns: &[TableColumn],
+    num_columns: usize,
+) -> Option<HiddenTracks> {
+    let is_row_hidden = |row: &TableRow| match row.node_id.or(row.group) {
+        Some(part) => doc.nodes[part].is_in_collapsed_part(),
+        // An anonymous row inherits it from the table
+        None => doc.nodes[table].is_collapsed_part(),
+    };
+    let is_column_hidden = |index: usize| {
+        let column = columns.get(index);
+        column.is_some_and(|column| doc.nodes[column.node_id].is_collapsed_part())
+    };
+    let tracks = HiddenTracks {
+        rows: HiddenAxis::new(rows.iter().map(is_row_hidden)),
+        columns: HiddenAxis::new((0..num_columns).map(is_column_hidden)),
+    };
+    (tracks.rows.any() || tracks.columns.any()).then_some(tracks)
 }
 
 /// Merges the columns that no cell starts in, and that have no size of their own, into the
@@ -1584,7 +1807,7 @@ fn collect_columns(
     };
 
     match display.inside() {
-        DisplayInside::TableColumnGroup => {
+        DisplayInside::TableColumnGroup if has_table_part(doc, node, true) => {
             let first_column = columns.len();
             let children = std::mem::take(&mut doc.nodes[node_id].children);
             for child_id in children.iter().copied() {
@@ -1595,7 +1818,8 @@ fn collect_columns(
                 column.group.get_or_insert(node_id);
             }
         }
-        DisplayInside::TableColumn => {
+        // A group without columns stands for as many as its `span`
+        DisplayInside::TableColumn | DisplayInside::TableColumnGroup => {
             let style = table_taffy_style(&node.primary_styles().unwrap(), wm);
             let span: u16 = node
                 .attr(local_name!("span"))
@@ -2053,7 +2277,114 @@ impl TableTreeWrapper<'_, '_> {
         }
         self.resolve_height_keywords(id, inputs);
         self.make_room_for_rows(id, &mut inputs);
+        // The width that the table asks for is that of all columns
+        if self.ctx.hidden_tracks.is_some() && !only_width {
+            return self.layout_visible_tracks(id, inputs);
+        }
         compute_grid_layout(self, id, inputs)
+    }
+
+    /// Lay out the grid with all of its tracks, then take out the hidden ones. They count for the
+    /// sizes of the others, but the cells are laid out with what is left (CSS 2.1 17.5.5).
+    fn layout_visible_tracks(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> LayoutOutput {
+        let ctx = Arc::clone(&self.ctx);
+        let tracks = ctx.hidden_tracks.as_ref().unwrap();
+        let run_mode = inputs.run_mode;
+        self.full_grid = Some(FullGrid {
+            cells: vec![(LayoutInput::HIDDEN, Layout::new()); ctx.cells.len()],
+            info: None,
+        });
+        // A measurement does not tell where the tracks are
+        let full = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            ..inputs
+        };
+        let mut output = compute_grid_layout(self, id, full);
+        let grid = self.full_grid.take().unwrap();
+        let Some(mut info) = grid.info else {
+            return output;
+        };
+
+        let columns = info.columns.positions.clone();
+        let rows = info.rows.positions.clone();
+        let is_rtl = ctx.style.direction.is_rtl();
+        let mut saved = Size {
+            width: tracks.columns.take_out(&mut info.columns.positions, is_rtl),
+            height: tracks.rows.take_out(&mut info.rows.positions, false),
+        };
+        if self.keeps_width {
+            saved.width = 0.0;
+        } else if is_rtl {
+            for column in &mut info.columns.positions {
+                *column = column.map(|x| x - saved.width);
+            }
+        }
+        output.size = output.size - saved;
+        if let Some(area) = &mut output.oof_positioning_area {
+            area.size = area.size - saved;
+        }
+
+        // The cells in the rows that give the table its baselines: column, baseline, bottom edge
+        let (mut first_row, mut last_row) = (Vec::new(), Vec::new());
+        for (index, (mut inputs, mut layout)) in grid.cells.into_iter().enumerate() {
+            let cell = &ctx.cells[index];
+            let old = cell.area(&columns, &rows);
+            let new = cell.area(&info.columns.positions, &info.rows.positions);
+            let (Some(old), Some(mut new)) = (old, new) else {
+                continue;
+            };
+            if tracks.rows.is_hidden(cell.row as usize) {
+                new.bottom = new.top;
+            }
+            layout.location.x += new.left - old.left;
+            layout.location.y += new.top - old.top;
+            let mut loss = Size::ZERO;
+            if tracks.columns.count_in(cell.columns()) > 0 {
+                loss.width = (old.right - old.left) - (new.right - new.left);
+            }
+            if tracks.rows.count_in(cell.rows()) > 0 {
+                loss.height = (old.bottom - old.top) - (new.bottom - new.top);
+            }
+            let cut = |size: Size<Option<f32>>| {
+                size.zip_map(loss, |size, loss| size.map(|size| (size - loss).max(0.0)))
+            };
+            layout.size = (layout.size - loss).map(|size| size.max(0.0));
+            inputs.known_dimensions = cut(inputs.known_dimensions);
+            inputs.parent_size = cut(inputs.parent_size);
+            inputs.available_space =
+                (inputs.available_space).zip_map(loss, |space, loss| space.maybe_sub(loss));
+            inputs.run_mode = run_mode;
+            let requested = inputs.requested_baselines;
+            if inputs.run_mode == RunMode::ComputeSize && requested.is_empty() {
+                continue;
+            }
+            let cell_output = self.compute_child_layout(index.into(), inputs);
+            if inputs.run_mode == RunMode::PerformLayout {
+                layout.scrollable_overflow_rect = cell_output.scrollable_overflow_rect;
+                self.set_unrounded_layout(index.into(), &layout);
+            }
+            let bottom = layout.location.y + layout.size.height;
+            let baseline = |baseline: Option<f32>| {
+                (cell.column, baseline.map(|y| layout.location.y + y), bottom)
+            };
+            if requested.first() {
+                first_row.push(baseline(cell_output.baselines.first()));
+            }
+            if requested.last() {
+                last_row.push(baseline(cell_output.baselines.last()));
+            }
+        }
+        // Those that end in a row can start in others, so they are not in the order of their columns
+        last_row.sort_by_key(|&(column, ..)| std::cmp::Reverse(column));
+        let baseline = |row: Vec<(u16, Option<f32>, f32)>| {
+            let found = row.iter().find_map(|&(_, baseline, _)| baseline);
+            found.or(row.first().map(|&(.., bottom)| bottom))
+        };
+        output.baselines = Baselines::new(baseline(first_row), baseline(last_row));
+        if run_mode == RunMode::PerformLayout {
+            *ctx.computed_grid_info.borrow_mut() = Some(info);
+        }
+        output
     }
 
     /// Replace the sizing keywords in `min-height` and `max-height`, which flex and grid containers apply
@@ -2154,7 +2485,24 @@ impl TableTreeWrapper<'_, '_> {
     }
 
     /// Lay out the grid, then apply the relative positions, which do not change it.
-    fn layout_and_move_grid(&mut self, id: taffy::NodeId, inputs: LayoutInput) -> LayoutOutput {
+    fn layout_and_move_grid(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
+        if self.ctx.hidden_tracks.is_some()
+            && let Some(height) = inputs.known_dimensions.height
+        {
+            // A height that the parent has measured is without the hidden rows, which would take
+            // their part of it once more.
+            let mut own = inputs;
+            own.known_dimensions.height = None;
+            let measure = LayoutInput {
+                run_mode: RunMode::ComputeSize,
+                axis: RequestedAxis::Both,
+                requested_baselines: RequestedBaselines::NONE,
+                ..own
+            };
+            if (self.layout_grid(id, measure).size.height - height).abs() < 0.01 {
+                inputs = own;
+            }
+        }
         self.cell_candidates.clear();
         let mut output = self.layout_grid(id, inputs);
         if inputs.run_mode == RunMode::PerformLayout {
@@ -2313,6 +2661,15 @@ impl TableTreeWrapper<'_, '_> {
     }
 
     pub(super) fn layout(&mut self, id: taffy::NodeId, mut inputs: LayoutInput) -> LayoutOutput {
+        if self.ctx.has_hidden_columns() {
+            // These parents give the table the width that they have measured, or one of their own, and
+            // do not look at the one that it is laid out with.
+            let keeps_width = self.is_flex_or_grid_item(id)
+                || self.doc.nodes[crate::dom_node_id(id)].is_out_of_flow();
+            let is_measured = inputs.run_mode == RunMode::ComputeSize;
+            self.keeps_width =
+                keeps_width && (is_measured || inputs.known_dimensions.width.is_some());
+        }
         if self.ctx.captions.is_empty() {
             return self.layout_and_move_grid(id, inputs);
         }
@@ -2328,15 +2685,31 @@ impl TableTreeWrapper<'_, '_> {
             .size
             .height
             .maybe_resolve(inputs.parent_size.height, resolve_calc_value);
+        let mut caption_width = width;
+        if self.ctx.has_hidden_columns() && !self.keeps_width {
+            let mut measure = inputs;
+            measure.known_dimensions.width = Some(width);
+            measure.run_mode = RunMode::ComputeSize;
+            measure.axis = RequestedAxis::Both;
+            measure.requested_baselines = RequestedBaselines::NONE;
+            caption_width = self.layout_grid(id, measure).size.width;
+        }
         let (top, bottom) = self.ctx.captions.split_at(self.ctx.top_caption_count);
         let is_rtl = self.ctx.style.direction.is_rtl();
-        let (above, mut candidates) =
-            layout_captions(self.doc, top, 0, width, height, is_rtl, inputs.run_mode);
+        let (above, mut candidates) = layout_captions(
+            self.doc,
+            top,
+            0,
+            caption_width,
+            height,
+            is_rtl,
+            inputs.run_mode,
+        );
         let (below, mut trailing) = layout_captions(
             self.doc,
             bottom,
             top.len() + self.ctx.cells.len(),
-            width,
+            caption_width,
             height,
             is_rtl,
             inputs.run_mode,
@@ -2711,17 +3084,22 @@ impl BaseDocument {
             return taffy::Rect::ZERO;
         };
         let inner = |is_inner: bool| if is_inner { 1.0 } else { 0.0 };
-        let last_column = cell.column as usize + cell.colspan as usize;
-        let start = inner(cell.column > 0);
         let columns = ctx.style.grid_template_columns.as_track_list();
-        let end = inner(columns.is_some_and(|columns| last_column < columns.len()));
+        let columns = columns.map_or(0, |columns| columns.len());
+        let mut inline = (cell.column > 0, cell.columns().end < columns);
+        let mut block = (cell.row > 0, cell.rows().end < ctx.rows.len());
+        if let Some(tracks) = &ctx.hidden_tracks {
+            inline = tracks.columns.is_visible_around(cell.columns());
+            block = tracks.rows.is_visible_around(cell.rows());
+        }
+        let (start, end) = (inner(inline.0), inner(inline.1));
         let is_rtl = ctx.style.direction.is_rtl();
         let (left, right) = if is_rtl { (end, start) } else { (start, end) };
         let sides = table_wm(self, table.id).physical_rect(taffy::Rect {
             left,
             right,
-            top: inner(cell.row > 0),
-            bottom: inner(((cell.row + cell.rowspan) as usize) < ctx.rows.len()),
+            top: inner(block.0),
+            bottom: inner(block.1),
         });
         let gap = self.table_gap(table);
         let before = gap.map(|gap| (gap / 2.0).ceil());
@@ -2876,6 +3254,10 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
     }
 
     fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
+        if let Some(grid) = &mut self.full_grid {
+            grid.cells[usize::from(node_id)].1 = *layout;
+            return;
+        }
         let node_id = crate::taffy_node_id(self.ctx.cells[usize::from(node_id)].node_id);
         let mut layout = *layout;
         layout.location.y += self.grid_offset;
@@ -2889,6 +3271,19 @@ impl taffy::LayoutPartialTree for TableTreeWrapper<'_, '_> {
         inputs: taffy::tree::LayoutInput,
     ) -> taffy::LayoutOutput {
         let index = usize::from(node_id);
+        let mut inputs = inputs;
+        if let Some(grid) = &mut self.full_grid
+            && inputs.run_mode == RunMode::PerformLayout
+        {
+            grid.cells[index].0 = inputs;
+            // The cells of a long table need not be measured once more
+            let known = inputs.known_dimensions;
+            if let (Some(width), Some(height)) = (known.width, known.height) {
+                return LayoutOutput::from_outer_size(Size { width, height });
+            }
+            inputs.requested_baselines = RequestedBaselines::NONE;
+            inputs.run_mode = RunMode::ComputeSize;
+        }
         let cell = &self.ctx.cells[index];
         let node_id = crate::taffy_node_id(cell.node_id);
         if let Some(height) = cell.height
@@ -2963,6 +3358,10 @@ impl taffy::LayoutGridContainer for TableTreeWrapper<'_, '_> {
         _node_id: taffy::NodeId,
         detailed_grid_info: DetailedGridInfo<Atom>,
     ) {
+        if let Some(grid) = &mut self.full_grid {
+            grid.info = Some(detailed_grid_info);
+            return;
+        }
         *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
     }
 }

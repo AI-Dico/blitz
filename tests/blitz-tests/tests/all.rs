@@ -166,6 +166,7 @@ mod table_anonymous_cells;
 mod table_box_sizes;
 mod table_caption;
 mod table_changes;
+mod table_collapsed_tracks;
 mod table_column_widths;
 mod table_min_width;
 mod table_positioned_parts;

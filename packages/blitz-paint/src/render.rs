@@ -79,7 +79,8 @@ impl<'a> PhysicalTracks<'a> {
         let reversed = positions
             .first()
             .zip(positions.last())
-            .is_some_and(|(first, last)| first.start > last.start);
+            // Collapsed tracks are empty, and can start where another one does
+            .is_some_and(|(first, last)| first.start > last.start || first.end > last.end);
         Self {
             positions,
             reversed,
@@ -405,6 +406,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let clips_both_axes = element.and_then(|e| e.raster_image_data()).is_some()
             || element.and_then(|e| e.sub_doc_data()).is_some()
             || element.and_then(|e| e.text_input_data()).is_some()
+            || node.is_cut_cell()
             || contain_paint;
         if clips_both_axes {
             return BlitzPoint { x: true, y: true };

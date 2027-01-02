@@ -345,6 +345,8 @@ impl BaseDocument {
                 let entries_base = entries.len();
                 let mut lifted_base = self.scratch.keyed_children.len();
                 if !owned_here(self, child_id) {
+                } else if is_table && self.nodes[child_id].is_collapsed_cell() {
+                    self.build_unpainted(child_id);
                 } else if is_table
                     && let Some(part) = self.positioned_part_around(node_id, child_id)
                 {
@@ -416,7 +418,11 @@ impl BaseDocument {
                     next_hoisted += 1;
                     if is_table && let Some(part) = self.positioned_part_around(node_id, hoisted_id)
                     {
-                        self.build_in_positioned_part(hoisted_id, part, &mut parts);
+                        if self.nodes[part].is_in_collapsed_part() {
+                            self.build_unpainted(hoisted_id);
+                        } else {
+                            self.build_in_positioned_part(hoisted_id, part, &mut parts);
+                        }
                         continue;
                     }
                     self.attach_hoisted_past_parent(
@@ -566,6 +572,13 @@ impl BaseDocument {
             .chain(part.parts_around())
             .find(is_positioned)
             .map(|part| part.id)
+    }
+
+    /// Keep the lists of a box up to date that is in none itself, as it is not painted.
+    fn build_unpainted(&mut self, child_id: NodeId) {
+        let is_sc_root = self.nodes[child_id].is_stacking_context_root(false);
+        let mut entries = ThinVec::new();
+        self.build_paint_tree_impl(child_id, (!is_sc_root).then_some(&mut entries));
     }
 
     /// Visit a child of a table for the positioned row or row group that it is in, which has no
@@ -727,6 +740,7 @@ impl Node {
             || !matches!(box_style.overflow_x, Overflow::Visible)
             || !matches!(box_style.overflow_y, Overflow::Visible)
             || box_style.slow_clone_contain().contains(Contain::PAINT)
+            || self.is_cut_cell()
             || self.element_data().is_some_and(|e| {
                 e.raster_image_data().is_some()
                     || e.sub_doc_data().is_some()
