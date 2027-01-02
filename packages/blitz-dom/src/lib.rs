@@ -53,6 +53,7 @@ mod iframe;
 mod layout;
 mod media;
 mod mutator;
+mod paint_bounds;
 mod query_selector;
 /// The rendering mode a document is in.
 pub mod quirks;

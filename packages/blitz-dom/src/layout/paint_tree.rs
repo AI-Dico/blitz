@@ -26,6 +26,25 @@ use style::values::computed::{Display, Float};
 use style::values::specified::box_::DisplayInside;
 use taffy::{Point, Rect};
 
+/// A fixed-position box whose containing block is the root element is
+/// positioned against the viewport and does not scroll with it: this cancels the
+/// scroll that the root element applies to its children.
+/// A fixed box contained by a transformed ancestor scrolls with it.
+fn fixed_offset(tree: &NodeTree, child: &Node) -> Point<f32> {
+    if !child.is_fixed_to_viewport() {
+        return Point::ZERO;
+    }
+    let Some(cb) = child.containing_block().and_then(|id| tree.get(id)) else {
+        return Point::ZERO;
+    };
+    let scroll_offset = *cb.scroll_offset();
+    let viewport_scroll = tree.viewport_scroll();
+    Point {
+        x: scroll_offset.x as f32 + viewport_scroll.x as f32,
+        y: scroll_offset.y as f32 + viewport_scroll.y as f32,
+    }
+}
+
 /// Offset of the hoisted child `child_id` from the border box of its
 /// stacking-context root `sc_root_id`, excluding the child's own
 /// `final_layout().location`: the sum of `location - scroll_offset` of every
@@ -36,21 +55,8 @@ use taffy::{Point, Rect};
 /// child by `resolve_layout_children`, anonymous blocks included).
 pub fn hoisted_child_position(tree: &NodeTree, sc_root_id: NodeId, child_id: NodeId) -> Point<f32> {
     let child = &tree[child_id];
-    let mut position = Point::ZERO;
+    let mut position = fixed_offset(tree, child);
     let mut current = child.containing_block();
-
-    // A fixed-position box whose containing block is the root element is
-    // positioned against the viewport and does not scroll with it: cancel the
-    // scroll the walk below (or the stacking-context root itself) applies.
-    // A fixed box contained by a transformed ancestor scrolls with it.
-    if child.is_fixed_to_viewport()
-        && let Some(cb) = current.and_then(|id| tree.get(id))
-    {
-        let scroll_offset = *cb.scroll_offset();
-        let viewport_scroll = tree.viewport_scroll();
-        position.x += scroll_offset.x as f32 + viewport_scroll.x as f32;
-        position.y += scroll_offset.y as f32 + viewport_scroll.y as f32;
-    }
 
     while let Some(id) = current {
         if id == sc_root_id {
@@ -89,6 +95,9 @@ pub struct HoistedPaintChild {
 struct HoistedChildClip {
     /// The innermost box that clips the child on its way to the stacking-context root. All boxes
     /// that do are between this one and the root, on the containing block chain.
+    ///
+    /// The child itself, if it is fixed and the `clip` of boxes that it is in applies. They need not
+    /// be on that chain.
     clipped_by: NodeId,
     /// The same as `position` for [`StackingContext::clip`]
     rect: Cell<(u64, KurboRect)>,
@@ -135,6 +144,37 @@ impl HoistedPaintChild {
         let Some(mut node) = self.clipped_by().and_then(|id| tree.get(id)) else {
             return;
         };
+        if node.id == self.node_id {
+            for around in node.clips_around_fixed() {
+                let mut position = hoisted_child_position(tree, sc_root_id, around.id);
+                // There can be a fixed box between that one and the root.
+                let chain = std::iter::successors(around.containing_block(), |id| {
+                    tree.get(*id).and_then(|node| node.containing_block())
+                });
+                for id in chain.take_while(|id| *id != sc_root_id) {
+                    let offset = tree.get(id).map(|node| fixed_offset(tree, node));
+                    position = position + offset.unwrap_or(Point::ZERO);
+                }
+                let location = around.visual_location();
+                let position = Vec2::new(
+                    (position.x + location.x) as f64,
+                    (position.y + location.y) as f64,
+                );
+                if let Some(rect) = around.css_clip_rect() {
+                    visit(AncestorClip {
+                        node: around,
+                        position,
+                        rect: rect + position,
+                        is_overflow: false,
+                    });
+                }
+            }
+            let outer = node.containing_block().filter(|&id| id != sc_root_id);
+            let Some(outer) = outer.and_then(|id| tree.get(id)) else {
+                return;
+            };
+            node = outer;
+        }
         let position = hoisted_child_position(tree, sc_root_id, node.id);
         let mut position = Vec2::new(position.x as f64, position.y as f64);
         let mut content = self.node_id;
@@ -586,6 +626,12 @@ impl BaseDocument {
                 self.scratch.keyed_children.append(&mut boxes);
             }
 
+            let keyed = &self.scratch.keyed_children[keyed_base..];
+            let clipped = keyed.iter().filter(|(_, child)| child.clip.is_some());
+            let clipped: ThinVec<_> = clipped.map(|(_, child)| child.clone()).collect();
+            let clipped = (!clipped.is_empty()).then(|| StackingContext::from_children(clipped));
+            self.nodes[node_id].clipped_paint_children = clipped.map(Box::new);
+
             let mut paint_children = self.nodes[node_id]
                 .paint_children
                 .borrow_mut()
@@ -818,13 +864,20 @@ impl BaseDocument {
             },
         );
 
-        let z_index = self.nodes[child_id].z_index();
+        let node = &self.nodes[child_id];
+        let z_index = node.z_index();
+        let mut child = HoistedPaintChild::new(child_id, z_index);
+        if node.position() == Position::Fixed && node.clips_around_fixed().next().is_some() {
+            child.clip = Some(Box::new(HoistedChildClip {
+                clipped_by: child_id,
+                rect: Cell::new((0, UNCLIPPED)),
+            }));
+        }
         // A static table owns the boxes that its positioned rows contain.
         if z_index != 0 || !is_layer_root {
-            entries.push(HoistedPaintChild::new(child_id, z_index));
+            entries.push(child);
         } else {
-            let paint_order = node_to_paint_order(&self.nodes[child_id], is_flex_or_grid);
-            let child = HoistedPaintChild::new(child_id, 0);
+            let paint_order = node_to_paint_order(node, is_flex_or_grid);
             self.scratch.keyed_children.push((paint_order, child));
         }
     }
@@ -866,6 +919,17 @@ impl Node {
         };
         let clipped = self.clipped_axes();
         style.clone_position() != Position::Static || clipped.x || clipped.y
+    }
+
+    /// The boxes around this fixed box, up to its containing block, whose `clip` property applies. It
+    /// clips all descendants, as opposed to `overflow`.
+    fn clips_around_fixed(&self) -> impl Iterator<Item = &Node> {
+        let containing_block = self.containing_block();
+        let parent = |node: &Node| node.layout_parent.get();
+        std::iter::successors(parent(self), move |id| parent(self.tree().get(*id)?))
+            .take_while(move |id| Some(*id) != containing_block)
+            .filter_map(|id| self.tree().get(id))
+            .filter(|node| node.css_clip_rect().is_some())
     }
 
     fn is_positioned(&self) -> bool {

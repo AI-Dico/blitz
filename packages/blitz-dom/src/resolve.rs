@@ -21,6 +21,7 @@ thread_local! {
 
 use taffy::AvailableSpace;
 
+use crate::paint_bounds::filter_reach;
 use crate::{
     BaseDocument,
     document::DocumentFlags,
@@ -221,9 +222,11 @@ impl BaseDocument {
         timer.print_times(&format!("Resolve({}): ", self.id()));
     }
 
-    fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> Rect {
+    /// Returns the scrollable overflow and the paint bounds of the box, in the coordinates of its
+    /// containing block.
+    fn resolve_transforms(&mut self, node_id: NodeId, resolve_all: bool) -> (Rect, Rect) {
         if !self.nodes.contains_key(node_id) {
-            return Rect::ZERO;
+            return (Rect::ZERO, Rect::ZERO);
         }
 
         let scale = self.viewport.scale_f64();
@@ -253,8 +256,10 @@ impl BaseDocument {
                 transform *= *t
             }
 
-            let overflow = *node.scrollable_overflow();
-            return transform.transform_rect_bbox(overflow);
+            return (
+                transform.transform_rect_bbox(*node.scrollable_overflow()),
+                transform.transform_rect_bbox(node.layout_data().paint_bounds),
+            );
         }
 
         let transform = self.nodes[node_id].set_transform(scale as f32);
@@ -262,6 +267,7 @@ impl BaseDocument {
         let w = self.nodes[node_id].final_layout().size.width as f64 * scale;
         let h = self.nodes[node_id].final_layout().size.height as f64 * scale;
         let mut overflow = Rect::new(0.0, 0.0, w, h);
+        let mut paint_bounds = self.nodes[node_id].own_paint_bounds(scale);
 
         let layout_children = std::mem::take(self.nodes[node_id].layout_children.get_mut());
 
@@ -273,8 +279,19 @@ impl BaseDocument {
                 if self.nodes[child_id].is_out_of_flow() {
                     continue;
                 }
-                let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
+                let (child_rect_in_self, mut child_paint_bounds) =
+                    self.resolve_transforms(child_id, resolve_all);
+                // Scrolling shifts a sticky box within its containing block.
+                let child = &self.nodes[child_id];
+                if child.flags.contains(NodeFlags::IS_STICKY)
+                    || child.layout_data().sticky_source.is_some()
+                {
+                    let size = self.nodes[node_id].final_layout().size;
+                    let size = size.map(|it| it as f64 * scale);
+                    child_paint_bounds = child_paint_bounds.inflate(size.width, size.height);
+                }
                 overflow = overflow.union(child_rect_in_self);
+                paint_bounds = paint_bounds.union(child_paint_bounds);
             }
         }
         let hoisted_children =
@@ -283,8 +300,10 @@ impl BaseDocument {
             if !self.nodes.contains_key(child_id) {
                 continue;
             }
-            let child_rect_in_self = self.resolve_transforms(child_id, resolve_all);
+            let (child_rect_in_self, child_paint_bounds) =
+                self.resolve_transforms(child_id, resolve_all);
             overflow = overflow.union(child_rect_in_self);
+            paint_bounds = paint_bounds.union(child_paint_bounds);
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
         for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
@@ -292,11 +311,18 @@ impl BaseDocument {
             if self.nodes[pseudo].is_out_of_flow() {
                 continue;
             }
-            let child_rect_in_self = self.resolve_transforms(pseudo, resolve_all);
+            let (child_rect_in_self, child_paint_bounds) =
+                self.resolve_transforms(pseudo, resolve_all);
             overflow = overflow.union(child_rect_in_self);
+            paint_bounds = paint_bounds.union(child_paint_bounds);
         }
 
+        let reach = (self.nodes[node_id].primary_styles()).map_or(0.0, |it| filter_reach(&it));
+        let reach = reach as f64 * scale.max(1.0);
+        paint_bounds = paint_bounds.inflate(reach, reach);
+
         *self.nodes[node_id].scrollable_overflow_mut() = overflow;
+        self.nodes[node_id].layout_data_mut().paint_bounds = paint_bounds;
         *self.nodes[node_id].layout_children.get_mut() = layout_children;
 
         let scaled_x = self.nodes[node_id].final_layout().location.x as f64 * scale;
@@ -308,7 +334,10 @@ impl BaseDocument {
             Affine::translate((scaled_x, scaled_y))
         };
 
-        full.transform_rect_bbox(overflow)
+        (
+            full.transform_rect_bbox(overflow),
+            full.transform_rect_bbox(paint_bounds),
+        )
     }
 
     /// Ensure that the layout_children field is populated for all nodes

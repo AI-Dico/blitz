@@ -89,6 +89,13 @@ fn paints_and_hits_inside_the_clips_only() {
         ("rtl", "<div id=r><div id=k style='direction:rtl;margin-left:150px'><div id=c></div></div></div>", &[(160, 25), (240, 25)], &[(140, 25), (100, 25), (200, 100)]),
         ("clip", "<div id=r><div id=k style='overflow:visible;position:absolute;clip:rect(10px,60px,auto,5px)'><div id=c></div></div></div>", &[(7, 12), (58, 48)], &[(2, 25), (70, 25), (30, 5), (30, 100)]),
         ("clip of a rounded box", "<div id=r><div id=k style='overflow:visible;border-radius:25px;position:absolute;clip:rect(10px,60px,auto,5px)'><div id=c></div></div></div>", &[(7, 12), (7, 47)], &[(2, 25), (70, 25), (30, 5), (30, 100)]),
+        ("fixed in a clip", "<div id=r><div id=k style='overflow:visible;position:absolute;height:100px;clip:rect(0,50px,50px,0)'><div id=c style='position:fixed;left:40px;top:10px;width:20px;height:20px'></div></div></div>", &[(45, 20)], &[(55, 20), (35, 20)]),
+        ("fixed in a clip, auto", "<div id=r><div id=k style='overflow:visible;position:absolute;height:100px;clip:rect(0,50px,50px,0)'><div id=c style='position:fixed;z-index:auto;left:40px;top:10px;width:20px;height:20px'></div></div></div>", &[(45, 20)], &[(55, 20), (35, 20)]),
+        ("fixed in a clip in an overflow", "<div id=r><div style='position:relative;overflow:hidden;width:5px;height:5px'><div id=k style='overflow:visible;position:absolute;height:100px;clip:rect(0,50px,50px,0)'><div id=c style='position:fixed;left:40px;top:10px;width:20px;height:20px'></div></div></div></div>", &[(45, 20)], &[(55, 20), (35, 20)]),
+        ("fixed in fixed in a clip", "<div id=r><div id=k style='overflow:visible;position:absolute;height:100px;clip:rect(0,50px,50px,0)'><div style='position:fixed;left:0;top:0'><div id=c style='position:fixed;left:40px;top:10px;width:20px;height:20px'></div></div></div></div>", &[(45, 20)], &[(55, 20), (35, 20)]),
+        ("fixed in a transform in a clip", "<div id=r><div id=k style='overflow:visible;position:absolute;height:100px;clip:rect(0,50px,50px,0)'><div style='transform:translate(-60px)'><div><div id=c style='position:fixed;left:80px;top:10px;width:20px;height:20px'></div></div></div></div></div>", &[(30, 20)], &[(45, 20), (90, 20)]),
+        ("fixed in a clip in a container", "<div id=r><div id=k style='contain:paint;height:100px'><div style='position:absolute;width:200px;height:50px;clip:rect(0,200px,20px,0)'><div id=c style='position:fixed;left:90px;top:10px;width:20px;height:20px'></div></div></div></div>", &[(95, 15)], &[(105, 15), (95, 25)]),
+        ("fixed in a static box", "<div id=r><div id=k style='overflow:visible;clip:rect(0,50px,50px,0)'><div id=c style='position:fixed;left:55px;top:10px;width:20px;height:20px'></div></div></div>", &[(60, 20)], &[(45, 20)]),
         ("flex item", "<div id=r><div id=k style='display:flex'><div id=c style='position:static;flex:none'></div></div></div>", &[(50, 25)], &[(150, 25), (50, 100)]),
         ("grid item", "<div id=r><div id=k style='display:grid'><div id=c style='position:static;opacity:.999'></div></div></div>", &[(50, 25)], &[(150, 25), (50, 100)]),
         ("transform", "<div id=r><div id=k><div id=c style='transform:translate(20px,20px)'></div></div></div>", &[(50, 35)], &[(10, 10), (150, 25), (50, 100)]),
@@ -180,14 +187,14 @@ fn layers_are_shared_and_only_for_boxes_that_are_cut() {
                 &child("width:9px")
                     .replace("></", "><p style='position:relative;z-index:1'></p></"),
             ),
-            2,
+            1,
         ),
         (
             clipped(
                 "",
                 "<table><td style='position:relative;z-index:1;width:9px;height:9px'></table>",
             ),
-            2,
+            1,
         ),
         (clipped("", &child("transform:scale(9)")), 2),
         (clipped("", &child("filter:blur(9px)")), 2),
@@ -196,12 +203,15 @@ fn layers_are_shared_and_only_for_boxes_that_are_cut() {
             2,
         ),
         (
-            clipped("", &child("width:9px").replace("></", "><p></p></")),
+            clipped(
+                "",
+                &child("width:9px").replace("></", "><p style='width:900px;height:9px'></p></"),
+            ),
             2,
         ),
         (clipped("", &child("width:9px;display:list-item")), 2),
         // An `svg` has a clip of its own.
-        (clipped("", &child("width:9px").replace("div", "svg")), 3),
+        (clipped("", &child("width:900px").replace("div", "svg")), 3),
     ] {
         let mut doc = load(&content);
         assert_eq!(clip_layers(&mut doc), expected, "{content}");
@@ -262,6 +272,40 @@ fn culling_and_bounds_follow_the_clips() {
     assert_eq!(clip_layers(&mut doc), 1);
 }
 
+/// Cells in a positioned row are painted for the row, which has the `z-index` that counts.
+#[test]
+fn clips_in_positioned_table_rows() {
+    let mut wrong = Vec::new();
+    for row in [
+        "position:sticky;top:0",
+        "position:relative;z-index:0",
+        "position:relative;z-index:1",
+        "position:relative;z-index:-1",
+        "position:relative",
+    ] {
+        for table in ["position:relative", "", "position:relative;z-index:1"] {
+            for clip in [
+                "overflow:hidden",
+                "overflow:hidden;border-radius:1px",
+                "position:absolute;clip:rect(0,50px,30px,0)",
+            ] {
+                let mut doc = load(&format!(
+                    "<div id=r><table style='pointer-events:none;{table}'><tr style='{row}'><td style='height:30px;pointer-events:none'><div style='width:50px;height:30px;{clip}'>\
+                     <div id=c style='z-index:2;width:150px;height:60px;pointer-events:auto'></div></div></td></tr></table></div>"
+                ));
+                let image = render(&mut doc, 1);
+                for (point, expected) in [((25, 15), true), ((100, 15), false), ((25, 45), false)] {
+                    let found = at(&doc, &image, 1, point);
+                    if found != (expected, expected) {
+                        wrong.push((row, table, clip, point, found));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "(painted, hit): {wrong:#?}");
+}
+
 /// The same pixels and hits as a fresh document
 fn assert_like_fresh(doc: &mut BaseDocument, markup: &str, context: &str) {
     let mut fresh = load(markup);
@@ -297,7 +341,20 @@ fn changes_give_the_result_of_a_fresh_document() {
             &["relative", "static", "absolute", "fixed"],
         ),
         ("c", "opacity", &["1", "0.5"]),
+        (
+            "fixed",
+            "clip",
+            &[
+                "auto",
+                "rect(5px, 50px, 30px, 5px)",
+                "rect(5px, 90px, 80px, 50px)",
+            ],
+        ),
     ] {
+        let (target, child) = match target {
+            "fixed" => ("k", "<div id=c style='position:fixed;left:0;top:0'>"),
+            _ => (target, "<div id=c>"),
+        };
         let base = match property {
             "clip" => "position:absolute;overflow:visible;",
             "contain" => "overflow:visible;",
@@ -305,7 +362,9 @@ fn changes_give_the_result_of_a_fresh_document() {
         };
         let markup = |value: &str| {
             let style = format!("id={target} style='{base}{property}:{value}'");
-            BOXES.replace(&format!("id={target}"), &style)
+            BOXES
+                .replace("<div id=c>", child)
+                .replace(&format!("id={target}"), &style)
         };
         for &from in values {
             for &to in values.iter().filter(|&&to| to != from) {
@@ -363,6 +422,54 @@ fn the_clip_of_a_scroller_stays_in_place() {
         doc.resolve_at_time_origin();
         assert_eq!(shown(&mut doc, (beside(90), 45)), (true, true), "{name}");
         assert_eq!(shown(&mut doc, (beside(90), 55)), (false, false), "{name}");
+    }
+}
+
+#[test]
+fn a_clip_around_a_fixed_box_scrolls() {
+    let mut doc = load(
+        "<div style='position:absolute;top:100px;width:100px;height:100px;clip:rect(0,50px,50px,0)'>\
+         <div id=c style='position:fixed;z-index:auto;left:10px;top:10px;height:80px'></div></div><p style='height:900px'></p>",
+    );
+    for (by, top) in [(0.0, None), (50.0, Some(50)), (30.0, Some(20))] {
+        doc.scroll_viewport_by(0.0, -by);
+        doc.resolve_at_time_origin();
+        let image = render(&mut doc, 1);
+        for y in (5..100).step_by(10) {
+            let shown = top.is_some_and(|top| (top.max(10)..90.min(top + 50)).contains(&y));
+            assert_eq!(at(&doc, &image, 1, (30, y)), (shown, shown), "{top:?} {y}");
+            assert_eq!(at(&doc, &image, 1, (60, y)), (false, false), "{top:?} {y}");
+        }
+    }
+}
+
+#[test]
+fn a_clip_in_a_fixed_box_does_not_scroll() {
+    let mut doc = load(
+        "<div style='position:fixed;left:0;top:0'><div style='position:absolute;width:100px;height:100px;clip:rect(0,50px,50px,0)'>\
+         <div id=c style='position:fixed;left:10px;top:10px;height:80px'></div></div></div><p style='height:900px'></p>",
+    );
+    for by in [0.0, 30.0] {
+        doc.scroll_viewport_by(0.0, -by);
+        doc.resolve_at_time_origin();
+        let image = render(&mut doc, 1);
+        assert_eq!(at(&doc, &image, 1, (30, 45)), (true, true), "{by}");
+        assert_eq!(at(&doc, &image, 1, (30, 55)), (false, false), "{by}");
+    }
+}
+
+#[test]
+fn empty_clips_take_no_hits() {
+    for (k, c) in [
+        ("", ""),
+        ("", "z-index:auto;position:static"),
+        ("height:0;width:50px", ""),
+    ] {
+        let doc = load(&format!(
+            "<div id=r><div id=k style='width:0;{k}'><div id=c style='{c}'></div></div></div>"
+        ));
+        let hit = doc.hit(0.0, 0.0).map(|hit| hit.node_id);
+        assert_ne!(hit, Some(id(&doc, "#c")), "{k} {c}");
     }
 }
 

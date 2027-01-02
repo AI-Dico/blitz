@@ -168,6 +168,9 @@ pub struct LayoutData {
     pub(crate) sticky_source: Option<NodeId>,
     pub(crate) flattened_sticky_offset: crate::Point<f32>,
     pub scrollable_overflow: KurboRect,
+    /// The bounds of what the box and its content paint, in device pixels relative to the border
+    /// box. See `paint_bounds.rs`.
+    pub paint_bounds: KurboRect,
     /// The writing mode this node's layout algorithm ran in (the root takes it from `<body>`),
     /// recorded by the layout pass for CSSOM geometry lookups.
     #[cfg(feature = "writing-mode")]
@@ -185,6 +188,7 @@ impl LayoutData {
             sticky_source: None,
             flattened_sticky_offset: crate::Point { x: 0.0, y: 0.0 },
             scrollable_overflow: KurboRect::ZERO,
+            paint_bounds: KurboRect::ZERO,
             #[cfg(feature = "writing-mode")]
             writing_mode: stylo_taffy::WritingMode::empty(),
         }

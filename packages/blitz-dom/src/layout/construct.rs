@@ -810,6 +810,7 @@ impl BaseDocument {
         reset_construction(node);
         node.paint_children.get_mut().take();
         node.stacking_context = None;
+        node.clipped_paint_children = None;
         node.sc_contribution_cache.get_mut().clear();
         if let Some(el) = node.element_data_mut() {
             el.layout_data = None;

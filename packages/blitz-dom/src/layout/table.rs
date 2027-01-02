@@ -960,7 +960,7 @@ impl Node {
     }
 
     #[inline]
-    pub(super) fn table_context(&self) -> Option<&TableContext> {
+    pub(crate) fn table_context(&self) -> Option<&TableContext> {
         if self.flags.is_table_root()
             && let SpecialElementData::TableRoot(table) = &self.element_data()?.special_data
         {

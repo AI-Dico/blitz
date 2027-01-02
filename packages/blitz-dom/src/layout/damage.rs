@@ -7,6 +7,7 @@ use super::counters::uses_counters;
 use crate::document::PendingImage;
 use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
+use crate::paint_bounds::has_repaint_only_reach;
 use crate::stylo::BlitzNode;
 use crate::tree::NodeTree;
 use crate::{
@@ -79,6 +80,15 @@ impl BaseDocument {
             )
         };
         let mut damage = own_damage;
+        // The boxes around have to know how far it paints.
+        if !own_damage.is_empty()
+            && !own_damage.contains(RestyleDamage::RECALCULATE_OVERFLOW)
+            && self.nodes[node_id]
+                .primary_styles()
+                .is_some_and(|style| has_repaint_only_reach(&style))
+        {
+            damage.insert(RestyleDamage::RECALCULATE_OVERFLOW);
+        }
 
         // Stylo skips descendants of display:none. A subtree moved here can
         // still have styles from its previous parent, which would prevent

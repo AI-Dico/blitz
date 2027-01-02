@@ -113,6 +113,7 @@ mod oof_static_position;
 mod outset_box_shadow_shape;
 mod overflow_propagation;
 mod overscroll_behavior;
+mod paint_culling;
 mod paint_order;
 mod paint_scene_zoom;
 mod paint_tree_bench;

@@ -25,7 +25,7 @@ use crate::{CustomWidgetSceneMap, SELECTION_COLOR};
 use anyrender::{AntiAliasing, PaintScene, Scene};
 use blitz_dom::node::{
     LegendGeometry, ListItemLayout, ListItemLayoutPosition, Marker, NodeData, NodeFlags,
-    RasterImageData, SpecialElementData, TextInputData, TextLayout, TextNodeData, TextOverflowCut,
+    RasterImageData, TextInputData, TextLayout, TextNodeData, TextOverflowCut,
 };
 use blitz_dom::{
     AncestorClip, BaseDocument, ElementData, HoistedPaintChild, Node, NodeId, StackingContext,
@@ -563,13 +563,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         };
 
         // Don't render things that are out of view
-        let overflow = *node.scrollable_overflow();
+        let paint_bounds = *node.paint_bounds();
         let transform = self.node_transform(node, parent_style_transform);
         let screen_transform = Affine::translate(Vec2 {
             x: -self.initial_x,
             y: -self.initial_y,
         }) * transform;
-        let screen_bbox = screen_transform.transform_rect_bbox(overflow.union(border_box));
+        let screen_bbox = screen_transform.transform_rect_bbox(paint_bounds.union(border_box));
 
         // Cull elements that fall entirely outside the current clip rectangle. In addition to
         // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
@@ -601,9 +601,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
 
         // Optimise zero-area (/very small area) clips by not rendering at all
         let clip_area = content_box_size.width * content_box_size.height;
-        let overflow_area =
-            node.scrollable_overflow().width() * node.scrollable_overflow().height();
-        if should_clip && clip_area < 0.01 && overflow_area < 0.01 {
+        if should_clip && clip_area < 0.01 && paint_bounds.area() < 0.01 {
             return;
         }
 
@@ -1727,7 +1725,29 @@ impl ElementCx<'_, '_> {
 
         // Regular children
         if let Some(children) = &*self.node.paint_children.borrow() {
-            for child_id in children {
+            let all_clipped = self.node.clipped_paint_children.as_deref();
+            let mut clipped = all_clipped.iter().flat_map(|it| &it.children).peekable();
+            let mut children = children.iter().peekable();
+            while let Some(child_id) = children.next() {
+                if let Some(all_clipped) = all_clipped
+                    && let Some(first) = clipped.next_if(|it| it.node_id == *child_id)
+                {
+                    let neighbours = std::iter::from_fn(|| {
+                        let next = clipped.peek()?.node_id;
+                        children.next_if(|id| **id == next)?;
+                        clipped.next()
+                    });
+                    let run = std::iter::once(first).chain(neighbours);
+                    let run = run.filter(|child| !is_hidden(child.node_id));
+                    self.draw_hoisted_children(
+                        scene,
+                        all_clipped,
+                        run,
+                        parent_style_transform,
+                        clip_rect,
+                    );
+                    continue;
+                }
                 if is_hidden(*child_id) {
                     continue;
                 }
@@ -1804,7 +1824,11 @@ impl ElementCx<'_, '_> {
             if clip.bounds.is_zero_area() {
                 continue;
             }
-            if layers == 0 && !self.paints_within(&tree[child.node_id], position, clip.uncut) {
+            let node = &tree[child.node_id];
+            let paint_bounds = self
+                .node_transform(node, Affine::translate(position))
+                .transform_rect_bbox(*node.paint_bounds());
+            if layers == 0 && !contains_rect(clip.uncut, paint_bounds) {
                 layers = self.push_hoisted_clip(scene, clip, transform);
             }
             let bounds = transform.transform_rect_bbox(clip.bounds)
@@ -1915,30 +1939,6 @@ impl ElementCx<'_, '_> {
             push(transform.pre_translate(*position), shape);
         }
         count
-    }
-
-    /// Whether a box paints only inside of `area`. Just looks at the box itself, so the answer is
-    /// no for boxes with content.
-    fn paints_within(&self, node: &Node, position: Vec2, area: Rect) -> bool {
-        let (Some(element), Some(style)) = (node.element_data(), node.primary_styles()) else {
-            return false;
-        };
-        let size = node.final_layout().size;
-        let location = node.visual_location();
-        let origin = Point::new(location.x as f64, location.y as f64);
-        let border_box = Rect::from_origin_size(origin, (size.width as f64, size.height as f64));
-        contains_rect(area, border_box.scale_from_origin(self.scale) + position)
-            && node.paint_children.borrow().iter().flatten().next().is_none()
-            && (node.stacking_context.as_ref()).is_none_or(|it| it.children.is_empty())
-            && element.inline_layout_data.is_none()
-            && element.list_item_data.is_none()
-            && matches!(element.special_data, SpecialElementData::None)
-            // The borders of a cell can reach out of it
-            && style.clone_display().inside() != DisplayInside::TableCell
-            && node.transform().is_none()
-            && style.get_effects().filter.0.is_empty()
-            && style.get_effects().box_shadow.0.is_empty()
-            && !has_outline(&style)
     }
 
     #[cfg(feature = "svg")]

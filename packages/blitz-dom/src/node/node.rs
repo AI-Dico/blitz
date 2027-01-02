@@ -56,9 +56,12 @@ pub(crate) const UNCLIPPED: KurboRect = KurboRect {
     y1: f64::INFINITY,
 };
 
-/// Whether a point is inside of a clip or on its edge
+/// Whether a point is inside of a clip or on its edge. Nothing is in an empty one.
 fn clip_contains(clip: KurboRect, x: f32, y: f32) -> bool {
-    (clip.x0..=clip.x1).contains(&(x as f64)) && (clip.y0..=clip.y1).contains(&(y as f64))
+    clip.x0 < clip.x1
+        && clip.y0 < clip.y1
+        && (clip.x0..=clip.x1).contains(&(x as f64))
+        && (clip.y0..=clip.y1).contains(&(y as f64))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +189,8 @@ pub struct Node {
     /// The same as layout_children, but sorted by z-index
     pub paint_children: RefCell<Option<ThinVec<NodeId>>>,
     pub stacking_context: Option<Box<StackingContext>>,
+    /// Those of `paint_children` that boxes in between clip, in the same order
+    pub clipped_paint_children: Option<Box<StackingContext>>,
     /// The hoisted entries this node's subtree pushed into the enclosing
     /// stacking context on its last (non-skipped) paint-tree build. Replayed
     /// when the subtree is skipped as clean. Empty for stacking-context roots.
@@ -496,6 +501,12 @@ impl Node {
         &self.layout_data().scrollable_overflow
     }
 
+    /// The bounds of what the box and its content paint, like [`Self::scrollable_overflow`]
+    #[inline]
+    pub fn paint_bounds(&self) -> &KurboRect {
+        &self.layout_data().paint_bounds
+    }
+
     #[inline]
     pub fn scrollable_overflow_mut(&mut self) -> &mut KurboRect {
         &mut self.layout_data_mut().scrollable_overflow
@@ -645,6 +656,7 @@ impl Node {
             anonymous_blocks: ThinVec::new(),
             paint_children: RefCell::new(None),
             stacking_context: None,
+            clipped_paint_children: None,
             sc_contribution_cache: RefCell::new(ThinVec::new()),
 
             flags: NodeFlags::empty(),
@@ -2006,8 +2018,8 @@ impl Node {
             x = (p.x / scale) as f32;
             y = (p.y / scale) as f32;
         }
-        // `clip` is for the whole box, and a box clipped to nothing is not painted.
-        if (self.css_clip_rect()).is_some_and(|it| it.is_zero_area() || !clip_contains(it, x, y)) {
+        // `clip` is for the whole box.
+        if (self.css_clip_rect()).is_some_and(|it| !clip_contains(it, x, y)) {
             return None;
         }
         let (unscrolled_x, unscrolled_y) = (x, y);
@@ -2074,7 +2086,10 @@ impl Node {
             && y >= (overflow.y0 / scale) as f32
             && y <= (overflow.y1 / scale) as f32;
 
-        if !matches_self && !matches_content && !matches_hoisted_content && !matches_overflow {
+        let is_outside =
+            !matches_self && !matches_content && !matches_hoisted_content && !matches_overflow;
+        // The fixed boxes of the root element can be outside of it when the page is scrolled.
+        if is_outside && !self.is_root_element() {
             return None;
         }
 
@@ -2139,8 +2154,15 @@ impl Node {
         }
 
         // Call `.hit()` on each child in turn. If any return `Some` then return that value. Else return `Some(self.id).
+        let clipped_children = self.clipped_paint_children.as_deref();
+        let mut clipped = (clipped_children.iter().copied())
+            .flat_map(|it| it.children.iter().rev().map(move |child| (child, it)))
+            .peekable();
         for child_id in self.paint_children.borrow().iter().flatten().rev() {
-            if is_clipped(*child_id) {
+            let clipped = clipped.next_if(|(child, _)| child.node_id == *child_id);
+            if is_clipped(*child_id)
+                || clipped.is_some_and(|(child, all)| is_hoisted_clipped(child, all))
+            {
                 continue;
             }
             let Some(child) = self.tree().get(*child_id) else {
@@ -2188,7 +2210,7 @@ impl Node {
         }
 
         // Inline children
-        if self.flags.is_inline_root() {
+        if self.flags.is_inline_root() && !is_outside {
             let x = x - content_box_offset.x;
             let y = y - content_box_offset.y;
             let element_data = &self.element_data().unwrap();
