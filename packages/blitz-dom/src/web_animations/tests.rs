@@ -1,15 +1,19 @@
 use super::AnimationAction::*;
 use super::*;
-use crate::{Attribute, qual_name};
+use crate::{Attribute, DocumentConfig, qual_name};
+use blitz_traits::shell::{ColorScheme, Viewport};
 use std::time::Duration;
 use style::values::computed::Display;
 
 fn document(style: &str) -> (BaseDocument, NodeId, NodeId) {
-    let mut doc = BaseDocument::new(Default::default());
+    let mut doc = BaseDocument::new(DocumentConfig {
+        viewport: Some(Viewport::new(800, 600, 1.0, ColorScheme::Light)),
+        ..Default::default()
+    });
     let root = doc.root_node().id;
     let mut dom = doc.mutate();
-    let html = dom.create_element(qual_name!("html"), vec![]);
-    let body = dom.create_element(qual_name!("body"), vec![]);
+    let html = dom.create_element(qual_name!("html", html), vec![]);
+    let body = dom.create_element(qual_name!("body", html), vec![]);
     let parent = dom.create_element(
         qual_name!("div"),
         vec![Attribute {
@@ -445,4 +449,52 @@ fn a_target_without_a_box_has_its_script_values() {
     doc.web_animation(id, Cancel).unwrap();
     doc.resolve_at_frame_time();
     assert_eq!(offset(&doc), 0.0);
+}
+
+#[test]
+fn the_viewport_takes_an_animated_overflow() {
+    let (mut doc, _, _) = document("");
+    let root = doc.root_element().id;
+    let body = doc.find_body_node().unwrap().id;
+    assert_eq!(doc.viewport_overflow_sources, [Some(root), Some(body)]);
+    // The viewport takes the `overflow` of `body` only while that of the root element is `visible`.
+    let id = animate(&mut doc, root, "overflow", "visible", "hidden", "replace");
+    for (ms, source) in [(400.0, Some(body)), (600.0, None), (400.0, Some(body))] {
+        doc.web_animation(id, Seek(ms)).unwrap();
+        doc.resolve_at_frame_time();
+        assert_eq!(doc.viewport_overflow_sources, [Some(root), source]);
+    }
+    doc.web_animation(id, Seek(600.0)).unwrap();
+    doc.resolve_at_frame_time();
+    doc.web_animation(id, Cancel).unwrap();
+    doc.resolve_at_frame_time();
+    assert_eq!(doc.viewport_overflow_sources, [Some(root), Some(body)]);
+}
+
+#[test]
+fn paint_bounds_follow_animated_shadows_outlines_and_filters() {
+    for (name, from, to) in [
+        ("box-shadow", "0px 0px 0px 0px red", "0px 0px 0px 100px red"),
+        ("outline-offset", "0px", "100px"),
+        ("filter", "blur(0px)", "blur(100px)"),
+    ] {
+        let (mut doc, parent, _) =
+            document("display: block; width: 50px; height: 50px; outline: 1px solid red");
+        let plain = *doc.nodes[parent].paint_bounds();
+        let body = doc.find_body_node().unwrap().id;
+        let around = *doc.nodes[body].paint_bounds();
+        let id = animate(&mut doc, parent, name, from, to, "replace");
+        let mut last = plain;
+        for ms in [250.0, 500.0, 750.0] {
+            doc.web_animation(id, Seek(ms)).unwrap();
+            doc.resolve_at_frame_time();
+            let bounds = *doc.nodes[parent].paint_bounds();
+            assert!(bounds.x1 >= last.x1 + 20.0, "{name} at {ms}: {bounds:?}");
+            assert!(doc.nodes[body].paint_bounds().y1 > around.y1, "{name}");
+            last = bounds;
+        }
+        doc.web_animation(id, Cancel).unwrap();
+        doc.resolve_at_frame_time();
+        assert_eq!(*doc.nodes[parent].paint_bounds(), plain, "{name}");
+    }
 }
