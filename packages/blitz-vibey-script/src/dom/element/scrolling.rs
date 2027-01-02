@@ -2,26 +2,32 @@
 
 use crate::dom::to_rust_string;
 use crate::dom::{dom_ctx, this_node_id};
-use blitz_dom::{NodeId, ScrollBehavior, ScrollLogicalPosition};
+use blitz_dom::{BaseDocument, NodeId, Point, ScrollBehavior, ScrollLogicalPosition};
 use boa_engine::{Context, JsResult, JsValue};
 use boa_engine::{JsNativeError, js_string};
 
 // === Scrolling ===
 
-/// The current scroll offset of an element. The root element scrolls the
-/// viewport (per the CSS overflow propagation rules), so its offset is the
-/// viewport scroll offset.
-fn current_scroll_offset(doc: &blitz_dom::BaseDocument, node_id: NodeId) -> blitz_dom::Point<f64> {
-    if doc
-        .try_root_element()
-        .is_some_and(|root| root.id == node_id)
-    {
-        doc.viewport_scroll()
-    } else {
-        doc.get_node(node_id)
+/// The node whose scroll offset is that of an element for scripts, which is the root element for the
+/// viewport. In quirks mode `body` stands for the viewport, and the root element scrolls nothing.
+fn scroller_of(doc: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
+    let root = doc.try_root_element().map(|root| root.id);
+    if doc.scrolling_element().is_some_and(|it| it.id == node_id) {
+        return root;
+    }
+    (root != Some(node_id)).then_some(node_id)
+}
+
+/// The current scroll offset of an element
+fn current_scroll_offset(doc: &BaseDocument, node_id: NodeId) -> Point<f64> {
+    match scroller_of(doc, node_id) {
+        Some(id) if doc.try_root_element().is_some_and(|root| root.id == id) => {
+            doc.viewport_scroll()
+        }
+        scroller => scroller
+            .and_then(|id| doc.get_node(id))
             .filter(|node| node.element_data().is_some())
-            .map(|node| *node.scroll_offset())
-            .unwrap_or(blitz_dom::Point { x: 0.0, y: 0.0 })
+            .map_or(Point::ZERO, |node| *node.scroll_offset()),
     }
 }
 
@@ -145,7 +151,9 @@ pub(super) fn set_scroll_top(
     let mut doc = ctx.doc.borrow_mut();
     doc.resolve_at_frame_time();
     let current = current_scroll_offset(&doc, node_id);
-    doc.scroll_to(node_id, current.x, value, ScrollBehavior::Auto);
+    if let Some(scroller) = scroller_of(&doc, node_id) {
+        doc.scroll_to(scroller, current.x, value, ScrollBehavior::Auto);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -160,7 +168,9 @@ pub(super) fn set_scroll_left(
     let mut doc = ctx.doc.borrow_mut();
     doc.resolve_at_frame_time();
     let current = current_scroll_offset(&doc, node_id);
-    doc.scroll_to(node_id, value, current.y, ScrollBehavior::Auto);
+    if let Some(scroller) = scroller_of(&doc, node_id) {
+        doc.scroll_to(scroller, value, current.y, ScrollBehavior::Auto);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -175,12 +185,13 @@ pub(super) fn scroll_to_method(
     let mut doc = ctx.doc.borrow_mut();
     doc.resolve_at_frame_time();
     let current = current_scroll_offset(&doc, node_id);
-    doc.scroll_to(
-        node_id,
-        parsed.left.unwrap_or(current.x),
-        parsed.top.unwrap_or(current.y),
-        parsed.behavior,
-    );
+    if let Some(scroller) = scroller_of(&doc, node_id) {
+        let (left, top) = (
+            parsed.left.unwrap_or(current.x),
+            parsed.top.unwrap_or(current.y),
+        );
+        doc.scroll_to(scroller, left, top, parsed.behavior);
+    }
     Ok(JsValue::undefined())
 }
 
@@ -194,12 +205,10 @@ pub(super) fn scroll_by_method(
     let node_id = this_node_id(this)?;
     let mut doc = ctx.doc.borrow_mut();
     doc.resolve_at_frame_time();
-    doc.scroll_by(
-        node_id,
-        parsed.left.unwrap_or(0.0),
-        parsed.top.unwrap_or(0.0),
-        parsed.behavior,
-    );
+    if let Some(scroller) = scroller_of(&doc, node_id) {
+        let (left, top) = (parsed.left.unwrap_or(0.0), parsed.top.unwrap_or(0.0));
+        doc.scroll_by(scroller, left, top, parsed.behavior);
+    }
     Ok(JsValue::undefined())
 }
 

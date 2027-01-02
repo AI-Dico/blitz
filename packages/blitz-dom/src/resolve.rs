@@ -69,6 +69,7 @@ impl BaseDocument {
         if self.root_node().first_element_child().is_none() {
             #[cfg(feature = "tracing")]
             tracing::warn!("No DOM - not resolving");
+            self.update_viewport_overflow();
             return;
         }
 

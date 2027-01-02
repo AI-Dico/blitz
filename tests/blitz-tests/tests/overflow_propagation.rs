@@ -662,6 +662,25 @@ fn moved_bodies_match_a_fresh_document() {
 }
 
 #[test]
+fn a_detached_root_has_its_own_overflow_again() {
+    let mut doc = load(&page("", "overflow:hidden"));
+    let (root, body) = (doc.root_element().id, id(&doc, "body"));
+    let used = |doc: &HtmlDocument| doc.get_node(body).unwrap().used_overflow().x;
+    assert_eq!(used(&doc), Overflow::Visible);
+    doc.mutate().remove_node(root);
+    doc.resolve_at_frame_time();
+    assert_eq!(used(&doc), Overflow::Hidden);
+
+    let document = doc.root_node().id;
+    doc.mutate().append_children(document, &[root]);
+    doc.resolve_at_frame_time();
+    assert_eq!(
+        snapshot(&mut doc),
+        snapshot(&mut load(&page("", "overflow:hidden")))
+    );
+}
+
+#[test]
 fn a_body_that_stops_scrolling_loses_its_offset() {
     let mut doc = load(&page("overflow:hidden", "overflow:auto"));
     let (root, body) = (doc.root_element().id, id(&doc, "body"));

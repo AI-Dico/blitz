@@ -417,6 +417,9 @@ pub struct BaseDocument {
     /// [`NodeFlags::OVERFLOW_ON_VIEWPORT`](crate::node::NodeFlags::OVERFLOW_ON_VIEWPORT).
     pub(crate) viewport_overflow_sources: [Option<NodeId>; 2],
 
+    /// What no scroller took of the last scroll by the user, as a change of the offset
+    pub(crate) unconsumed_scroll: crate::Point<f64>,
+
     /// Sticky boxes and the depth-ordered list affected by each scrollport.
     pub(crate) sticky_nodes: HashMap<NodeId, crate::sticky::StickyEntry>,
     pub(crate) sticky_by_scroller: HashMap<Option<NodeId>, Vec<NodeId>>,
@@ -610,6 +613,7 @@ impl BaseDocument {
             sticky_nodes: HashMap::new(),
             sticky_by_scroller: HashMap::new(),
             viewport_overflow_sources: [None; 2],
+            unconsumed_scroll: crate::Point::ZERO,
             viewport_initialized: viewport.window_size != (0, 0),
             viewport,
             media_type,
@@ -3876,6 +3880,18 @@ impl BaseDocument {
     /// The document's `body` element, as for `document.body`
     pub fn find_body_node(&self) -> Option<&Node> {
         self.find_element_by_tag_name(&local_name!("body"))
+    }
+
+    /// The element that scrolls the viewport for scripts, as for `document.scrollingElement`. In quirks
+    /// mode it is `body`, or nothing if that has a scrolling box of its own.
+    pub fn scrolling_element(&self) -> Option<&Node> {
+        let root = self.try_root_element()?;
+        match self.quirks_mode() {
+            QuirksMode::Quirks => {
+                crate::quirks::body_of(root).filter(|body| !body.is_scroll_container())
+            }
+            _ => Some(root),
+        }
     }
 
     /// The document's `head` element, as for `document.head`

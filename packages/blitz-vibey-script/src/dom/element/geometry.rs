@@ -2,7 +2,7 @@
 
 use crate::dom::node_or_null;
 use crate::dom::{dom_ctx, this_node_id};
-use blitz_dom::NodeId;
+use blitz_dom::{NodeId, QuirksMode};
 use boa_engine::js_string;
 use boa_engine::object::{JsObject, ObjectInitializer};
 use boa_engine::property::Attribute as PropAttribute;
@@ -75,8 +75,16 @@ pub(super) fn offset_top(
     offset_value(this, context, |rect| rect.y)
 }
 
-/// `clientWidth`/`clientHeight`. For the root element (in no-quirks mode, which
-/// is all Blitz supports) these are the viewport dimensions minus scrollbars.
+/// The viewport dimensions in CSS pixels
+fn viewport_size(doc: &blitz_dom::BaseDocument) -> (f32, f32) {
+    let viewport = doc.viewport();
+    let (width, height) = viewport.window_size;
+    let scale = viewport.scale();
+    (width as f32 / scale, height as f32 / scale)
+}
+
+/// `clientWidth`/`clientHeight`. For the root element, or for `body` in quirks mode, these are the
+/// viewport dimensions minus scrollbars.
 fn client_size(
     this: &JsValue,
     context: &mut Context,
@@ -90,14 +98,12 @@ fn client_size(
     let Some(node) = doc.get_node(node_id) else {
         return Ok(JsValue::from(0.0));
     };
-    let value = if node_id == doc.root_element().id {
-        let viewport = doc.viewport();
-        let scale = viewport.scale();
-        let size = (
-            viewport.window_size.0 as f32 / scale,
-            viewport.window_size.1 as f32 / scale,
-        );
-        viewport_axis(node, size)
+    let viewport_element = match doc.quirks_mode() {
+        QuirksMode::Quirks => doc.find_body_node(),
+        _ => doc.try_root_element(),
+    };
+    let value = if viewport_element.is_some_and(|it| it.id == node_id) {
+        viewport_axis(node, viewport_size(&doc))
     } else {
         axis(node)
     };
@@ -170,12 +176,36 @@ pub(super) fn client_height(
     )
 }
 
+/// `scrollWidth`/`scrollHeight`. The element that scrolls the viewport has those of the page.
+fn scroll_size(
+    this: &JsValue,
+    context: &mut Context,
+    axis: impl FnOnce(&blitz_dom::Node) -> f32,
+    viewport_axis: impl FnOnce((f32, f32)) -> f32,
+) -> JsResult<JsValue> {
+    let ctx = dom_ctx(context)?;
+    let node_id = this_node_id(this)?;
+    let mut doc = ctx.doc.borrow_mut();
+    doc.resolve_at_frame_time();
+    let is_page = doc.scrolling_element().is_some_and(|it| it.id == node_id);
+    let value = match doc.try_root_element().filter(|_| is_page) {
+        Some(root) => axis(root).max(viewport_axis(viewport_size(&doc))),
+        None => doc.get_node(node_id).map_or(0.0, axis),
+    };
+    Ok(JsValue::from(value.round() as f64))
+}
+
 pub(super) fn scroll_width(
     this: &JsValue,
     _: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    layout_value(this, context, |node| node.scroll_width().round())
+    scroll_size(
+        this,
+        context,
+        |node| node.scroll_width(),
+        |(width, _)| width,
+    )
 }
 
 pub(super) fn scroll_height(
@@ -183,7 +213,12 @@ pub(super) fn scroll_height(
     _: &[JsValue],
     context: &mut Context,
 ) -> JsResult<JsValue> {
-    layout_value(this, context, |node| node.scroll_height().round())
+    scroll_size(
+        this,
+        context,
+        |node| node.scroll_height(),
+        |(_, height)| height,
+    )
 }
 
 /// Build a `DOMRect`-shaped object

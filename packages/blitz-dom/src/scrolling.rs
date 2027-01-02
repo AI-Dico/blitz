@@ -9,7 +9,7 @@ use blitz_traits::time::Timestamp;
 use markup5ever::{local_name, ns};
 use style::logical_geometry::WritingMode;
 use style::values::computed::Overflow;
-use stylo_taffy::CopyStyleGetters;
+use stylo_taffy::{CopyStyleGetters, WritingModeExt as _};
 
 use crate::events::{DragMode, WheelGesture};
 use crate::layout::damage::ALL_DAMAGE;
@@ -78,6 +78,17 @@ pub enum ScrollLogicalPosition {
     Center,
     End,
     Nearest,
+}
+
+impl ScrollLogicalPosition {
+    /// The same position in an axis that starts at the left or the top, if this one `is_reversed`
+    fn flipped_if(self, is_reversed: bool) -> Self {
+        match self {
+            Self::Start if is_reversed => Self::End,
+            Self::End if is_reversed => Self::Start,
+            position => position,
+        }
+    }
 }
 
 /// What a scroll applies to.
@@ -200,8 +211,8 @@ impl BaseDocument {
     /// The style of the root element decides what the `overflow` of `body` does, so `body` can need
     /// layout without a change of its own.
     pub(crate) fn update_viewport_overflow(&mut self) {
-        let root = self.root_element();
-        let sources = [Some(root.id), viewport_body(root).map(|body| body.id)];
+        let root = self.try_root_element();
+        let sources = [root, root.and_then(viewport_body)].map(|node| node.map(|node| node.id));
         let old = std::mem::replace(&mut self.viewport_overflow_sources, sources);
         if old == sources {
             return;
@@ -314,6 +325,12 @@ impl BaseDocument {
     /// ([`BaseDocument::scroll_chain_by`]) and programmatic scrolls
     /// ([`BaseDocument::scroll_to`]) differ only in the [`ScrollRequest`] they build.
     pub(crate) fn scroll(&mut self, request: ScrollRequest) -> bool {
+        self.scroll_with_remainder(request).0
+    }
+
+    /// [`scroll`](Self::scroll), also returning what is left of a chained scroll at the viewport, for
+    /// the document around this one.
+    fn scroll_with_remainder(&mut self, request: ScrollRequest) -> (bool, Point<f64>) {
         if request.interrupt_animation
             && matches!(self.scroll_animation, ScrollAnimationState::ScrollTo(_))
         {
@@ -327,8 +344,8 @@ impl BaseDocument {
         if let (ScrollTarget::Node(node_id), ScrollAmount::By(delta), ScrollOverflow::Chain) =
             (target, request.amount, request.overflow)
         {
-            if let Some(has_changed) = self.scroll_inner_content_by(node_id, delta, request) {
-                return has_changed;
+            if let Some(result) = self.scroll_inner_content_by(node_id, delta, request) {
+                return result;
             }
         }
 
@@ -348,7 +365,7 @@ impl BaseDocument {
 
         if self.should_scroll_smoothly(target, request.behavior) {
             self.start_scroll_animation(target, end);
-            return end != current;
+            return (end != current, Point::ZERO);
         }
 
         let has_changed = self.write_scroll_offset(target, end, request.timestamp);
@@ -363,19 +380,31 @@ impl BaseDocument {
                 x: if contains.x { 0.0 } else { unclamped.x - end.x },
                 y: if contains.y { 0.0 } else { unclamped.y - end.y },
             };
-            if remainder != Point::ZERO {
-                if let Some(next) = self.next_scroller_in_chain(target) {
-                    let request = ScrollRequest {
-                        target: next,
-                        amount: ScrollAmount::By(remainder),
-                        ..request
-                    };
-                    return has_changed | self.scroll(request);
-                }
-            }
+            return self.scroll_next_in_chain(target, remainder, request, has_changed);
         }
 
-        has_changed
+        (has_changed, Point::ZERO)
+    }
+
+    /// Transfer what is left of `request` to the scroller after `target`, if there is any.
+    fn scroll_next_in_chain(
+        &mut self,
+        target: ScrollTarget,
+        remainder: Point<f64>,
+        request: ScrollRequest,
+        has_changed: bool,
+    ) -> (bool, Point<f64>) {
+        if remainder != Point::ZERO
+            && let Some(next) = self.next_scroller_in_chain(target)
+        {
+            let (next_has_changed, remainder) = self.scroll_with_remainder(ScrollRequest {
+                target: next,
+                amount: ScrollAmount::By(remainder),
+                ..request
+            });
+            return (has_changed | next_has_changed, remainder);
+        }
+        (has_changed, remainder)
     }
 
     /// Scroll a node which scrolls content of its own rather than an overflow scrollport
@@ -385,20 +414,19 @@ impl BaseDocument {
         node_id: NodeId,
         delta: Point<f64>,
         request: ScrollRequest,
-    ) -> Option<bool> {
+    ) -> Option<(bool, Point<f64>)> {
         let node = self.nodes.get_mut(node_id)?;
 
-        if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
+        let scrolled = node.subdoc_mut().map(|doc| {
+            let mut sub_doc = doc.inner_mut();
             let target = sub_doc
                 .get_hover_node_id()
                 .map_or(ScrollTarget::Viewport, ScrollTarget::Node);
-            // TODO: propagate the remaining scroll to the outer document
-            let request = ScrollRequest {
-                target,
-                amount: ScrollAmount::By(delta),
-                ..request
-            };
-            return Some(sub_doc.scroll(request));
+            sub_doc.scroll_with_remainder(ScrollRequest { target, ..request })
+        });
+        if let Some((has_changed, remainder)) = scrolled {
+            let target = ScrollTarget::Node(node_id);
+            return Some(self.scroll_next_in_chain(target, remainder, request, has_changed));
         }
 
         // Single-line inputs scroll their text horizontally, multi-line inputs vertically.
@@ -432,25 +460,21 @@ impl BaseDocument {
             remainder.y = 0.0;
         }
 
-        if remainder != Point::ZERO {
-            if let Some(next) = self.next_scroller_in_chain(ScrollTarget::Node(node_id)) {
-                let request = ScrollRequest {
-                    target: next,
-                    amount: ScrollAmount::By(remainder),
-                    ..request
-                };
-                return Some(has_changed | self.scroll(request));
-            }
-        }
-
-        Some(has_changed)
+        let target = ScrollTarget::Node(node_id);
+        Some(self.scroll_next_in_chain(target, remainder, request, has_changed))
     }
 
     /// Whether `overscroll-behavior` stops scroll chaining out of `target` on the x and y axes.
     /// The property applies to scroll containers only.
     fn contains_scroll(&self, target: ScrollTarget) -> Point<bool> {
         let ScrollTarget::Node(node_id) = target else {
-            return Point { x: false, y: false };
+            // That of the root element applies to the viewport, if the user can scroll it
+            let hidden = self.viewport_is_hidden();
+            let contains = (self.try_root_element()).map(Node::contains_overscroll);
+            return contains.map_or(Point { x: false, y: false }, |contains| Point {
+                x: contains.x && !hidden.x,
+                y: contains.y && !hidden.y,
+            });
         };
         self.nodes
             .get(node_id)
@@ -678,6 +702,8 @@ impl BaseDocument {
 
     /// Scroll by a user-facing delta, chaining unconsumed scroll to ancestors.
     /// `timestamp` is the time of the input event (or frame) driving the scroll.
+    ///
+    /// What is left goes to `unconsumed_scroll`, for the document around this one.
     pub(crate) fn scroll_chain_by(
         &mut self,
         anchor_node_id: Option<NodeId>,
@@ -685,7 +711,7 @@ impl BaseDocument {
         scroll_y: f64,
         timestamp: Timestamp,
     ) -> bool {
-        self.scroll(ScrollRequest {
+        let (has_changed, remainder) = self.scroll_with_remainder(ScrollRequest {
             target: anchor_node_id.map_or(ScrollTarget::Viewport, ScrollTarget::Node),
             amount: ScrollAmount::By(Point {
                 x: -scroll_x,
@@ -698,7 +724,9 @@ impl BaseDocument {
             // two do not fight over the scroll offset for the rest of the animation.
             interrupt_animation: true,
             timestamp,
-        })
+        });
+        self.unconsumed_scroll = remainder;
+        has_changed
     }
 
     /// Duration of an animated scroll.
@@ -874,116 +902,138 @@ impl BaseDocument {
         }
     }
 
-    /// For sticky targets, align the visual box inside each scrollport, from
-    /// the inside out. An inner scroll can change the rect the next one sees.
-    fn scroll_sticky_ancestors(
-        &mut self,
-        target: NodeId,
-        behavior: ScrollBehavior,
-        vertical: ScrollLogicalPosition,
-        horizontal: ScrollLogicalPosition,
-    ) {
-        let mut ancestor = self.nodes[target].parent;
-        while let Some(id) = ancestor {
-            let node = &self.nodes[id];
-            ancestor = node.parent;
-            if node.is_root_element() || !node.is_scroll_container() {
-                continue;
+    /// The boxes that scroll `node_id`, from the inside out. They are found by containing block, so the
+    /// scrollers that an out-of-flow box escapes from are left out, and the viewport for a fixed box.
+    fn scrollers_around(&self, node_id: NodeId) -> Vec<ScrollTarget> {
+        let mut scrollers = Vec::new();
+        let mut current = node_id;
+        loop {
+            if self.nodes[current].is_fixed_to_viewport() {
+                return scrollers;
             }
-            let Some(rect) = self.get_client_bounding_rect(target) else {
-                return;
+            let Some(ancestor) = self.layout_ancestor(current) else {
+                break;
             };
-            let local = self.client_transform(node).inverse().transform_rect_bbox(
-                kurbo::Rect::from_origin_size((rect.x, rect.y), (rect.width, rect.height)),
-            );
-            if !local.is_finite() {
-                continue;
+            if self.nodes[ancestor].is_scroll_container() {
+                scrollers.push(ScrollTarget::Node(ancestor));
             }
-            let (origin, layout) = self.physical_unrounded_geometry(id);
-            let page = self.client_scroll_offset(node);
-            let current = *node.scroll_offset();
-            let x = Self::aligned_scroll_offset(
-                current.x,
-                node.client_width() as f64,
-                local.x0 + page.x - (origin.x + layout.border.left) as f64,
-                local.width(),
-                horizontal,
-            );
-            let y = Self::aligned_scroll_offset(
-                current.y,
-                node.client_height() as f64,
-                local.y0 + page.y - (origin.y + layout.border.top) as f64,
-                local.height(),
-                vertical,
-            );
-            if x != current.x || y != current.y {
-                self.scroll_to(id, x, y, behavior);
-            }
+            current = ancestor;
         }
+        scrollers.push(ScrollTarget::Viewport);
+        scrollers
     }
 
-    /// Scroll the viewport so that the given element has the requested alignment in each axis.
+    /// The offset of `scroller` that aligns `target` in its scrollport
+    fn scroll_into_view_offset(
+        &self,
+        target: NodeId,
+        scroller: ScrollTarget,
+        vertical: ScrollLogicalPosition,
+        horizontal: ScrollLogicalPosition,
+    ) -> Option<Point<f64>> {
+        let rect = self.get_client_bounding_rect(target)?;
+        let mut rect = kurbo::Rect::from_origin_size((rect.x, rect.y), (rect.width, rect.height));
+        let (current, min, max) = self.scroll_state(scroller, true);
+        let port = match scroller {
+            ScrollTarget::Viewport => {
+                let scale = self.viewport.scale() as f64;
+                let (width, height) = self.viewport.window_size;
+                rect = rect + kurbo::Vec2::new(current.x, current.y);
+                kurbo::Size::new(width as f64 / scale, height as f64 / scale)
+            }
+            ScrollTarget::Node(id) => {
+                let node = &self.nodes[id];
+                // Only the rects of sticky boxes and of what is in them include transforms
+                if self.in_sticky_subtree(&self.nodes[target]) {
+                    rect = (self.client_transform(node).inverse()).transform_rect_bbox(rect);
+                }
+                let (origin, layout) = self.physical_unrounded_geometry(id);
+                let (page, inset) = (self.client_scroll_offset(node), node.scrollport_inset());
+                rect = rect
+                    + kurbo::Vec2::new(
+                        page.x - (origin.x + inset.left) as f64,
+                        page.y - (origin.y + inset.top) as f64,
+                    );
+                let size = layout.size - inset.sum_axes() - layout.scrollbar_size;
+                kurbo::Size::new(size.width as f64, size.height as f64)
+            }
+        };
+        let align = Self::aligned_scroll_offset;
+        let x = align(current.x, port.width, rect.x0, rect.width(), horizontal);
+        let y = align(current.y, port.height, rect.y0, rect.height(), vertical);
+        rect.is_finite().then(|| Point {
+            x: x.clamp(min.x, max.x),
+            y: y.clamp(min.y, max.y),
+        })
+    }
+
+    /// Scroll every scroller around the given element, so that it has the requested alignment in the
+    /// block and in the inline axis of its own writing mode, as browsers do.
     pub fn scroll_into_view(
         &mut self,
         node_id: NodeId,
         behavior: ScrollBehavior,
-        vertical: ScrollLogicalPosition,
-        horizontal: ScrollLogicalPosition,
+        block: ScrollLogicalPosition,
+        inline: ScrollLogicalPosition,
     ) {
-        let Some(node) = self.nodes.get(node_id) else {
+        let Some(node) = self.nodes.get(node_id).filter(|node| node.has_boxes()) else {
             return;
         };
-        let sticky = self.in_sticky_subtree(node);
-        if sticky {
-            self.scroll_sticky_ancestors(node_id, behavior, vertical, horizontal);
+        let wm = node
+            .primary_styles()
+            .map_or(WritingMode::empty(), |style| style.writing_mode);
+        let block = block.flipped_if(wm.block_left_is_end());
+        let inline = inline.flipped_if(wm.direction().is_rtl());
+        let (vertical, horizontal) = match wm.swaps_axes() {
+            true => (inline, block),
+            false => (block, inline),
+        };
+
+        // Each scroller moves the target in those around it, so go there and back to find out where all
+        // of them end.
+        let mut moves = Vec::new();
+        for scroller in self.scrollers_around(node_id) {
+            let (current, ..) = self.scroll_state(scroller, true);
+            let end = self.scroll_into_view_offset(node_id, scroller, vertical, horizontal);
+            if let Some(end) = end.filter(|end| *end != current) {
+                self.place_scroller(scroller, end);
+                moves.push((scroller, current, end));
+            }
         }
-        let node = &self.nodes[node_id];
-        let is_inline = node.is_non_atomic_inline() || node.is_split_inline();
-        let (target, target_size) = if is_inline || sticky {
-            let Some(rect) = self.get_client_bounding_rect(node_id) else {
-                return;
-            };
-            (
-                Point {
-                    x: (rect.x + self.viewport_scroll().x) as f32,
-                    y: (rect.y + self.viewport_scroll().y) as f32,
+        for &(scroller, start, _) in &moves {
+            self.place_scroller(scroller, start);
+        }
+
+        if matches!(self.scroll_animation, ScrollAnimationState::ScrollTo(_)) {
+            self.scroll_animation = ScrollAnimationState::None;
+        }
+        // There is one smooth scroll at a time. It goes to the outermost scroller that moves.
+        let last = moves.len().saturating_sub(1);
+        for (index, (target, _, end)) in moves.into_iter().enumerate() {
+            self.scroll(ScrollRequest {
+                target,
+                amount: ScrollAmount::To(end),
+                overflow: ScrollOverflow::Clamp,
+                source: ScrollSource::Programmatic,
+                behavior: match index == last {
+                    true => behavior,
+                    false => ScrollBehavior::Instant,
                 },
-                taffy::Size {
-                    width: rect.width as f32,
-                    height: rect.height as f32,
-                },
-            )
-        } else {
-            (
-                node.absolute_position(
-                    node.scroll_offset().x as f32,
-                    node.scroll_offset().y as f32,
-                ),
-                node.final_layout().size,
-            )
-        };
-        let Some(root_id) = self.try_root_element().map(|root| root.id) else {
-            return;
-        };
-        let scale = self.viewport.scale() as f64;
-        let viewport_width = self.viewport.window_size.0 as f64 / scale;
-        let viewport_height = self.viewport.window_size.1 as f64 / scale;
-        let x = Self::aligned_scroll_offset(
-            self.viewport_scroll().x,
-            viewport_width,
-            target.x as f64,
-            target_size.width as f64,
-            horizontal,
-        );
-        let y = Self::aligned_scroll_offset(
-            self.viewport_scroll().y,
-            viewport_height,
-            target.y as f64,
-            target_size.height as f64,
-            vertical,
-        );
-        if !sticky || x != self.viewport_scroll().x || y != self.viewport_scroll().y {
-            self.scroll_to(root_id, x, y, behavior);
+                interrupt_animation: false,
+                timestamp: self.frame_time(),
+            });
+        }
+    }
+
+    /// Put a scroller at an offset without any event, to look at the geometry. Sticky boxes in a node
+    /// keep their shift, as in Chrome.
+    fn place_scroller(&mut self, scroller: ScrollTarget, offset: Point<f64>) {
+        match scroller {
+            ScrollTarget::Viewport => self.set_viewport_scroll(offset),
+            ScrollTarget::Node(id) => {
+                *self.nodes[id].scroll_offset_mut() = offset;
+                self.nodes.bump_geometry_generation();
+            }
         }
     }
 

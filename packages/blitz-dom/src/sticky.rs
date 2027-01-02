@@ -537,7 +537,7 @@ impl BaseDocument {
     /// hoisted by Taffy, otherwise the layout parent), falling back to the
     /// DOM parent for nodes that are not in the layout tree (boxless table
     /// parts).
-    fn layout_ancestor(&self, id: NodeId) -> Option<NodeId> {
+    pub(crate) fn layout_ancestor(&self, id: NodeId) -> Option<NodeId> {
         let node = self.nodes.get(id)?;
         // A table that has no element is not among the DOM ancestors.
         let anonymous_table = || {

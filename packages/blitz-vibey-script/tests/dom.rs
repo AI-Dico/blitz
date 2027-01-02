@@ -1477,3 +1477,78 @@ fn clipboard_events_expose_shared_data_and_bubble_to_ancestor() {
         )
     );
 }
+
+/// `scrollTop` and its like of the root element and of `body`, and `document.scrollingElement`. The
+/// expectations are what Chrome 143 does.
+#[test]
+fn quirks_mode_scrolls_the_viewport_by_the_body() {
+    let run = |doctype: &str, html: &str, body: &str| {
+        let source = format!(
+            r#"{doctype}<html style="{html}"><body style="margin:0;{body}"><div style="height:900px;width:900px"></div><p id="out" style="display:none"></p>
+            <script>
+                const b = document.body, h = document.documentElement, out = [];
+                const at = () => [scrollX, scrollY, b.scrollLeft, b.scrollTop].join();
+                const reset = () => {{ scrollTo(0, 0); b.scrollTo(0, 0); }};
+                const e = document.scrollingElement;
+                out.push(e ? e.tagName : "null");
+                b.scrollTop = 150; b.scrollLeft = 30; out.push(at()); reset();
+                h.scrollTop = 70; out.push(scrollY + "," + h.scrollTop); reset();
+                b.scrollTo(5, 60); b.scrollBy(1, 2); out.push(at()); reset();
+                h.scrollTo(0, 40); out.push(scrollY); reset();
+                out.push([b.clientWidth, b.clientHeight, b.scrollWidth, b.scrollHeight].join());
+                out.push([h.clientWidth, h.clientHeight].join());
+                document.getElementById("out").textContent = out.join(" ");
+            </script></body></html>"#
+        );
+        let config = DocumentConfig {
+            viewport: Some(Viewport::new(200, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        };
+        let mut doc = ScriptDocument::from_html(&source, config);
+        doc.execute_scripts();
+        text_of_selector(&doc, "#out")
+    };
+    let page = "BODY 30,150,30,150 0,0 6,62,6,62 0 200,200,900,900";
+    for (html, body, expected) in [
+        ("", "", format!("{page} 200,900")),
+        ("", "overflow:auto;height:100vh", format!("{page} 200,200")),
+        // The body has its own scrolling box
+        (
+            "overflow:hidden",
+            "overflow:auto;height:100px;width:100px",
+            "null 0,0,30,150 0,0 0,0,6,62 0 200,200,900,900 200,200".into(),
+        ),
+        (
+            "",
+            "overflow:auto;height:100px;width:100px;contain:paint",
+            "null 0,0,30,150 0,0 0,0,6,62 0 200,200,900,900 200,200".into(),
+        ),
+    ] {
+        assert_eq!(run("", html, body), expected, "{html:?} {body:?}");
+    }
+    assert_eq!(
+        run("<!DOCTYPE html>", "", "overflow:auto;height:100vh"),
+        "HTML 0,0,0,0 70,70 0,0,0,0 40 200,200,900,900 200,200"
+    );
+}
+
+/// The element that scrolls the viewport is at least as large as that for `scrollHeight`.
+#[test]
+fn scroll_size_of_a_short_page() {
+    for (doctype, element) in [("<!DOCTYPE html>", "documentElement"), ("", "body")] {
+        let source = format!(
+            r#"{doctype}<html><body style="margin:0"><div id="out" style="height:50px"></div>
+            <script>
+                const e = document.{element};
+                document.getElementById("out").textContent = e.scrollWidth + "," + e.scrollHeight;
+            </script></body></html>"#
+        );
+        let config = DocumentConfig {
+            viewport: Some(Viewport::new(200, 200, 1.0, ColorScheme::Light)),
+            ..Default::default()
+        };
+        let mut doc = ScriptDocument::from_html(&source, config);
+        doc.execute_scripts();
+        assert_eq!(text_of_selector(&doc, "#out"), "200,200", "{element}");
+    }
+}

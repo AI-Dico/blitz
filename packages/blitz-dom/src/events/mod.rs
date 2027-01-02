@@ -234,7 +234,19 @@ pub(crate) fn handle_dom_event(
         let ui_event = map_dom_event_to_ui_event(event, pos, viewport_scroll);
 
         if let Some(ui_event) = ui_event {
+            sub_doc.inner_mut().unconsumed_scroll = Point::ZERO;
             sub_doc.handle_ui_event(ui_event);
+            if let DomEventData::Wheel(data) = &event.data {
+                // What the sub-document cannot scroll goes on to the scrollers around it
+                let left = sub_doc.inner().unconsumed_scroll;
+                let parent = node.parent;
+                doc.wheel_gesture.track(data, event.timestamp);
+                if left != Point::ZERO
+                    && doc.scroll_chain_by(parent, -left.x, -left.y, event.timestamp)
+                {
+                    doc.shell_provider.request_redraw();
+                }
+            }
         }
 
         if set_focus {

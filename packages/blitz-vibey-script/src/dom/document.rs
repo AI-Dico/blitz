@@ -126,10 +126,16 @@ fn document_element(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsR
     Ok(node_or_null(&ctx, root_id, context))
 }
 
-/// `document.scrollingElement`: blitz documents are always in no-quirks mode,
-/// where the scrolling element is the document element.
-fn scrolling_element(this: &JsValue, args: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
-    document_element(this, args, context)
+/// `document.scrollingElement`. In quirks mode it depends on styles.
+fn scrolling_element(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {
+    let ctx = dom_ctx(context)?;
+    let _ = this_node_id(this)?;
+    let element_id = {
+        let mut doc = ctx.doc.borrow_mut();
+        doc.resolve_at_frame_time();
+        doc.scrolling_element().map(|element| element.id)
+    };
+    Ok(node_or_null(&ctx, element_id, context))
 }
 
 fn body(this: &JsValue, _: &[JsValue], context: &mut Context) -> JsResult<JsValue> {

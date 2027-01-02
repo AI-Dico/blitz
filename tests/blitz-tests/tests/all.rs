@@ -144,6 +144,7 @@ mod rotate_z_axis;
 mod scale_change_overflow;
 mod scoped_query_selector;
 mod scroll_clamp;
+mod scroll_into_view;
 mod scrollbar_drag;
 mod scrollbars;
 mod scrollend;
