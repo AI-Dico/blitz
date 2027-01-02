@@ -7,6 +7,8 @@
 //! style rules, `@keyframes`, ...). An empty path denotes the stylesheet's own
 //! top-level rule list.
 
+use std::sync::atomic::AtomicBool;
+
 use crate::stylo::author_parser_context;
 use cssparser::Parser;
 use selectors::matching::QuirksMode;
@@ -389,6 +391,10 @@ impl BaseDocument {
         if sheet.0.set_disabled(disabled) {
             self.stylist
                 .force_stylesheet_origins_dirty(OriginSet::all());
+            if self.adopted_stylesheets.contains(&sheet) {
+                let adopted = self.adopted_stylesheets.clone();
+                self.install_adopted_stylesheets(&adopted);
+            }
         }
         true
     }
@@ -522,9 +528,9 @@ impl BaseDocument {
         let contents = self.parse_constructed_contents(css, base_url);
         // Out and in again, so that the stylist sees the old rules go and the new ones come.
         let adopted = std::mem::take(&mut self.adopted_stylesheets);
-        self.set_adopted_order(&adopted, &[]);
+        self.install_adopted_stylesheets(&[]);
         *sheet.0.contents.write_with(&mut self.guard.write()) = contents;
-        self.set_adopted_order(&[], &adopted);
+        self.install_adopted_stylesheets(&adopted);
         if adopted.contains(sheet) {
             self.fetch_stylesheet_fonts(sheet);
         }
@@ -532,30 +538,35 @@ impl BaseDocument {
     }
 
     /// The constructed sheets of `document.adoptedStyleSheets`, which cascade after the sheets
-    /// of all elements. A sheet that is there twice counts where it comes last.
+    /// of all elements. One may be there more than once.
     pub fn set_adopted_stylesheets(&mut self, sheets: &[DocumentStyleSheet]) {
-        let mut adopted: Vec<DocumentStyleSheet> = Vec::with_capacity(sheets.len());
-        for sheet in sheets.iter().rev() {
-            if !adopted.contains(sheet) {
-                adopted.push(sheet.clone());
-            }
-        }
-        adopted.reverse();
-        let old = std::mem::take(&mut self.adopted_stylesheets);
-        self.set_adopted_order(&old, &adopted);
-        for sheet in adopted.iter().filter(|sheet| !old.contains(sheet)) {
+        self.install_adopted_stylesheets(sheets);
+        let old = std::mem::replace(&mut self.adopted_stylesheets, sheets.to_vec());
+        for sheet in sheets.iter().filter(|sheet| !old.contains(sheet)) {
             self.fetch_stylesheet_fonts(sheet);
         }
-        self.adopted_stylesheets = adopted;
     }
 
-    fn set_adopted_order(&mut self, old: &[DocumentStyleSheet], new: &[DocumentStyleSheet]) {
+    /// The stylist takes a sheet only once, but the first place of one that is there twice
+    /// counts for the order of its layers. So all places but the last get a copy of the sheet,
+    /// which shares its rules and media.
+    fn install_adopted_stylesheets(&mut self, sheets: &[DocumentStyleSheet]) {
         let guard = self.guard.read();
-        for sheet in old {
-            self.stylist.remove_stylesheet(sheet.clone(), &guard);
+        for sheet in self.installed_adopted_stylesheets.drain(..) {
+            self.stylist.remove_stylesheet(sheet, &guard);
         }
-        for sheet in new {
+        for (index, sheet) in sheets.iter().enumerate() {
+            let sheet = match sheets[index + 1..].contains(sheet) {
+                true => DocumentStyleSheet(ServoArc::new(Stylesheet {
+                    contents: self.guard.wrap(sheet.0.contents.read_with(&guard).clone()),
+                    shared_lock: self.guard.clone(),
+                    media: sheet.0.media.clone(),
+                    disabled: AtomicBool::new(sheet.0.disabled()),
+                })),
+                false => sheet.clone(),
+            };
             self.stylist.append_stylesheet(sheet.clone(), &guard);
+            self.installed_adopted_stylesheets.push(sheet);
         }
     }
 
@@ -720,6 +731,27 @@ impl BaseDocument {
         })
     }
 
+    /// Give `sheet` the namespaces that its `@namespace` rules declare now. Only selectors that
+    /// are parsed later see them; both kinds of change need a sheet without other rules.
+    fn refresh_namespaces(&self, sheet: &DocumentStyleSheet) {
+        let (css, url_data, rules) = {
+            let guard = self.guard.read();
+            let contents = sheet.contents(&guard);
+            let mut css = CssStringWriter::new();
+            for rule in &contents.rules.read_with(&guard).0 {
+                if let CssRule::Namespace(_) = rule {
+                    let _ = rule.to_css(&guard, &mut css);
+                }
+            }
+            (css, contents.url_data.clone(), contents.rules.clone())
+        };
+        let mut contents = self.parse_constructed_contents(&css, &url_data.0);
+        if let Some(fresh) = ServoArc::get_mut(&mut contents) {
+            fresh.rules = rules;
+            *sheet.0.contents.write_with(&mut self.guard.write()) = contents;
+        }
+    }
+
     /// Give the style rule at `path` an empty rule list if it has none
     fn ensure_nested_rules(&self, sheet: &DocumentStyleSheet, path: &[usize]) {
         let handle = Self::resolve_rule(sheet, &self.guard.read(), path, |_| {});
@@ -768,7 +800,12 @@ impl BaseDocument {
                             .fold(CssRuleTypes::default(), |types, rule| {
                                 CssRuleTypes::from_bits(types.bits() | rule.rule_type().bit())
                             });
-                    let parse_relative_rule_type = ancestors.last().map(|rule| rule.rule_type());
+                    // `@media` and the like leave the meaning of `&` and `> a` as it is.
+                    let parse_relative_rule_type = ancestors
+                        .iter()
+                        .rev()
+                        .map(|rule| rule.rule_type())
+                        .find(|kind| matches!(kind, CssRuleType::Style | CssRuleType::Scope));
                     rules.read_with(&guard).parse_rule_for_insert(
                         lock,
                         rule,
@@ -805,6 +842,10 @@ impl BaseDocument {
             }
         };
 
+        if let CssRule::Namespace(_) = &new_rule {
+            self.refresh_namespaces(&sheet);
+        }
+        let lock = &self.guard;
         let guard = lock.read();
         if let CssRule::FontFace(_) = &new_rule {
             crate::net::fetch_font_face_rules(
@@ -1021,7 +1062,7 @@ impl BaseDocument {
         let (sheet, ancestors, rule, target) = self
             .rule_declaration_target_mut(sheet, path)
             .ok_or(CssomError::NotFound)?;
-        let url_data = self.url.url_extra_data();
+        let url_data = sheet.contents(&self.guard.read()).url_data.clone();
         let lock = &self.guard;
 
         let change_kind = match target {
@@ -1253,9 +1294,10 @@ impl BaseDocument {
         let DeclarationTarget::Block { block, rule_type } = target else {
             return Err(CssomError::NotSupported);
         };
+        let url_data = sheet.contents(&self.guard.read()).url_data.clone();
         let new_block = style::properties::declaration_block::parse_style_attribute(
             css,
-            &self.url.url_extra_data(),
+            &url_data,
             None,
             self.quirks_mode(),
             rule_type,

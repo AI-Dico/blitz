@@ -424,6 +424,8 @@ pub struct BaseDocument {
     pub(crate) stylesheet_generation: u64,
     /// See [`BaseDocument::set_adopted_stylesheets`].
     pub(crate) adopted_stylesheets: Vec<DocumentStyleSheet>,
+    /// What the stylist has for them.
+    pub(crate) installed_adopted_stylesheets: Vec<DocumentStyleSheet>,
     /// Map from form control node ID's to their associated forms node ID's
     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
     /// The form that the HTML parser gave to a control which is not inside it, such as
@@ -626,6 +628,7 @@ impl BaseDocument {
             nodes_to_stylesheet: BTreeMap::new(),
             stylesheet_generation: 0,
             adopted_stylesheets: Vec::new(),
+            installed_adopted_stylesheets: Vec::new(),
             font_ctx,
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
@@ -1859,11 +1862,40 @@ impl BaseDocument {
         else {
             return;
         };
+        let kind = node.attr(local_name!("type")).unwrap_or_default();
+        if !kind.is_empty() && !kind.eq_ignore_ascii_case("text/css") {
+            self.unload_stylesheet(target_id);
+            return;
+        }
         // The document parser already supplies the style element's text.
         // HTML raw text and XML CDATA must retain literal entity spellings.
         let css = node.text_content();
         let sheet = self.make_stylesheet(&css, Origin::Author);
         self.add_stylesheet_for_node(sheet, target_id);
+    }
+
+    /// Take away the sheet that the element owns, if it has one.
+    pub(crate) fn unload_stylesheet(&mut self, node_id: NodeId) {
+        let Some(element) = self.nodes[node_id].element_data_mut() else {
+            return;
+        };
+        // An icon link never holds a stylesheet, and a stylesheet link holds none
+        // until its fetch has completed.
+        let stylesheet = match element.special_data.take() {
+            SpecialElementData::Stylesheet(stylesheet) => stylesheet,
+            other => {
+                element.special_data = other;
+                return;
+            }
+        };
+
+        let guard = self.guard.read();
+        self.stylist.remove_stylesheet(stylesheet, &guard);
+        self.stylist
+            .force_stylesheet_origins_dirty(Origin::Author.into());
+
+        self.nodes_to_stylesheet.remove(&node_id);
+        self.stylesheet_generation += 1;
     }
 
     pub fn remove_user_agent_stylesheet(&mut self, sheet: &UserAgentStylesheet) {
@@ -2043,7 +2075,8 @@ impl BaseDocument {
             }
             let insertion_point = insertion_point.map(|(_, sheet)| sheet);
             insertion_point
-                .or(self.adopted_stylesheets.first())
+                .or(self.installed_adopted_stylesheets.first())
+                .filter(|sheet| sheet.contents(&guard).origin == origin)
                 .cloned()
         };
 

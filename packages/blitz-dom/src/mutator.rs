@@ -23,7 +23,6 @@ use blitz_traits::shell::Viewport;
 use selectors::matching::ElementSelectorFlags;
 use style::Atom;
 use style::invalidation::element::restyle_hints::RestyleHint;
-use style::stylesheets::Origin;
 use style_dom::ElementState;
 use thin_vec::ThinVec;
 
@@ -698,7 +697,7 @@ impl DocumentMutator<'_> {
         } else if (tag, attr) == tag_and_attr!("canvas", "src") {
             self.recompute_is_animating = true;
         } else if (tag, attr) == tag_and_attr!("link", "href") {
-            self.unload_stylesheet(node_id);
+            self.doc.unload_stylesheet(node_id);
         } else if (tag, attr) == tag_and_attr!("iframe", "srcdoc") && node_is_in_document {
             // Fall back to loading from the `src` attribute (if any)
             self.load_iframe(node_id);
@@ -1470,7 +1469,7 @@ impl<'doc> DocumentMutator<'doc> {
                 SpecialOp::LoadImage(node_id) => self.load_image(node_id),
                 SpecialOp::LoadIframe(node_id) => self.load_iframe(node_id),
                 SpecialOp::LoadStylesheet(node_id) => self.load_linked_stylesheet(node_id),
-                SpecialOp::UnloadStylesheet(node_id) => self.unload_stylesheet(node_id),
+                SpecialOp::UnloadStylesheet(node_id) => self.doc.unload_stylesheet(node_id),
                 SpecialOp::LoadCustomPaintSource(node_id) => self.load_custom_paint_src(node_id),
                 SpecialOp::ProcessButtonInput(node_id) => self.process_button_input(node_id),
                 SpecialOp::UnloadSubDocument(node_id) => self.remove_sub_document(node_id),
@@ -1715,31 +1714,6 @@ impl<'doc> DocumentMutator<'doc> {
             crate::net::stylesheet_request(self.doc.build_request(url)),
             Box::new(handler),
         );
-    }
-
-    fn unload_stylesheet(&mut self, node_id: NodeId) {
-        let node = &mut self.doc.nodes[node_id];
-        let Some(element) = node.element_data_mut() else {
-            unreachable!();
-        };
-        // An icon link never holds a stylesheet, and a stylesheet link holds none
-        // until its fetch has completed.
-        let stylesheet = match element.special_data.take() {
-            SpecialElementData::Stylesheet(stylesheet) => stylesheet,
-            other => {
-                element.special_data = other;
-                return;
-            }
-        };
-
-        let guard = self.doc.guard.read();
-        self.doc.stylist.remove_stylesheet(stylesheet, &guard);
-        self.doc
-            .stylist
-            .force_stylesheet_origins_dirty(Origin::Author.into());
-
-        self.doc.nodes_to_stylesheet.remove(&node_id);
-        self.doc.stylesheet_generation += 1;
     }
 
     /// Load the image of an `<img>`, or the href of an SVG `<image>` or `<feImage>`,
