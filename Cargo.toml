@@ -61,12 +61,13 @@ browser-persistence = { path = "./apps/browser/persistence" }
 blitz-test-harness = { path = "./packages/blitz-test-harness" }
 
 # Servo dependencies
-style = { version = "0.26.0", package = "stylo" }
-style_traits = { version = "0.26.0", package = "stylo_traits" }
-style_atoms = { version = "0.26.0", package = "stylo_atoms" }
-style_config = { version = "0.26.0", package = "stylo_static_prefs" }
-style_dom = { version = "0.26.0", package = "stylo_dom" }
-selectors = { version = "0.44.0", package = "selectors" }
+# Our branch of Stylo: `flow-start`, `flow-end`, `anchor-center` and `:dir()`
+style = { version = "0.26.0", git = "https://github.com/AI-Dico/stylo", rev = "2fa48907580f5111140964ebf7c83fb10bb5fee2", package = "stylo" }
+style_traits = { version = "0.26.0", git = "https://github.com/AI-Dico/stylo", rev = "2fa48907580f5111140964ebf7c83fb10bb5fee2", package = "stylo_traits" }
+style_atoms = { version = "0.26.0", git = "https://github.com/AI-Dico/stylo", rev = "2fa48907580f5111140964ebf7c83fb10bb5fee2", package = "stylo_atoms" }
+style_config = { version = "0.26.0", git = "https://github.com/AI-Dico/stylo", rev = "2fa48907580f5111140964ebf7c83fb10bb5fee2", package = "stylo_static_prefs" }
+style_dom = { version = "0.26.0", git = "https://github.com/AI-Dico/stylo", rev = "2fa48907580f5111140964ebf7c83fb10bb5fee2", package = "stylo_dom" }
+selectors = { version = "0.44.0", git = "https://github.com/AI-Dico/stylo", rev = "2fa48907580f5111140964ebf7c83fb10bb5fee2", package = "selectors" }
 cssparser = { version = "0.38.0" }
 
 # HTML5ever dependencies

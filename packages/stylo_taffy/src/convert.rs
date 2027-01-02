@@ -489,9 +489,11 @@ pub fn content_alignment(
         stylo::AlignFlags::END => taffy::AlignContent::END,
         stylo::AlignFlags::LEFT => taffy::AlignContent::START,
         stylo::AlignFlags::RIGHT => taffy::AlignContent::END,
-        stylo::AlignFlags::FLEX_START => taffy::AlignContent::FLEX_START,
+        stylo::AlignFlags::FLEX_START | stylo::AlignFlags::FLOW_START => {
+            taffy::AlignContent::FLEX_START
+        }
         stylo::AlignFlags::STRETCH => taffy::AlignContent::STRETCH,
-        stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
+        stylo::AlignFlags::FLEX_END | stylo::AlignFlags::FLOW_END => taffy::AlignContent::FLEX_END,
         stylo::AlignFlags::CENTER => taffy::AlignContent::CENTER,
         stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContent::SPACE_BETWEEN,
         stylo::AlignFlags::SPACE_AROUND => taffy::AlignContent::SPACE_AROUND,
@@ -599,8 +601,10 @@ pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<ta
         stylo::AlignFlags::AUTO => return None,
         stylo::AlignFlags::NORMAL => return Some(taffy::AlignItems::NORMAL),
         stylo::AlignFlags::STRETCH => taffy::AlignItems::STRETCH,
-        stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
-        stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,
+        stylo::AlignFlags::FLEX_START | stylo::AlignFlags::FLOW_START => {
+            taffy::AlignItems::FLEX_START
+        }
+        stylo::AlignFlags::FLEX_END | stylo::AlignFlags::FLOW_END => taffy::AlignItems::FLEX_END,
         stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
         stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
         stylo::AlignFlags::START => taffy::AlignItems::START,
@@ -609,7 +613,9 @@ pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<ta
         stylo::AlignFlags::LEFT => taffy::AlignItems::START,
         stylo::AlignFlags::RIGHT if is_horiz_rtl => taffy::AlignItems::START,
         stylo::AlignFlags::RIGHT => taffy::AlignItems::END,
-        stylo::AlignFlags::CENTER => taffy::AlignItems::CENTER,
+        // There is no anchor positioning, so no box has a default anchor box. Without one,
+        // `anchor-center` is `center`.
+        stylo::AlignFlags::CENTER | stylo::AlignFlags::ANCHOR_CENTER => taffy::AlignItems::CENTER,
         stylo::AlignFlags::BASELINE => taffy::AlignItems::BASELINE,
         // Taffy does not support last-baseline alignment, so map it to its
         // fallback alignment of `self-end` (https://www.w3.org/TR/css-align-3/#baseline-values)
