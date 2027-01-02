@@ -416,8 +416,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // because those values force a `visible` partner axis to compute to `auto`. So only
         // `overflow: clip` can leave one axis clipped and the other visible.
         BlitzPoint {
-            x: !matches!(box_style.overflow_x, Overflow::Visible),
-            y: !matches!(box_style.overflow_y, Overflow::Visible),
+            x: !matches!(node.used_overflow().x, Overflow::Visible),
+            y: !matches!(node.used_overflow().y, Overflow::Visible),
         }
     }
 

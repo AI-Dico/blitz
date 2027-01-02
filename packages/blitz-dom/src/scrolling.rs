@@ -6,40 +6,52 @@ use std::time::Duration;
 use blitz_traits::events::{BlitzScrollEvent, DomEvent, DomEventData, EventDispatchSource};
 use blitz_traits::node_id::NodeId;
 use blitz_traits::time::Timestamp;
+use markup5ever::{local_name, ns};
 use style::values::computed::Overflow;
 use stylo_taffy::CopyStyleGetters;
 
 use crate::events::{DragMode, WheelGesture};
+use crate::layout::damage::ALL_DAMAGE;
+use crate::node::NodeFlags;
 use crate::util::Point;
 use crate::{BaseDocument, Node};
 
 fn node_scroll_range(node: &Node, include_hidden: bool) -> (Point<f64>, Point<f64>) {
-    let scrollable = |overflow| match overflow {
-        Overflow::Scroll | Overflow::Auto => true,
-        Overflow::Hidden => include_hidden,
-        _ => false,
-    };
-    let (can_x_scroll, can_y_scroll) = node
-        .primary_styles()
-        .filter(|_| !node.is_split_inline())
-        .map(|styles| {
-            (
-                scrollable(styles.clone_overflow_x()),
-                scrollable(styles.clone_overflow_y()),
-            )
-        })
-        .unwrap_or((false, false));
+    let overflow = node.used_overflow();
+    let offset = node.scroll_offset();
     let (min, max) = node.scroll_range();
-    (
-        Point {
-            x: if can_x_scroll { min.x } else { 0.0 },
-            y: if can_y_scroll { min.y } else { 0.0 },
-        },
-        Point {
-            x: if can_x_scroll { max.x } else { 0.0 },
-            y: if can_y_scroll { max.y } else { 0.0 },
-        },
-    )
+    let range = |overflow, offset, min, max| match overflow {
+        _ if node.is_split_inline() => (0.0, 0.0),
+        Overflow::Scroll | Overflow::Auto => (min, max),
+        Overflow::Hidden if include_hidden => (min, max),
+        // The user does not take back what a script has scrolled
+        Overflow::Hidden => (offset, offset),
+        _ => (0.0, 0.0),
+    };
+    let x = range(overflow.x, offset.x, min.x, max.x);
+    let y = range(overflow.y, offset.y, min.y, max.y);
+    (Point { x: x.0, y: y.0 }, Point { x: x.1, y: y.1 })
+}
+
+/// The `body` whose `overflow` applies to the viewport, as the root element leaves that to it
+/// (css-overflow-3 §3.3). Like in browsers, a later `body` does not step in for the first.
+fn viewport_body(root: &Node) -> Option<&Node> {
+    let is_html = |node: &Node, name| {
+        (node.element_data()).is_some_and(|el| el.name.ns == ns!(html) && el.name.local == name)
+    };
+    let overflow = root.primary_styles()?;
+    if !is_html(root, local_name!("html"))
+        || (overflow.clone_overflow_x(), overflow.clone_overflow_y())
+            != (Overflow::Visible, Overflow::Visible)
+        || !root.has_boxes()
+        || root.has_containment()
+    {
+        return None;
+    }
+    (root.children.iter())
+        .map(|&id| &root.tree()[id])
+        .find(|node| is_html(node, local_name!("body")))
+        .filter(|body| body.has_boxes() && !body.has_containment())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -61,8 +73,8 @@ pub enum ScrollLogicalPosition {
 /// What a scroll applies to.
 ///
 /// Per the CSS overflow propagation rules the root element has no scrolling mechanism of its
-/// own (its overflow is applied to the viewport), so [`ScrollTarget::Node`] holding the root
-/// element is equivalent to [`ScrollTarget::Viewport`].
+/// own (its overflow, or that of `body`, is applied to the viewport), so [`ScrollTarget::Node`]
+/// holding the root element is equivalent to [`ScrollTarget::Viewport`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrollTarget {
     Node(NodeId),
@@ -174,6 +186,44 @@ fn ease_in_out_cubic(t: f64) -> f64 {
 }
 
 impl BaseDocument {
+    /// Find the elements that leave their `overflow` to the viewport, after the styles have changed.
+    /// The style of the root element decides what the `overflow` of `body` does, so `body` can need
+    /// layout without a change of its own.
+    pub(crate) fn update_viewport_overflow(&mut self) {
+        let root = self.root_element();
+        let sources = [Some(root.id), viewport_body(root).map(|body| body.id)];
+        let old = std::mem::replace(&mut self.viewport_overflow_sources, sources);
+        if old == sources {
+            return;
+        }
+        for id in old.into_iter().chain(sources).flatten() {
+            let Some(node) = self.nodes.get_mut(id) else {
+                continue;
+            };
+            let on_viewport = sources.contains(&Some(id));
+            if node.flags.contains(NodeFlags::OVERFLOW_ON_VIEWPORT) == on_viewport {
+                continue;
+            }
+            node.flags.set(NodeFlags::OVERFLOW_ON_VIEWPORT, on_viewport);
+            node.insert_damage(ALL_DAMAGE);
+        }
+    }
+
+    /// Whether `overflow` keeps the user from scrolling the viewport on each axis. `visible` is `auto`
+    /// there, and `clip` is `hidden`.
+    fn viewport_is_hidden(&self) -> Point<bool> {
+        let [root, body] = self.viewport_overflow_sources;
+        let source = body.or(root).and_then(|id| self.nodes.get(id));
+        let hidden = |overflow| matches!(overflow, Overflow::Hidden | Overflow::Clip);
+        match source.and_then(Node::primary_styles) {
+            Some(style) => Point {
+                x: hidden(style.clone_overflow_x()),
+                y: hidden(style.clone_overflow_y()),
+            },
+            None => Point { x: false, y: false },
+        }
+    }
+
     pub(crate) fn clamp_node_scroll_offset(&mut self, node_id: NodeId) {
         let node = &self.nodes[node_id];
         if !node.is_element()
@@ -212,7 +262,7 @@ impl BaseDocument {
     }
 
     pub(crate) fn clamp_viewport_scroll(&mut self) {
-        let (current, min, max) = self.scroll_state(ScrollTarget::Viewport, false);
+        let (current, min, max) = self.scroll_state(ScrollTarget::Viewport, true);
         let clamped = Point {
             x: current.x.clamp(min.x, max.x),
             y: current.y.clamp(min.y, max.y),
@@ -676,7 +726,17 @@ impl BaseDocument {
                     x: (content_width - window_width).max(0.0),
                     y: (content_height - window_height).max(0.0),
                 };
-                (self.viewport_scroll(), Point::ZERO, max)
+                let (current, mut min, mut max) = (self.viewport_scroll(), Point::ZERO, max);
+                if !include_hidden {
+                    let hidden = self.viewport_is_hidden();
+                    if hidden.x {
+                        (min.x, max.x) = (current.x, current.x);
+                    }
+                    if hidden.y {
+                        (min.y, max.y) = (current.y, current.y);
+                    }
+                }
+                (current, min, max)
             }
             ScrollTarget::Node(node_id) => {
                 let Some(node) = self.nodes.get(node_id) else {

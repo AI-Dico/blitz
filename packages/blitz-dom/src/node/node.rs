@@ -103,6 +103,9 @@ bitflags! {
         /// An anonymous block that starts with the marker of the list item around it, which is inside
         /// of that box. Set when the block is created.
         const HOLDS_MARKER = 1 << 20;
+        /// The `overflow` of the element applies to the viewport instead of to its box. Set after each
+        /// style pass, by `BaseDocument::update_viewport_overflow`.
+        const OVERFLOW_ON_VIEWPORT = 1 << 21;
     }
 }
 
@@ -746,6 +749,23 @@ impl Node {
     /// Its background and borders are only around its inline content, in the anonymous blocks.
     pub fn is_split_inline(&self) -> bool {
         self.flags.contains(NodeFlags::IS_SPLIT_INLINE)
+    }
+
+    /// The used value of `overflow`: `visible` if that of the element applies to the viewport, and the
+    /// computed value otherwise.
+    pub fn used_overflow(&self) -> crate::Point<Overflow> {
+        let style = (self.primary_styles())
+            .filter(|_| !self.flags.contains(NodeFlags::OVERFLOW_ON_VIEWPORT));
+        style.map_or(
+            crate::Point {
+                x: Overflow::Visible,
+                y: Overflow::Visible,
+            },
+            |style| crate::Point {
+                x: style.clone_overflow_x(),
+                y: style.clone_overflow_y(),
+            },
+        )
     }
 
     /// Whether this is an anonymous block, and not generated content.
@@ -1527,6 +1547,9 @@ impl Node {
             if self.is_split_inline() {
                 flags |= stylo_taffy::StyleFlags::IS_SPLIT_INLINE;
             }
+            if self.flags.contains(NodeFlags::OVERFLOW_ON_VIEWPORT) {
+                flags |= stylo_taffy::StyleFlags::OVERFLOW_ON_VIEWPORT;
+            }
             if let Some(inline_layout) = el.inline_layout_data.as_deref() {
                 flags |= inline_layout.span_cb_flags;
             }
@@ -1563,12 +1586,29 @@ impl Node {
         style
     }
 
-    /// Whether the node has any `contain` value, which blocks `writing-mode` propagation from
-    /// `<body>` to the root (css-writing-modes-3 §8).
-    #[cfg(feature = "writing-mode")]
+    /// Whether any containment is active on the box, which blocks the propagation of properties from
+    /// `<body>` (css-contain-2 §2).
     pub(crate) fn has_containment(&self) -> bool {
-        self.primary_styles()
-            .is_some_and(|style| !style.clone_contain().is_empty())
+        use style::values::computed::Contain;
+
+        self.primary_styles().is_some_and(|style| {
+            let contain = style.clone_contain();
+            let is_size_container = style.get_box().container_type.is_size_container_type();
+            if contain.is_empty() && !is_size_container {
+                return false;
+            }
+            // Only style containment applies to every element.
+            let display = style.clone_display();
+            let applicable = match (display.outside(), display.inside()) {
+                _ if display.is_inline_flow() => Contain::STYLE,
+                (_, DisplayInside::Table | DisplayInside::TableCell) => {
+                    Contain::STYLE | Contain::LAYOUT | Contain::PAINT
+                }
+                (DisplayOutside::InternalTable, _) => Contain::STYLE,
+                _ => Contain::all(),
+            };
+            is_size_container || contain.intersects(applicable)
+        })
     }
 
     /// Whether the node is a flex container with a column `flex-direction`, i.e. aligns its
@@ -1964,31 +2004,28 @@ impl Node {
         // The content is clipped to the padding box on axes where overflow is not visible, as it is
         // in painting. The overflow of the root element is that of the viewport.
         let is_cut_cell = self.is_cut_cell();
-        let clips_point = !self.is_root_element()
-            && !self.is_split_inline()
-            && self.primary_styles().is_some_and(|style| {
-                let x = x - self.scroll_offset().x as f32;
-                let y = y - self.scroll_offset().y as f32;
-                ((is_cut_cell || style.clone_overflow_x() != Overflow::Visible)
-                    && (x < layout.border.left || x > size.width - layout.border.right))
-                    || ((is_cut_cell || style.clone_overflow_y() != Overflow::Visible)
-                        && (y < layout.border.top || y > size.height - layout.border.bottom))
-            });
+        let overflow = self.used_overflow();
+        let clips_point = !self.is_root_element() && !self.is_split_inline() && {
+            let x = x - self.scroll_offset().x as f32;
+            let y = y - self.scroll_offset().y as f32;
+            ((is_cut_cell || overflow.x != Overflow::Visible)
+                && (x < layout.border.left || x > size.width - layout.border.right))
+                || ((is_cut_cell || overflow.y != Overflow::Visible)
+                    && (y < layout.border.top || y > size.height - layout.border.bottom))
+        };
 
         // What a fieldset clips starts below its legend.
         let has_legend = self.rendered_legend().is_some();
-        let is_beside_legend = has_legend
-            && self.primary_styles().is_some_and(|style| {
-                let inset = self.scrollport_inset();
-                let (x, y) = (
-                    x - self.scroll_offset().x as f32,
-                    y - self.scroll_offset().y as f32,
-                );
-                (style.clone_overflow_x() != Overflow::Visible
-                    && (x < inset.left || x > size.width - inset.right))
-                    || (style.clone_overflow_y() != Overflow::Visible
-                        && (y < inset.top || y > size.height - inset.bottom))
-            });
+        let is_beside_legend = has_legend && {
+            let inset = self.scrollport_inset();
+            let (x, y) = (
+                x - self.scroll_offset().x as f32,
+                y - self.scroll_offset().y as f32,
+            );
+            (overflow.x != Overflow::Visible && (x < inset.left || x > size.width - inset.right))
+                || (overflow.y != Overflow::Visible
+                    && (y < inset.top || y > size.height - inset.bottom))
+        };
         let is_clipped = |id: NodeId| match has_legend {
             true => is_beside_legend && !self.rendered_legend_contains(id),
             false => clips_point,
@@ -2633,10 +2670,8 @@ impl Node {
         if self.is_split_inline() {
             return false;
         }
-        self.primary_styles().is_some_and(|styles| {
-            let box_style = styles.get_box();
-            box_style.overflow_x.is_scrollable() || box_style.overflow_y.is_scrollable()
-        })
+        let overflow = self.used_overflow();
+        overflow.x.is_scrollable() || overflow.y.is_scrollable()
     }
 
     /// Whether the node's `overscroll-behavior` stops scroll chaining on each axis.

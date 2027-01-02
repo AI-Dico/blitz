@@ -51,7 +51,7 @@ impl BaseDocument {
         }
 
         // Only boxes that clip their inline overflow get a marker.
-        if styles.get_box().overflow_x == Overflow::Visible {
+        if owner.used_overflow().x == Overflow::Visible {
             return None;
         }
 

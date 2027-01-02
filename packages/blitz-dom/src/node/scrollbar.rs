@@ -116,15 +116,12 @@ impl Node {
     /// `scrollbar-width: none`.
     pub fn wants_scrollbar(&self, axis: AbsoluteAxis) -> bool {
         use style::values::computed::Overflow;
-        let Some(style) = self.primary_styles() else {
-            return false;
-        };
         if self.scrollbar_width() == ScrollbarWidth::None {
             return false;
         }
         let overflow = match axis {
-            AbsoluteAxis::Horizontal => style.clone_overflow_x(),
-            AbsoluteAxis::Vertical => style.clone_overflow_y(),
+            AbsoluteAxis::Horizontal => self.used_overflow().x,
+            AbsoluteAxis::Vertical => self.used_overflow().y,
         };
         match overflow {
             Overflow::Scroll => true,

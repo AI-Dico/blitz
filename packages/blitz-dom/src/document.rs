@@ -413,6 +413,10 @@ pub struct BaseDocument {
     /// May contain multiple nodes for the same id: `get_element_by_id`
     /// returns the first in tree order.
     pub(crate) nodes_to_id: HashMap<String, SmallVec<[NodeId; 1]>>,
+    /// The root element, and its `body` if the viewport takes the `overflow` of that. Both have
+    /// [`NodeFlags::OVERFLOW_ON_VIEWPORT`](crate::node::NodeFlags::OVERFLOW_ON_VIEWPORT).
+    pub(crate) viewport_overflow_sources: [Option<NodeId>; 2],
+
     /// Sticky boxes and the depth-ordered list affected by each scrollport.
     pub(crate) sticky_nodes: HashMap<NodeId, crate::sticky::StickyEntry>,
     pub(crate) sticky_by_scroller: HashMap<Option<NodeId>, Vec<NodeId>>,
@@ -605,6 +609,7 @@ impl BaseDocument {
             nodes_to_id,
             sticky_nodes: HashMap::new(),
             sticky_by_scroller: HashMap::new(),
+            viewport_overflow_sources: [None; 2],
             viewport_initialized: viewport.window_size != (0, 0),
             viewport,
             media_type,

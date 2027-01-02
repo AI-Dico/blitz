@@ -420,9 +420,9 @@ impl BaseDocument {
             }
             let anc = self.nodes.get(a)?;
             if let Some(s) = anc.primary_styles() {
-                let b = s.get_box();
-                let position = b.position;
-                if (scrolls(b.overflow_x) || scrolls(b.overflow_y))
+                let position = s.get_box().position;
+                let overflow = anc.used_overflow();
+                if (scrolls(overflow.x) || scrolls(overflow.y))
                     && !anc.is_boxless_table_part()
                     && !anc.is_non_atomic_inline()
                     && !anc.is_split_inline()

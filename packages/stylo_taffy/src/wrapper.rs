@@ -56,6 +56,8 @@ bitflags! {
         const IS_SPLIT_INLINE = 1 << 12;
         /// Whether the node is a block container that is a scroll container
         const LAST_BASELINE_IS_MARGIN_EDGE = 1 << 13;
+        /// Whether the viewport has taken the `overflow` of the node, whose own is `visible` then
+        const OVERFLOW_ON_VIEWPORT = 1 << 14;
     }
 }
 
@@ -271,7 +273,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::CoreStyle for TaffyStyloStyle<T> 
 
     #[inline]
     fn overflow(&self) -> taffy::Point<taffy::Overflow> {
-        if self.flags.contains(StyleFlags::IS_SPLIT_INLINE) {
+        if (self.flags).intersects(StyleFlags::IS_SPLIT_INLINE | StyleFlags::OVERFLOW_ON_VIEWPORT) {
             return taffy::Point {
                 x: taffy::Overflow::Visible,
                 y: taffy::Overflow::Visible,
