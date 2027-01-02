@@ -2027,6 +2027,7 @@ impl<'doc> DocumentMutator<'doc> {
             element.input_children.clear();
             element.input_children.push(id);
             self.append_children(target_id, &[id]);
+            #[cfg_attr(not(feature = "file-input"), allow(clippy::needless_return))]
             return;
         }
         #[cfg(feature = "file-input")]
