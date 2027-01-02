@@ -810,98 +810,7 @@ impl LayoutPassState<'_> {
                 }
 
                 if node.flags.is_table_root() {
-                    // The space available to an absolutely positioned table never exceeds
-                    // the size of its containing block (less the table's margins), even
-                    // when negative insets would otherwise add to it
-                    // (https://drafts.csswg.org/css-tables-3/#abspos).
-                    let mut inputs = inputs;
-                    if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
-                        let margin = self.nodes[dom_node_id(node_id)]
-                            .layout_style()
-                            .margin()
-                            .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
-                        let max_available_space = inputs
-                            .parent_size
-                            .maybe_sub(margin.sum_axes())
-                            .maybe_max(taffy::Size::ZERO);
-                        inputs.available_space =
-                            inputs.available_space.maybe_min(max_available_space);
-                    }
-
-                    let SpecialElementData::TableRoot(context) = &self.nodes[dom_node_id(node_id)]
-                        .data
-                        .downcast_element()
-                        .unwrap()
-                        .special_data
-                    else {
-                        panic!("Node marked as table root but doesn't have TableContext");
-                    };
-                    let context = Arc::clone(context);
-
-                    let is_measured_by_parent =
-                        self.parent_measures_table(&self.nodes[dom_node_id(node_id)]);
-                    let mut table_wrapper = TableTreeWrapper {
-                        doc: self,
-                        ctx: context,
-                        grid_offset: 0.,
-                        is_measured_by_parent,
-                        style_override: None,
-                        cell_candidates: Vec::new(),
-                        moved_overflow: None,
-                        full_grid: None,
-                        keeps_width: false,
-                    };
-                    let mut output = table_wrapper.layout(node_id, inputs);
-
-                    // Absolutely positioned children take no part in the table grid. Their
-                    // static position is the top-left of the table's content box.
-                    let moved_overflow = table_wrapper.moved_overflow;
-                    let context = table_wrapper.ctx;
-                    if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty()
-                    {
-                        let style = &context.style;
-                        let parent_width = inputs.parent_size.width;
-                        let padding = style
-                            .padding
-                            .resolve_or_zero(parent_width, resolve_calc_value);
-                        let border = style
-                            .border
-                            .resolve_or_zero(parent_width, resolve_calc_value);
-                        let static_position = taffy::Point {
-                            x: padding.left + border.left,
-                            y: table_wrapper.grid_offset + padding.top + border.top,
-                        }
-                        .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
-                        let in_flow_count = context.cells.len() + context.captions.len();
-                        for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
-                            output.oof_candidates.push(OofCandidate {
-                                node: taffy_node_id(*child_id),
-                                order: (in_flow_count + idx) as u32,
-                                position: *position,
-                                static_position,
-                            });
-                        }
-                    }
-
-                    // HACK: Cap scrollable overflow at node size to prevent scrolling
-                    let overflow = output.scrollable_overflow_rect;
-                    let mut rect = taffy::Rect {
-                        left: 0.0,
-                        top: 0.0,
-                        right: overflow.right().min(output.size.width),
-                        bottom: overflow.bottom().min(output.size.height),
-                    };
-                    if let Some(moved) = moved_overflow
-                        && !self.is_scroll_container(dom_node_id(node_id))
-                    {
-                        rect = rect.union(moved);
-                    }
-                    output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(
-                        rect,
-                        output.scrollable_overflow_rect.is_reversed(),
-                    );
-
-                    return output;
+                    return self.compute_table_root_layout(node_id, inputs);
                 }
 
                 if node.flags.is_inline_root() {
@@ -942,6 +851,102 @@ impl LayoutPassState<'_> {
 
             _ => taffy::LayoutOutput::HIDDEN,
         }
+    }
+
+    /// This is a function of its own so that its locals take no stack in each level of other boxes.
+    #[inline(never)]
+    fn compute_table_root_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::LayoutInput,
+    ) -> taffy::LayoutOutput {
+        // The space available to an absolutely positioned table never exceeds
+        // the size of its containing block (less the table's margins), even
+        // when negative insets would otherwise add to it
+        // (https://drafts.csswg.org/css-tables-3/#abspos).
+        let mut inputs = inputs;
+        if self.nodes[dom_node_id(node_id)].is_out_of_flow() {
+            let margin = self.nodes[dom_node_id(node_id)]
+                .layout_style()
+                .margin()
+                .resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+            let max_available_space = inputs
+                .parent_size
+                .maybe_sub(margin.sum_axes())
+                .maybe_max(taffy::Size::ZERO);
+            inputs.available_space = inputs.available_space.maybe_min(max_available_space);
+        }
+
+        let SpecialElementData::TableRoot(context) = &self.nodes[dom_node_id(node_id)]
+            .data
+            .downcast_element()
+            .unwrap()
+            .special_data
+        else {
+            panic!("Node marked as table root but doesn't have TableContext");
+        };
+        let context = Arc::clone(context);
+
+        let is_measured_by_parent = self.parent_measures_table(&self.nodes[dom_node_id(node_id)]);
+        let mut table_wrapper = TableTreeWrapper {
+            doc: self,
+            ctx: context,
+            grid_offset: 0.,
+            is_measured_by_parent,
+            style_override: None,
+            cell_candidates: Vec::new(),
+            moved_overflow: None,
+            full_grid: None,
+            keeps_width: false,
+        };
+        let mut output = table_wrapper.layout(node_id, inputs);
+
+        // Absolutely positioned children take no part in the table grid. Their
+        // static position is the top-left of the table's content box.
+        let moved_overflow = table_wrapper.moved_overflow;
+        let context = table_wrapper.ctx;
+        if inputs.run_mode == RunMode::PerformLayout && !context.oof_children.is_empty() {
+            let style = &context.style;
+            let parent_width = inputs.parent_size.width;
+            let padding = style
+                .padding
+                .resolve_or_zero(parent_width, resolve_calc_value);
+            let border = style
+                .border
+                .resolve_or_zero(parent_width, resolve_calc_value);
+            let static_position = taffy::Point {
+                x: padding.left + border.left,
+                y: table_wrapper.grid_offset + padding.top + border.top,
+            }
+            .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
+            let in_flow_count = context.cells.len() + context.captions.len();
+            for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
+                output.oof_candidates.push(OofCandidate {
+                    node: taffy_node_id(*child_id),
+                    order: (in_flow_count + idx) as u32,
+                    position: *position,
+                    static_position,
+                });
+            }
+        }
+
+        // HACK: Cap scrollable overflow at node size to prevent scrolling
+        let overflow = output.scrollable_overflow_rect;
+        let mut rect = taffy::Rect {
+            left: 0.0,
+            top: 0.0,
+            right: overflow.right().min(output.size.width),
+            bottom: overflow.bottom().min(output.size.height),
+        };
+        if let Some(moved) = moved_overflow
+            && !self.is_scroll_container(dom_node_id(node_id))
+        {
+            rect = rect.union(moved);
+        }
+        output.scrollable_overflow_rect =
+            taffy::ScrollableOverflow::new(rect, output.scrollable_overflow_rect.is_reversed());
+
+        output
     }
 }
 
