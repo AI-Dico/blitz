@@ -1876,9 +1876,6 @@ impl Node {
             || x > size.width + self.scroll_offset().x as f32
             || y < self.scroll_offset().y as f32
             || y > size.height + self.scroll_offset().y as f32);
-        if !matches_self && self.is_cut_cell() {
-            return None;
-        }
 
         let layout = self.final_layout();
         let overflow_rect = layout.scrollable_overflow_rect;
@@ -1964,8 +1961,23 @@ impl Node {
             taffy::Point { x: 0.0, y: 0.0 }
         };
 
+        // The content is clipped to the padding box on axes where overflow is not visible, as it is
+        // in painting. The overflow of the root element is that of the viewport.
+        let is_cut_cell = self.is_cut_cell();
+        let clips_point = !self.is_root_element()
+            && !self.is_split_inline()
+            && self.primary_styles().is_some_and(|style| {
+                let x = x - self.scroll_offset().x as f32;
+                let y = y - self.scroll_offset().y as f32;
+                ((is_cut_cell || style.clone_overflow_x() != Overflow::Visible)
+                    && (x < layout.border.left || x > size.width - layout.border.right))
+                    || ((is_cut_cell || style.clone_overflow_y() != Overflow::Visible)
+                        && (y < layout.border.top || y > size.height - layout.border.bottom))
+            });
+
         // What a fieldset clips starts below its legend.
-        let is_beside_legend = self.rendered_legend().is_some()
+        let has_legend = self.rendered_legend().is_some();
+        let is_beside_legend = has_legend
             && self.primary_styles().is_some_and(|style| {
                 let inset = self.scrollport_inset();
                 let (x, y) = (
@@ -1977,7 +1989,10 @@ impl Node {
                     || (style.clone_overflow_y() != Overflow::Visible
                         && (y < inset.top || y > size.height - inset.bottom))
             });
-        let is_clipped = |id: NodeId| is_beside_legend && !self.rendered_legend_contains(id);
+        let is_clipped = |id: NodeId| match has_legend {
+            true => is_beside_legend && !self.rendered_legend_contains(id),
+            false => clips_point,
+        };
 
         // Positive z_index hoisted children
         if matches_hoisted_content {
@@ -2047,16 +2062,6 @@ impl Node {
                 }
             }
         }
-
-        // Line boxes are clipped to the padding box on axes where overflow is not visible.
-        let clips_point = self.primary_styles().is_some_and(|style| {
-            let x = x - self.scroll_offset().x as f32;
-            let y = y - self.scroll_offset().y as f32;
-            (style.clone_overflow_x() != Overflow::Visible
-                && (x < layout.border.left || x > size.width - layout.border.right))
-                || (style.clone_overflow_y() != Overflow::Visible
-                    && (y < layout.border.top || y > size.height - layout.border.bottom))
-        });
 
         // Inline children
         if self.flags.is_inline_root() {

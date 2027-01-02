@@ -547,3 +547,77 @@ fn long_and_deep_tables_stay_fast() {
     let thread = std::thread::Builder::new().stack_size(64 << 20).spawn(deep);
     thread.unwrap().join().unwrap();
 }
+
+/// The spans reach past the last column that a table counts, and that its grid has.
+#[test]
+fn very_many_wide_spans_do_not_panic() {
+    for layout in ["fixed", "auto"] {
+        let table = |class: &str| {
+            let cells = "<td colspan=1000></td>".repeat(66);
+            let mut h = page(&format!(
+                "<table id=t style='border-spacing:0;table-layout:{layout};width:600px'><col class={class}><tr>{cells}<td id=last>x</table>"
+            ));
+            paint(&mut h);
+            (rect(&h, "#t"), rect(&h, "#last"))
+        };
+        // The first column is next to nothing of the width
+        let (all, collapsed) = (table("v"), table("c"));
+        assert!((all.0.2 - 600.).abs() < 1., "{layout}: {:?}", all.0);
+        assert!(
+            (collapsed.0.2 - all.0.2).abs() < 10.,
+            "{layout}: {:?}",
+            collapsed.0
+        );
+        assert_eq!(collapsed.0.3, all.0.3, "{layout}");
+        assert!(
+            (collapsed.1.0 - all.1.0).abs() < 10.,
+            "{layout}: {:?}",
+            collapsed.1
+        );
+    }
+}
+
+/// The border of a box is its own where its content is clipped to the padding box.
+#[test]
+fn clipped_content_takes_no_hits() {
+    let cut = "<table style='border-spacing:0;table-layout:fixed;width:160px'><col><col class=c><tr><td colspan=2";
+    for (start, end) in [
+        (format!("{cut} id=box style='border:10px solid"), "</table>"),
+        (
+            "<div id=box style='overflow:hidden;width:60px;border:10px solid".to_string(),
+            "</div>",
+        ),
+        (
+            "<div id=box style='overflow:clip;display:flow-root;width:60px;border:10px solid".to_string(),
+            "</div>",
+        ),
+    ] {
+        for place in [
+            "position:relative;left:-10px",
+            "margin-left:-10px",
+            "float:left;margin-left:-10px",
+        ] {
+            let mut h = page(&format!(
+                "{start}'><p id=x style='margin:0;width:200px;height:30px;background:red;{place}'></p>{end}"
+            ));
+            assert_pixels(
+                &mut h,
+                &[((5, 15), [0; 3]), ((15, 15), RED), ((85, 15), WHITE)],
+            );
+            let hit = |x| h.hit(x, 15.).map(|hit| hit.node_id);
+            assert_eq!(hit(5.), Some(h.node("#box")), "{start} {place}");
+            assert_eq!(hit(15.), Some(h.node("#x")), "{start} {place}");
+            assert_ne!(hit(100.), Some(h.node("#x")), "{start} {place}");
+        }
+    }
+    // The overflow of the root element is that of the viewport
+    let h = page(
+        "<style>html{overflow:hidden;height:5px}</style><p id=x style='margin:0;height:30px'></p>",
+    );
+    assert_eq!(h.hit_node(5., 20.), h.node("#x"));
+    // A rendered legend is not clipped
+    let h = page(
+        "<fieldset style='margin:0;padding:0;overflow:hidden;border:10px solid'><legend id=x style='padding:0;height:30px;width:30px'></legend></fieldset>",
+    );
+    assert_eq!(h.hit_node(15., 3.), h.node("#x"));
+}

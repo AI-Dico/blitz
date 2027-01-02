@@ -785,7 +785,9 @@ impl HiddenAxis {
     }
 
     fn count_in(&self, tracks: std::ops::Range<usize>) -> usize {
-        self.0[tracks.end] - self.0[tracks.start]
+        // Very many spanning cells reach past the last column that is counted
+        let before = |track: usize| self.0[track.min(self.0.len() - 1)];
+        before(tracks.end) - before(tracks.start)
     }
 
     fn is_hidden(&self, track: usize) -> bool {
@@ -1025,8 +1027,13 @@ impl TableCell {
         columns: &[taffy::Line<f32>],
         rows: &[taffy::Line<f32>],
     ) -> Option<taffy::Rect<f32>> {
-        let (columns, rows) = (columns.get(self.columns())?, rows.get(self.rows())?);
-        let (first, last) = (columns.first()?, columns.last()?);
+        // A grid has fewer columns than such cells can span
+        let column = |index: usize| columns.get(index).or(columns.last());
+        let (first, last) = (
+            column(self.column as usize)?,
+            column(self.columns().end - 1)?,
+        );
+        let rows = rows.get(self.rows())?;
         Some(taffy::Rect {
             left: first.start.min(last.start),
             right: first.end.max(last.end),
