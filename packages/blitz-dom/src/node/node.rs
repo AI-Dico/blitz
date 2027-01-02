@@ -46,7 +46,7 @@ use taffy::{Cache, prelude::Layout};
 use thin_vec::ThinVec;
 
 use super::stylo_data::{ComputedStyleRef, StyloData};
-use super::{Attribute, DocumentData, ElementData, LayoutData};
+use super::{Attribute, DocumentData, ElementData, LayoutData, ListItemLayout};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayOuter {
@@ -100,6 +100,9 @@ bitflags! {
         const AUTO_DIRECTION_IS_RTL = 1 << 18;
         /// It has to decide again before the next style traversal.
         const AUTO_DIRECTION_IS_STALE = 1 << 19;
+        /// An anonymous block that starts with the marker of the list item around it, which is inside
+        /// of that box. Set when the block is created.
+        const HOLDS_MARKER = 1 << 20;
     }
 }
 
@@ -570,6 +573,22 @@ impl Node {
     #[inline]
     pub fn after(&self) -> Option<NodeId> {
         self.element_data().and_then(|data| data.after)
+    }
+
+    #[inline]
+    pub(crate) fn list_item(&self) -> Option<&ListItemLayout> {
+        self.element_data()?.list_item_data.as_deref()
+    }
+
+    /// The node holding the `::marker` style of this list item, if a rule is for it.
+    #[inline]
+    pub(crate) fn marker(&self) -> Option<NodeId> {
+        self.element_data().and_then(|data| data.marker)
+    }
+
+    /// Whether the first line in this box has a list marker.
+    pub(crate) fn has_marker(&self) -> bool {
+        self.list_item().is_some() || self.flags.contains(NodeFlags::HOLDS_MARKER)
     }
 
     /// The node holding this element's `::first-letter` style, if it has one.

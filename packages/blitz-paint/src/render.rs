@@ -1674,6 +1674,7 @@ impl ElementCx<'_, '_> {
             marker,
             position: ListItemLayoutPosition::Outside(layout),
             content_box_subpixel_offset,
+            first_baseline,
         }) = self.list_item
         {
             let x_padding = match marker {
@@ -1689,17 +1690,31 @@ impl ElementCx<'_, '_> {
                 Direction::Rtl => item_layout.size.width - left_inset + x_padding,
             };
 
-            // Align the marker with the baseline of the first line of text in the list item
-            let y_offset = if let Some((text_layout, first_text_line)) = &self
+            let first_line = self
                 .element
                 .inline_layout_data
                 .as_ref()
-                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)))
-            {
+                .and_then(|text_layout| Some((text_layout, text_layout.layout.lines().next()?)));
+            // A float that shortens the line moves the marker with it
+            let float_offset = first_line.as_ref().map_or(0.0, |(_, line)| {
+                let metrics = line.metrics();
+                match self.style.clone_direction() {
+                    Direction::Ltr => metrics.inline_min_coord / layout.scale(),
+                    Direction::Rtl => (metrics.inline_max_coord / layout.scale()
+                        - item_layout.content_box_width())
+                    .min(0.0),
+                }
+            });
+            let x_offset = x_offset + float_offset;
+
+            // Align the marker with the baseline of the first line of text in the list item
+            let y_offset = if let Some((text_layout, first_text_line)) = &first_line {
                 (first_text_line.metrics().baseline
                     - layout.lines().next().unwrap().metrics().baseline)
                     / layout.scale()
                     + text_layout.block_offset
+            } else if let Some(baseline) = first_baseline {
+                baseline - layout.lines().next().unwrap().metrics().baseline / layout.scale()
             } else {
                 0.0
             };

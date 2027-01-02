@@ -6,7 +6,7 @@
 
 #[cfg(feature = "floats")]
 use crate::node::NodeFlags;
-use crate::node::{ComputedStyleRef, ImageData, NodeData, SpecialElementData};
+use crate::node::{ComputedStyleRef, ImageData, ListItemLayout, NodeData, SpecialElementData};
 use crate::{document::BaseDocument, dom_node_id, node::Node, taffy_node_id};
 use blitz_traits::node_id::NodeId as DomNodeId;
 use markup5ever::{LocalName, local_name};
@@ -33,6 +33,7 @@ use taffy::{
 };
 
 pub(crate) mod construct;
+pub(crate) mod counters;
 pub(crate) mod damage;
 pub(crate) mod inline;
 pub(crate) mod legend;
@@ -915,7 +916,14 @@ impl LayoutPassState<'_> {
                         } else {
                             // A flow-root does not participate in its parent's block context
                             let block_ctx = block_ctx.filter(|_| display == Display::Block);
-                            compute_block_layout(self, node_id, inputs, block_ctx)
+                            let marker = (self.nodes[dom_node_id(node_id)].list_item())
+                                .and_then(ListItemLayout::outside_line);
+                            match marker {
+                                Some(line) => {
+                                    self.compute_list_item_layout(node_id, inputs, block_ctx, line)
+                                }
+                                None => compute_block_layout(self, node_id, inputs, block_ctx),
+                            }
                         }
                     }
                     Display::Flex => {
@@ -1161,7 +1169,11 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         let element = node.element_data()?;
         if node.flags.is_inline_root() {
             let inline = element.inline_layout_data.as_ref()?;
-            return Some(inline.text.is_empty() && inline.layout.inline_boxes().len() == 0);
+            return Some(
+                inline.text.is_empty()
+                    && inline.layout.inline_boxes().len() == 0
+                    && node.list_item().is_none(),
+            );
         }
         let holds_no_blocks = element.text_input_data().is_some()
             || element.checkbox_input_checked().is_some()

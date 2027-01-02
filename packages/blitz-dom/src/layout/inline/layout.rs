@@ -27,7 +27,7 @@ use super::fragments::InlineBoxEdges;
 use super::fragments::padded_fragments;
 use crate::layout::LayoutPassState;
 use crate::layout::resolve_calc_value;
-use crate::node::{InlineEdge, InlineLayoutBoxKind};
+use crate::node::{InlineEdge, InlineLayoutBoxKind, ListItemLayout};
 #[cfg(feature = "floats")]
 use crate::node::{TextBrush, TextLayout};
 use crate::text::parley::stylo_to_parley;
@@ -1011,6 +1011,8 @@ impl LayoutPassState<'_> {
             overflow.x.is_scroll_container() || overflow.y.is_scroll_container();
         drop(style);
 
+        let marker_line = (self.nodes[node_id].list_item()).and_then(ListItemLayout::outside_line);
+
         // Empty content still contributes the box's preferred and minimum sizes.
         if !has_styles_preventing_being_collapsed_through
             && node_size == Size::NONE
@@ -1018,6 +1020,7 @@ impl LayoutPassState<'_> {
             && aspect_ratio.is_none()
             && inline_layout.text.is_empty()
             && inline_layout.boxes.is_empty()
+            && marker_line.is_none()
             && (!QUIRKS
                 || !inline_layout
                     .span_cb_flags
@@ -1822,9 +1825,11 @@ impl LayoutPassState<'_> {
 
         // Parley lays out empty text as a single strut-height line (text-editor semantics),
         // but a line box containing no text, inline boxes or other in-flow content is a
-        // zero-height line box in CSS (CSS2 §9.4.2).
-        let has_inline_content =
-            !inline_layout.text.is_empty() || inline_layout.layout.inline_boxes().len() > 0;
+        // zero-height line box in CSS (CSS2 §9.4.2). A marker outside of the box makes a line too.
+        let is_empty =
+            inline_layout.text.is_empty() && inline_layout.layout.inline_boxes().len() == 0;
+        let is_only_marker = is_empty && marker_line.is_some();
+        let has_inline_content = !is_empty || is_only_marker;
 
         let mut height = if has_inline_content {
             inline_layout.layout.height()
@@ -1870,7 +1875,16 @@ impl LayoutPassState<'_> {
             }
         }
 
-        let height = height / scale;
+        // As in Chrome, a marker that is higher than the first line moves the lines down.
+        let marker_space = marker_line
+            .zip(inline_layout.layout.lines().next())
+            .map_or(0.0, |((ascent, _), line)| {
+                (ascent - line.metrics().baseline / scale).max(0.0)
+            });
+        let mut height = height / scale + marker_space;
+        if let Some((_, line_height)) = marker_line.filter(|_| is_only_marker) {
+            height = height.max(line_height);
+        }
         #[cfg(feature = "floats")]
         let height = if is_bfc_root {
             height.max(float_height_contribution)
@@ -1919,9 +1933,9 @@ impl LayoutPassState<'_> {
             taffy::compute_block_align_content_offset(align_content, free_space)
         };
         if perform_layout {
-            inline_layout.block_offset = block_offset;
+            inline_layout.block_offset = block_offset + marker_space;
         }
-        let line_box_top = container_pb.top + block_offset;
+        let line_box_top = container_pb.top + block_offset + marker_space;
 
         // Store sizes and positions of inline boxes, floats, and out-of-flow anchors.
         // Measure passes must not overwrite stored child layouts. Walking a line's items

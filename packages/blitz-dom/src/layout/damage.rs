@@ -3,6 +3,7 @@ use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use stylo_taffy::CopyStyleGetters;
 
+use super::counters::uses_counters;
 use crate::document::PendingImage;
 use crate::net::ResourceHandler;
 use crate::node::NodeFlags;
@@ -92,7 +93,8 @@ impl BaseDocument {
                 && self.nodes[node_id].has_boxes();
             self.note_sticky(node_id, sticky);
             let display = self.nodes[node_id].display_style();
-            self.has_list_items |= display.is_some_and(|display| display.is_list_item());
+            self.has_counters |= display.is_some_and(|display| display.is_list_item())
+                || uses_counters(&self.nodes[node_id]);
         }
 
         let mut damage_from_children = RestyleDamage::empty();
@@ -525,7 +527,13 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
             }
         }
 
-        new.is_pseudo_style() && old.get_counters().content != new.get_counters().content
+        // The counters are updated before boxes are constructed
+        let (old_counters, new_counters) = (old.get_counters(), new.get_counters());
+        new.is_pseudo_style() && old_counters.content != new_counters.content
+            || old_counters.counter_reset != new_counters.counter_reset
+            || old_counters.counter_increment != new_counters.counter_increment
+            || old_counters.counter_set != new_counters.counter_set
+            || old.get_list().quotes != new.get_list().quotes
     };
 
     let text_shaping_needs_recollect = || {

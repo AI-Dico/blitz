@@ -439,8 +439,8 @@ pub struct BaseDocument {
     pub(crate) has_changes: bool,
     /// Set of changed nodes for updating the accessibility tree
     pub(crate) deferred_construction_nodes: Vec<ConstructionTask>,
-    /// Whether there may be list items
-    pub(crate) has_list_items: bool,
+    /// Whether there may be list items or other uses of counters
+    pub(crate) has_counters: bool,
 
     /// Nodes that contain custom widgets
     #[cfg(feature = "custom-widget")]
@@ -655,7 +655,7 @@ impl BaseDocument {
 
             has_changes: false,
             deferred_construction_nodes: Vec::new(),
-            has_list_items: false,
+            has_counters: false,
             #[cfg(feature = "svg")]
             svg_parser: config.svg_parser,
             image_cache: HashMap::new(),
@@ -1671,6 +1671,9 @@ impl BaseDocument {
             }
             if let Some(letter) = node.first_letter() {
                 self.drop_node_ignoring_parent_with(letter, on_drop);
+            }
+            if let Some(marker) = node.marker() {
+                self.drop_node_ignoring_parent_with(marker, on_drop);
             }
 
             for &child in &node.children {

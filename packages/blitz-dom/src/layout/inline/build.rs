@@ -15,10 +15,10 @@ use taffy::{CoreStyle as _, ResolveOrZero as _};
 
 use crate::{
     NodeData,
-    layout::list::BULLET_FONT_FAMILY,
+    layout::list::{marker_text_style, push_bullet},
     node::{
         InlineEdge, InlineLayoutBox, InlineLayoutBoxKind, ListItemLayout, ListItemLayoutPosition,
-        Marker, TextBrush, TextLayout,
+        Marker, NodeFlags, TextBrush, TextLayout,
     },
     text::parley::stylo_to_parley,
 };
@@ -31,7 +31,7 @@ type Letter<'a> = Option<&'a (NodeId, std::ops::Range<usize>, NodeId)>;
 // zero-height strut contributes a point above the baseline (half-leading).
 // Missing extents are ignored by max, leaving the font metrics available
 // to children for middle, text-top, sub and super alignment.
-const NO_STRUT: parley::LineHeight = parley::LineHeight::Absolute(f32::NAN);
+pub(crate) const NO_STRUT: parley::LineHeight = parley::LineHeight::Absolute(f32::NAN);
 
 struct InlineBoxes<'a> {
     items: &'a mut Vec<InlineLayoutBox>,
@@ -209,6 +209,37 @@ fn needs_box_style(
     has_child
 }
 
+/// Push the marker of a list item if it is inside of the box.
+fn push_inside_marker(builder: &mut Builder, nodes: &crate::NodeTree, item: &crate::Node) {
+    let Some(ListItemLayout {
+        marker,
+        position: ListItemLayoutPosition::Inside,
+        ..
+    }) = item.list_item()
+    else {
+        return;
+    };
+    let marker_id = item.id.as_u64();
+    let marker_node = item.marker().map(|id| &nodes[id]);
+    match marker_node.and_then(|marker| marker_text_style(item, marker)) {
+        Some(style) => builder.push_span(style, CaseTransform::NONE),
+        None => builder.push_modified_span(std::iter::empty(), CaseTransform::NONE),
+    }
+    // `::marker { unicode-bidi: isolate }` in the UA style sheet
+    if let Some(style) = item.primary_styles() {
+        builder.embed_span(stylo_to_parley::bidi_isolate(&style));
+    }
+    match marker {
+        // The space is in the element's font and gives the line its height
+        Marker::Char(char) => {
+            push_bullet(builder, marker_id, *char);
+            builder.push_generated_text(marker_id, " ");
+        }
+        Marker::String(str) => builder.push_generated_text(marker_id, str),
+    }
+    builder.pop_span();
+}
+
 pub(crate) fn build_inline_layout_into(
     nodes: &crate::NodeTree,
     layout_ctx: &mut LayoutContext<TextBrush>,
@@ -303,43 +334,9 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
     }
 
     // Render position-inside list items
-    if let Some(ListItemLayout {
-        marker,
-        position: ListItemLayoutPosition::Inside,
-        ..
-    }) = root_node
-        .element_data()
-        .and_then(|el| el.list_item_data.as_deref())
-    {
-        let marker_id = inline_context_root_node_id.as_u64();
-        // `::marker { unicode-bidi: isolate }` in the UA style sheet
-        builder.push_modified_span(std::iter::empty(), CaseTransform::NONE);
-        if let Some(style) = root_node_style.as_deref() {
-            builder.embed_span(stylo_to_parley::bidi_isolate(style));
-        }
-        match marker {
-            // Bullet glyphs live in the bundled bullet font. The position-outside
-            // path already asks for it; without the same span here a marker like
-            // disclosure-closed (U+25B8) falls back to the element's own font and
-            // renders as a missing glyph.
-            // The glyph stands in for one of the element's font, so it must not make the line
-            // taller. The space is in that font and gives the line its height.
-            Marker::Char(char) => {
-                builder.push_modified_span(
-                    [
-                        parley::StyleProperty::FontFamily(BULLET_FONT_FAMILY.into()),
-                        parley::StyleProperty::LineHeight(parley::LineHeight::Absolute(0.)),
-                    ],
-                    CaseTransform::NONE,
-                );
-                builder.push_generated_text(marker_id, char.encode_utf8(&mut [0u8; 4]));
-                builder.pop_span();
-                builder.push_generated_text(marker_id, " ");
-            }
-            Marker::String(str) => builder.push_generated_text(marker_id, str),
-        }
-        builder.pop_span();
-    };
+    let holds_marker = root_node.flags.contains(NodeFlags::HOLDS_MARKER);
+    let item = (root_node.parent.filter(|_| holds_marker)).map_or(root_node, |id| &nodes[id]);
+    push_inside_marker(&mut builder, nodes, item);
     // The marker is a separate box, so words in the content don't continue from it.
     builder.push_word_boundary();
     // The lines have the direction already, but an override also changes the order of the content
@@ -578,9 +575,11 @@ pub(super) fn build_with_width<const QUIRKS: bool>(
                             || !node.children.is_empty()
                             || node.after().is_some()
                             || embedding(node).is_some()
+                            || node.list_item().is_some()
                         {
                             let [has_start, _] = edge_widths;
                             push_box::<QUIRKS>(builder, boxes, nodes, node, has_start, letter);
+                            push_inside_marker(builder, nodes, node);
                             build_inline_children::<QUIRKS>(
                                 builder, boxes, nodes, node, node_id, letter,
                             );

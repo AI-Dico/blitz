@@ -1,138 +1,223 @@
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
-use parley::FontFamily;
+use parley::{StyleProperty, TextStyle};
 use parley_web::{CaseTransform, InlineBuilder};
+use selectors::context::{
+    MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
+};
+use style::applicable_declarations::ApplicableDeclarationList;
 use style::computed_values::list_style_type::T as ListStyleType;
-use style::values::specified::Display;
+use style::context::CascadeInputs;
+use style::properties::{ComputedValues, LonghandId, PropertyDeclarationId};
+use style::rule_tree::RuleCascadeFlags;
+use style::selector_parser::{PseudoElement, RestyleDamage, SelectorImpl};
+use style::servo_arc::Arc as ServoArc;
+use style::shared_lock::StylesheetGuards;
+use style::stylist::RuleInclusion;
+use style::values::computed::Content;
+use style::values::specified::Display as StyloDisplay;
 use style::{
     computed_values::list_style_position::T as ListStylePosition, counter_style::CounterStyle,
 };
 use stylo_taffy::CopyStyleGetters;
+use taffy::{
+    BlockContext, BoxSizing, CoreStyle as _, Dimension, Display, LayoutInput, LayoutOutput,
+    LayoutPartialTree as _, MaybeResolve as _, Point, RequestedAxis, RequestedBaselines,
+    ResolveOrZero as _, RunMode, ScrollableOverflow, SizingMode, compute_block_layout,
+};
 
+use super::construct::in_flow;
+use super::counters::{AFTER, BEFORE, Counters, LIST_ITEM, Level, ReversedStart, uses_counters};
 use super::damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_FC};
+use super::inline::NO_STRUT;
+use super::{LayoutPassState, resolve_calc_value};
 use crate::{
-    BaseDocument, Node,
-    node::{ListItemLayout, ListItemLayoutPosition, Marker},
+    BaseDocument, ElementData, Node, NodeData, dom_node_id,
+    node::{ListItemLayout, ListItemLayoutPosition, Marker, TextBrush},
+    qual_name,
+    stylo::BlitzNode,
     text::parley::stylo_to_parley,
 };
 
-pub(super) const BULLET_FONT_FAMILY: &str = "Bullet, monospace, sans-serif";
-
-/// The `list-item` counter of a list: the next number and what is between two
-struct ListCounter {
-    next: i32,
-    step: i32,
+/// Bullet glyphs live in the bundled bullet font. Without that a marker like disclosure-closed
+/// (U+25B8) falls back to the element's own font and renders as a missing glyph. The glyph stands in
+/// for one of the element's font, which the line is that of, so it must not make the line taller.
+pub(super) fn push_bullet(
+    builder: &mut InlineBuilder<'_, TextBrush>,
+    marker_id: u64,
+    bullet: char,
+) {
+    let style = [
+        StyleProperty::FontFamily("Bullet, monospace, sans-serif".into()),
+        StyleProperty::LineHeight(NO_STRUT),
+    ];
+    builder.push_modified_span(style, CaseTransform::NONE);
+    builder.push_generated_text(marker_id, bullet.encode_utf8(&mut [0u8; 4]));
+    builder.pop_span();
 }
 
 impl BaseDocument {
-    /// Number the list items and make their markers. A list goes through all boxes in it, so its items
-    /// can be in boxes that have no change. Returns whether damage has to be propagated again.
-    pub(crate) fn number_list_items(&mut self, root_id: NodeId) -> bool {
-        self.has_list_items = false;
-        self.number_list_items_in(root_id, None)
+    /// Update the counters, number the list items and make their markers. Counters go through all boxes, so
+    /// what uses them can be in boxes that have no change. Returns whether damage has to be propagated
+    /// again.
+    pub(crate) fn update_all_counters(&mut self, root_id: NodeId) -> bool {
+        self.has_counters = false;
+        let mut counters = Counters::default();
+        let mut level = counters.start_level(None);
+        if let Some(style) = self.nodes[root_id].primary_styles() {
+            self.update_counters(&mut counters, &mut level, &style, Some(root_id), None);
+        }
+        let mut level = counters.start_level(level.list);
+        self.update_counters_in(root_id, &mut counters, &mut level)
     }
 
-    /// Without a list around them, the items with the same parent are numbered together.
-    fn number_list_items_in(&mut self, id: NodeId, mut list: Option<&mut ListCounter>) -> bool {
-        let mut own = ListCounter { next: 1, step: 1 };
+    fn update_counters_in(
+        &mut self,
+        id: NodeId,
+        counters: &mut Counters,
+        level: &mut Level,
+    ) -> bool {
+        self.has_counters |= uses_counters(&self.nodes[id]);
+        let mut is_new = self.count_pseudo(id, BEFORE, counters, level);
         let mut has_damage = false;
-        let children = std::mem::take(&mut self.nodes[id].children);
-        for &child in &children {
-            let Some(display) = self.nodes[child].display_style() else {
+        // The children have to stay in their place, as selectors for `::marker` can depend on that.
+        let mut index = 0;
+        while let Some(&child) = self.nodes[id].children.get(index) {
+            index += 1;
+            let node = &self.nodes[child];
+            let Some(style) = node.primary_styles().map(|style| style.clone()) else {
                 continue;
             };
-            let Some(element) = self.nodes[child].element_data() else {
-                continue;
+            let display = style.clone_display();
+            let number = if display.is_none() || display.is_contents() {
+                None
+            } else {
+                let place = Some((id, index));
+                self.update_counters(counters, level, &style, Some(child), place)
             };
-            if is_numbered(&self.nodes[child], display) {
-                self.has_list_items = true;
-                let list = list.as_deref_mut().unwrap_or(&mut own);
-                let is_li = element.name.local == local_name!("li");
-                let value = is_li.then(|| element.attr_parsed(local_name!("value")));
-                let number = value.flatten().unwrap_or(list.next);
-                list.next = number.saturating_add(list.step);
-                has_damage |= self.set_list_marker(child, number);
-            } else if element.list_item_data.is_some() {
+            if let Some(number) = number {
+                self.has_counters = true;
+                has_damage |= self.set_list_marker(child, number, counters);
+            } else if self.nodes[child].list_item().is_some() {
                 self.nodes[child].element_data_mut().unwrap().list_item_data = None;
             }
-            has_damage |= match self.list_counter(child, display) {
-                _ if display.is_none() => false,
-                Some(mut list) => self.number_list_items_in(child, Some(&mut list)),
-                None => self.number_list_items_in(child, list.as_deref_mut()),
+            if display.is_none() {
+                continue;
+            }
+            if display.is_contents() {
+                // Without a box, what is in it takes part with its siblings. But items are numbered
+                // together by parent.
+                let own = level.own.take();
+                has_damage |= self.update_counters_in(child, counters, level);
+                level.own = own;
+                continue;
+            }
+            let mut content = match self.list_counter(child, &style) {
+                Some((value, step)) => counters.start_list(value, step),
+                None => counters.start_level(level.list),
             };
+            has_damage |= self.update_counters_in(child, counters, &mut content);
+            counters.end_level(content);
         }
-        self.nodes[id].children = children;
+        is_new |= self.count_pseudo(id, AFTER, counters, level);
+        if is_new && !is_built(&self.nodes[id]) {
+            self.nodes[id].insert_damage(ALL_DAMAGE);
+            has_damage = true;
+        }
         has_damage
     }
 
-    /// The counter that an element starts for the items in it
-    fn list_counter(&self, id: NodeId, display: Display) -> Option<ListCounter> {
-        let element = self.nodes[id].element_data()?;
-        let is_ol = element.name.local == local_name!("ol");
-        let is_list =
-            is_ol || matches!(element.name.local, local_name!("ul") | local_name!("menu"));
-        if !is_list || display.is_contents() {
+    /// The value and the step of the counter that a list starts for the items in it
+    fn list_counter(&self, id: NodeId, style: &ComputedValues) -> Option<(i32, i32)> {
+        let node = &self.nodes[id];
+        if !is_list(node, style.clone_display()) {
             return None;
         }
-        let step = if is_ol && element.has_attr(local_name!("reversed")) {
+        let element = node.element_data()?;
+        let is_ol = element.name.local == local_name!("ol");
+        // The UA style sheet has zero
+        let mut resets = style.get_counters().counter_reset.iter();
+        let reset = resets.rfind(|it| it.name.0 == *LIST_ITEM && (it.is_reversed || it.value != 0));
+        let is_reversed = is_ol && element.has_attr(local_name!("reversed"));
+        let step = if is_reversed || reset.is_some_and(|it| it.is_reversed) {
             -1
         } else {
             1
         };
-        let start = is_ol.then(|| element.attr_parsed(local_name!("start")));
-        let next = start.flatten().unwrap_or_else(|| match step {
-            1 => 1,
-            _ => self.count_list_items(id),
-        });
-        Some(ListCounter { next, step })
+        let start = is_ol.then(|| element.attr_parsed::<i32>(local_name!("start")));
+        let value = match (reset, start.flatten()) {
+            (Some(reset), _) if reset.value != i32::MIN => reset.value,
+            (_, Some(start)) => start.saturating_sub(step),
+            _ if step == 1 => 0,
+            _ => {
+                let mut start = ReversedStart::new(self, &LIST_ITEM);
+                start.add_content(id);
+                start.value()
+            }
+        };
+        Some((value, step))
     }
 
-    /// How many items there are in a list, without those of the lists in it
-    fn count_list_items(&self, id: NodeId) -> i32 {
-        let count = |&child: &NodeId| {
-            let node = &self.nodes[child];
-            let Some(display) = node.display_style().filter(|display| !display.is_none()) else {
-                return 0;
-            };
-            let is_list = node.element_data().is_some_and(|element| {
-                let name = &element.name.local;
-                matches!(
-                    *name,
-                    local_name!("ol") | local_name!("ul") | local_name!("menu")
-                )
-            });
-            let in_it = if is_list && !display.is_contents() {
-                0
-            } else {
-                self.count_list_items(child)
-            };
-            in_it + i32::from(is_numbered(node, display))
-        };
-        self.nodes[id].children.iter().map(count).sum()
+    /// Make the marker of `::before` or `::after` if that is a list item.
+    pub(super) fn set_pseudo_marker(&mut self, id: NodeId, index: usize, pseudo: NodeId) {
+        let counters = self.nodes[id].element_data();
+        let counters = counters.and_then(|element| element.pseudo_counters.as_ref());
+        match counters.and_then(|counters| counters[index].number) {
+            Some(number) => {
+                self.set_list_marker(pseudo, number, &mut Counters::default());
+            }
+            None => {
+                self.nodes[pseudo]
+                    .element_data_mut()
+                    .unwrap()
+                    .list_item_data = None
+            }
+        }
     }
 
     /// Returns whether the item needs a new box for the marker.
-    fn set_list_marker(&mut self, id: NodeId, number: i32) -> bool {
+    fn set_list_marker(&mut self, id: NodeId, number: i32, counters: &mut Counters) -> bool {
+        let is_built = is_built(&self.nodes[id]);
+        // The selectors of `::before::marker` are not supported
+        if is_built && !self.nodes[id].is_anonymous() {
+            let style = self.marker_style(id, &mut counters.selector_caches);
+            self.set_marker_node(id, style);
+        }
         let node = &self.nodes[id];
-        let is_built = node
-            .damage()
-            .is_some_and(|damage| damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC));
-        let old = node.element_data().unwrap().list_item_data.as_deref();
-        let styles = node.primary_styles().unwrap();
-        let marker = marker_for_style(styles.get_list_style_type(), number);
-        drop(styles);
+        let old = node.list_item();
+        let marker_node = node.marker().map(|id| &self.nodes[id]);
+        let marker_style = marker_node.and_then(Node::primary_styles);
+        let marker = match marker_style.as_ref().map(|it| &it.get_counters().content) {
+            Some(Content::None) => None,
+            Some(Content::Items(_)) => {
+                (counters.text_of(marker_style.as_ref().unwrap())).map(Marker::String)
+            }
+            _ => marker_for_style(node.primary_styles().unwrap().get_list_style_type(), number),
+        };
+        let marker = match (marker, &marker_style) {
+            (Some(Marker::String(text)), Some(style)) => {
+                Some(Marker::String(transform_marker(node, style, text)))
+            }
+            (marker, _) => marker,
+        };
+        drop(marker_style);
         if !is_built && old.map(|old| &old.marker) == marker.as_ref() {
             return false;
         }
-        let is_inside =
-            |layout: &ListItemLayout| matches!(layout.position, ListItemLayoutPosition::Inside);
-        let was_inside = old.is_some_and(is_inside);
-        let layout = marker.map(|marker| list_item_layout(self, id, marker));
-        // A marker outside of the box has no effect on its layout
-        let is_new_text = was_inside || layout.as_ref().is_some_and(is_inside);
+        // Only the line of a marker outside of the box has an effect on the layout of that
+        let old_line = old.map(ListItemLayout::outside_line);
+        let from_layout = old.map_or((None, Point::ZERO), |old| {
+            (old.first_baseline, old.content_box_subpixel_offset)
+        });
+        let mut layout = marker.map(|marker| list_item_layout(self, id, marker));
+        if let Some(layout) = &mut layout {
+            (layout.first_baseline, layout.content_box_subpixel_offset) = from_layout;
+        }
+        let line = layout.as_ref().map(ListItemLayout::outside_line);
+        let is_new_text = old_line == Some(None) || line == Some(None);
         let node = &mut self.nodes[id];
         node.element_data_mut().unwrap().list_item_data = layout.map(Box::new);
-        if is_built || !is_new_text {
+        if is_built || (!is_new_text && old_line == line) {
             return false;
         }
         node.insert_damage(ALL_DAMAGE);
@@ -140,28 +225,314 @@ impl BaseDocument {
     }
 }
 
-fn is_numbered(node: &Node, display: Display) -> bool {
+impl BaseDocument {
+    /// The style of the `::marker` of a list item, if a rule is for it. It has that of the item otherwise.
+    /// The caches are kept for the next items, as a rule can depend on the place of an item.
+    fn marker_style(
+        &self,
+        id: NodeId,
+        caches: &mut SelectorCaches,
+    ) -> Option<ServoArc<ComputedValues>> {
+        let node = &self.nodes[id];
+        let item = node.primary_styles()?;
+        let guard = self.guard.read();
+        let guards = StylesheetGuards::same(&guard);
+        let marker = PseudoElement::Marker;
+        let animations = Default::default();
+        let mut declarations = ApplicableDeclarationList::new();
+        let mut context = MatchingContext::<SelectorImpl>::new(
+            MatchingMode::ForStatelessPseudoElement,
+            None,
+            caches,
+            self.stylist.quirks_mode(),
+            NeedsSelectorFlags::Yes,
+            MatchingForInvalidation::No,
+        );
+        context.extra_data.originating_element_style = Some(&item);
+        self.stylist.push_applicable_declarations(
+            BlitzNode(node),
+            Some(&marker),
+            None,
+            None,
+            &animations,
+            RuleInclusion::All,
+            &mut declarations,
+            &mut context,
+        );
+        if declarations.is_empty() {
+            return None;
+        }
+        let rules = self
+            .stylist
+            .rule_tree()
+            .compute_rule_node(&mut declarations, &guards);
+        let inputs = CascadeInputs {
+            rules: Some(rules),
+            visited_rules: None,
+            flags: context.extra_data.cascade_input_flags,
+            included_cascade_flags: RuleCascadeFlags::empty(),
+        };
+        Some(self.stylist.compute_pseudo_element_style_with_inputs(
+            inputs,
+            &marker,
+            &guards,
+            Some(&item),
+            Some(BlitzNode(node)),
+        ))
+    }
+
+    fn set_marker_node(&mut self, id: NodeId, style: Option<ServoArc<ComputedValues>>) {
+        let old = self.nodes[id].marker();
+        let Some(style) = style else {
+            if let Some(old) = old {
+                self.remove_node_from_tree(old);
+                self.nodes[id].element_data_mut().unwrap().marker = None;
+            }
+            return;
+        };
+        let marker = old.unwrap_or_else(|| {
+            let element = ElementData::new(qual_name!("div", html), Vec::new());
+            let marker = self.create_node(NodeData::AnonymousBlock(Box::new(element)));
+            self.nodes[marker].parent = Some(id);
+            marker
+        });
+        self.nodes[id].element_data_mut().unwrap().marker = Some(marker);
+        let data = self.nodes[marker].stylo_element_data_mut();
+        data.ensure_init_mut().styles.primary = Some(style);
+    }
+
+    /// The style of `::marker` is cascaded lazily, outside the diff of the list item's own.
+    pub(crate) fn damage_changed_marker(&mut self, id: NodeId, caches: &mut SelectorCaches) {
+        let new = self.marker_style(id, caches);
+        let old = self.nodes[id].marker().map(|id| &self.nodes[id]);
+        let old = old.and_then(Node::primary_styles).map(|it| it.clone());
+        let is_same = match (&old, &new) {
+            (Some(old), Some(new)) => {
+                let difference = RestyleDamage::compute_style_difference::<BlitzNode>(old, new);
+                difference.damage.is_empty()
+            }
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if !is_same {
+            self.nodes[id].insert_damage(ALL_DAMAGE);
+        }
+    }
+}
+
+/// The text style of a marker that has its own style
+pub(super) fn marker_text_style(
+    item: &Node,
+    marker: &Node,
+) -> Option<TextStyle<'static, 'static, TextBrush>> {
+    let style = marker.primary_styles()?;
+    let mut text_style = stylo_to_parley::style(item.id, &style);
+    text_style.brush.first_letter = Some(marker.id);
+    Some(text_style)
+}
+
+/// Apply the `text-transform` of a `::marker` rule. By the UA style sheet of css-lists-3 §3.1 it is not
+/// inherited.
+fn transform_marker(item: &Node, style: &ComputedValues, text: String) -> String {
+    use style::values::specified::text::TextTransformCase;
+    let guard = item
+        .element_data()
+        .and_then(|element| element.guard.as_ref());
+    let (Some(guard), Some(rules)) = (guard, &style.rules) else {
+        return text;
+    };
+    let guard = guard.read();
+    let property = PropertyDeclarationId::Longhand(LonghandId::TextTransform);
+    let has_transform = rules.self_and_ancestors().any(|rule| {
+        (rule.style_source()).is_some_and(|source| source.read(&guard).contains(property))
+    });
+    match style.clone_text_transform().case() {
+        TextTransformCase::Uppercase if has_transform => text.to_uppercase(),
+        TextTransformCase::Lowercase if has_transform => text.to_lowercase(),
+        _ => text,
+    }
+}
+
+impl LayoutPassState<'_> {
+    /// Lay out a list item that holds blocks and has a marker outside of it. The marker is on the first
+    /// line in the blocks. As in Chrome, the blocks move down if it reaches above that, and an item
+    /// without a line is as high as the marker (https://github.com/w3c/csswg-drafts/issues/2418).
+    pub(super) fn compute_list_item_layout(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: LayoutInput,
+        block_ctx: Option<&mut BlockContext<'_>>,
+        (ascent, line_height): (f32, f32),
+    ) -> LayoutOutput {
+        let is_measurement = inputs.run_mode == RunMode::ComputeSize;
+        let has_height = inputs.known_dimensions.height.is_some();
+        let needs_line = !has_height && inputs.axis != RequestedAxis::Horizontal
+            || inputs.requested_baselines.first();
+        if is_measurement && !needs_line {
+            return compute_block_layout(self, node_id, inputs, block_ctx);
+        }
+
+        let requested = inputs.requested_baselines;
+        let block_inputs = LayoutInput {
+            requested_baselines: RequestedBaselines::new(true, requested.last()),
+            ..inputs
+        };
+        let mut output = compute_block_layout(self, node_id, block_inputs, block_ctx);
+
+        let style = self.get_core_container_style(node_id);
+        let parent_size = inputs.parent_size;
+        let padding_border = style
+            .padding()
+            .resolve_or_zero(parent_size.width, resolve_calc_value)
+            + style
+                .border()
+                .resolve_or_zero(parent_size.width, resolve_calc_value);
+        let content_top = padding_border.top;
+        let baseline = output.baselines.first();
+        let baseline = baseline.filter(|_| self.has_first_line(dom_node_id(node_id)) == Some(true));
+        let (space, min_height) = match baseline {
+            Some(baseline) => ((ascent - (baseline - content_top)).max(0.0), 0.0),
+            None => (0.0, line_height),
+        };
+        let has_own_limits = inputs.sizing_mode != SizingMode::ContentSize;
+        let resolve = |size: Dimension| {
+            let size = size.maybe_resolve(parent_size.height, resolve_calc_value);
+            let adjustment = match style.box_sizing() {
+                BoxSizing::ContentBox => padding_border.vertical_axis_sum(),
+                BoxSizing::BorderBox => 0.0,
+            };
+            size.filter(|_| has_own_limits)
+                .map(|size| size + adjustment)
+        };
+        if !has_height && resolve(style.size().height).is_none() {
+            // A minimum height has room for the marker already
+            let is_minimum = resolve(style.min_size().height)
+                .is_some_and(|min| min > 0.0 && min == output.size.height);
+            let height = if is_minimum {
+                output.size.height
+            } else {
+                output.size.height + space
+            };
+            let max_height = resolve(style.max_size().height).unwrap_or(f32::INFINITY);
+            let old = output.size.height;
+            output.size.height = height.max(min_height).min(max_height).max(old);
+        }
+        drop(style);
+
+        output.margins_can_collapse_through = false;
+        output.baselines = output.baselines.offset(space);
+        if !is_measurement {
+            if space > 0.0 {
+                self.move_blocks_down(dom_node_id(node_id), space, &mut output);
+            }
+            let node = &mut self.nodes[dom_node_id(node_id)];
+            // Painting does not lay the marker out in the writing mode
+            let is_vertical =
+                (node.primary_styles()).is_some_and(|style| style.writing_mode.is_vertical());
+            if let Some(item) = node
+                .element_data_mut()
+                .and_then(|element| element.list_item_data.as_mut())
+            {
+                item.first_baseline = baseline
+                    .filter(|_| !is_vertical)
+                    .map(|baseline| baseline + space - content_top);
+            }
+        }
+        output.baselines = output.baselines.retain(requested);
+        output
+    }
+
+    /// Whether the first baseline in a block container is that of a line. It can also be the bottom of a
+    /// scroll container without any (`Some(false)`), which a marker is not aligned with.
+    fn has_first_line(&self, id: NodeId) -> Option<bool> {
+        let node = &self.nodes[id];
+        if node.flags.is_inline_root() {
+            let text = node.element_data()?.inline_layout_data.as_ref()?;
+            let has_line = !text.text.is_empty()
+                || text.layout.inline_boxes().len() > 0
+                || node.list_item().is_some();
+            return has_line.then_some(true);
+        }
+        if node.is_replaced_element() {
+            return None;
+        }
+        if !matches!(node.taffy_display(), Display::Block | Display::FlowRoot) {
+            return Some(true);
+        }
+        let children = node.layout_children.borrow();
+        children.iter().flatten().find_map(|&child| {
+            let node = &self.nodes[child];
+            if !in_flow(node)
+                || node
+                    .display_style()
+                    .is_some_and(|display| display.is_none())
+            {
+                return None;
+            }
+            let is_scroll_container = self.is_scroll_container(child);
+            self.has_first_line(child)
+                .or(is_scroll_container.then_some(false))
+        })
+    }
+
+    /// Floats stay, as the lines around them have been laid out already.
+    fn move_blocks_down(&mut self, id: NodeId, space: f32, output: &mut LayoutOutput) {
+        let children = self.nodes[id].layout_children.take();
+        for &child in children.iter().flatten() {
+            let child = &mut self.nodes[child];
+            if in_flow(child) {
+                child.unrounded_layout_mut().location.y += space;
+            }
+        }
+        self.nodes[id].layout_children.replace(children);
+        output.oof_candidates.translate(Point { x: 0.0, y: space });
+        let overflow = output.scrollable_overflow_rect;
+        let mut rect = overflow.rect();
+        rect.bottom += space;
+        output.scrollable_overflow_rect = ScrollableOverflow::new(rect, overflow.is_reversed());
+    }
+}
+
+pub(super) fn is_numbered(node: &Node, display: StyloDisplay) -> bool {
     display.is_list_item() && !node.is_fieldset()
+}
+
+/// Whether the element has list items of its own
+pub(super) fn is_list(node: &Node, display: StyloDisplay) -> bool {
+    !display.is_contents()
+        && node.element_data().is_some_and(|element| {
+            matches!(
+                element.name.local,
+                local_name!("ol") | local_name!("ul") | local_name!("menu")
+            )
+        })
+}
+
+fn is_built(node: &Node) -> bool {
+    node.damage()
+        .is_some_and(|damage| damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC))
 }
 
 fn list_item_layout(doc: &mut BaseDocument, child_id: NodeId, marker: Marker) -> ListItemLayout {
     let node = &doc.nodes[child_id];
     let styles = node.primary_styles().unwrap();
-    let list_style_type = styles.get_list_style_type();
-    let list_style_position = styles.clone_list_style_position();
+    // The marker of an inline box is in the line with it
+    let list_style_position = if styles.clone_display().is_inline_flow() {
+        ListStylePosition::Inside
+    } else {
+        styles.clone_list_style_position()
+    };
 
     let position = match list_style_position {
         ListStylePosition::Inside => ListItemLayoutPosition::Inside,
         ListStylePosition::Outside => {
-            let mut parley_style = stylo_to_parley::style(child_id, &styles);
+            let marker_node = node.marker().map(|id| &doc.nodes[id]);
+            let own_style = marker_node.and_then(|marker| marker_text_style(node, marker));
+            let mut parley_style =
+                own_style.unwrap_or_else(|| stylo_to_parley::style(child_id, &styles));
             // The UA stylesheet gives `::marker` `white-space: pre` (CSS Lists 3
             // §3.1). Without it the builder collapses the trailing space of
             // "1. " away and an outside marker ends flush against the item text.
             parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
-
-            if let Some(font_family) = font_for_bullet_style(list_style_type) {
-                parley_style.font_family = font_family;
-            }
 
             let mut font_ctx = doc.font_ctx.lock().unwrap();
             let runs = doc
@@ -176,10 +547,7 @@ fn list_item_layout(doc: &mut BaseDocument, child_id: NodeId, marker: Marker) ->
             );
             let marker_id = child_id.as_u64();
             match &marker {
-                Marker::Char(char) => {
-                    let mut buf = [0u8; 4];
-                    builder.push_generated_text(marker_id, char.encode_utf8(&mut buf));
-                }
+                Marker::Char(char) => push_bullet(&mut builder, marker_id, *char),
                 Marker::String(str) => builder.push_generated_text(marker_id, str),
             };
 
@@ -196,61 +564,145 @@ fn list_item_layout(doc: &mut BaseDocument, child_id: NodeId, marker: Marker) ->
         marker,
         position,
         content_box_subpixel_offset: taffy::Point::ZERO,
+        first_baseline: None,
     }
 }
 
 // Determine the marker to render for a given list style type
 fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Marker> {
-    let decimal = || Marker::String(format!("{number}. "));
-    // From 0, if the style has a marker for the number
-    let index = usize::try_from(number).ok().and_then(|n| n.checked_sub(1));
-    Some(match &list_style_type.0 {
+    let style = &list_style_type.0;
+    let text = counter_text(style, number);
+    Some(match style {
         CounterStyle::None => return None,
-        CounterStyle::Name(name) => match &*name.0 {
-            "lower-alpha" | "upper-alpha" => {
-                let Some(index) = index else {
-                    return Some(decimal());
-                };
-                let mut marker = String::new();
-                build_alpha_marker(index, &mut marker);
-                if &*name.0 == "upper-alpha" {
-                    marker.make_ascii_uppercase();
-                }
-                Marker::String(format!("{marker}. "))
-            }
-            "decimal" => decimal(),
-            "cjk-decimal" => match usize::try_from(number) {
-                Ok(number) => Marker::String(cjk_decimal_marker(number)),
-                Err(_) => decimal(),
-            },
-            "disc" => Marker::Char('•'),
-            "circle" => Marker::Char('◦'),
-            "square" => Marker::Char('▪'),
-            "disclosure-open" => Marker::Char('▾'),
-            "disclosure-closed" => Marker::Char('▸'),
-            _ => Marker::Char('□'),
-        },
-        CounterStyle::String(atom_string) => Marker::String(atom_string.as_ref().to_string()),
+        CounterStyle::Name(_) if style.is_bullet() => Marker::Char(text.chars().next()?),
+        CounterStyle::Name(name) if &*name.0 == "cjk-decimal" && number >= 0 => {
+            Marker::String(text + "、")
+        }
+        CounterStyle::Name(_) => Marker::String(text + ". "),
+        CounterStyle::String(_) | CounterStyle::Symbols { .. } => Marker::String(text),
+    })
+}
+
+/// A number in a counter style, without what is around it in a marker
+pub(super) fn counter_text(style: &CounterStyle, number: i32) -> String {
+    let name = match style {
+        CounterStyle::None => return String::new(),
+        CounterStyle::Name(name) => &*name.0,
+        CounterStyle::String(atom_string) => return atom_string.as_ref().to_string(),
         CounterStyle::Symbols { symbols, .. } => {
             // Use symbols from counter-style definition
             let syms = &symbols.0;
-            let len = syms.len();
-            if len == 0 {
-                Marker::Char('•')
-            } else {
-                // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
-                let index = i64::from(number) - 1;
-                let idx = index.rem_euclid(len as i64) as usize;
-                // Symbol is String or Ident variant, extract the string value
-                let sym = &syms[idx];
-                let marker_str = match sym {
-                    style::counter_style::Symbol::String(s) => s.to_string(),
-                    style::counter_style::Symbol::Ident(id) => id.0.to_string(),
-                };
-                Marker::String(marker_str)
+            if syms.is_empty() {
+                return "•".to_string();
             }
+            // Cycle through symbols based on index: 1st, 2nd, 1st, 2nd, etc.
+            let index = i64::from(number) - 1;
+            let idx = index.rem_euclid(syms.len() as i64) as usize;
+            // Symbol is String or Ident variant, extract the string value
+            return match &syms[idx] {
+                style::counter_style::Symbol::String(s) => s.to_string(),
+                style::counter_style::Symbol::Ident(id) => id.0.to_string(),
+            };
         }
-    })
+    };
+    // From 0, if the style has a marker for the number
+    let index = usize::try_from(number).ok().and_then(|n| n.checked_sub(1));
+    let text = match name {
+        "disc" => Some("•".to_string()),
+        "circle" => Some("◦".to_string()),
+        "square" => Some("▪".to_string()),
+        "disclosure-open" => Some("▾".to_string()),
+        "disclosure-closed" => Some("▸".to_string()),
+        "decimal-leading-zero" => Some(format!("{number:02}")),
+        "lower-alpha" | "lower-latin" => index.map(|index| alphabetic('a'..='z', index)),
+        "upper-alpha" | "upper-latin" => index.map(|index| alphabetic('A'..='Z', index)),
+        // Without the final sigma
+        "lower-greek" => {
+            index.map(|index| alphabetic(('α'..='ω').filter(|letter| *letter != 'ς'), index))
+        }
+        "lower-roman" => roman(number).map(|text| text.to_lowercase()),
+        "upper-roman" => roman(number),
+        "armenian" | "upper-armenian" => by_place(&ARMENIAN, number),
+        "lower-armenian" => by_place(&ARMENIAN, number).map(|text| text.to_lowercase()),
+        "georgian" => by_place(&GEORGIAN, number),
+        "cjk-decimal" => usize::try_from(number).ok().map(cjk_decimal_marker),
+        // Also for a name without a counter style
+        _ => None,
+    };
+    text.unwrap_or_else(|| number.to_string())
+}
+
+const ROMAN: [(i32, &str); 13] = [
+    (1000, "M"),
+    (900, "CM"),
+    (500, "D"),
+    (400, "CD"),
+    (100, "C"),
+    (90, "XC"),
+    (50, "L"),
+    (40, "XL"),
+    (10, "X"),
+    (9, "IX"),
+    (5, "V"),
+    (4, "IV"),
+    (1, "I"),
+];
+
+// The letters for 1 to 9 of each place
+const ARMENIAN: [(i32, &str); 4] = [
+    (1000, "ՌՍՎՏՐՑՒՓՔ"),
+    (100, "ՃՄՅՆՇՈՉՊՋ"),
+    (10, "ԺԻԼԽԾԿՀՁՂ"),
+    (1, "ԱԲԳԴԵԶԷԸԹ"),
+];
+
+const GEORGIAN: [(i32, &str); 5] = [
+    (10000, "ჵ"),
+    (1000, "ჩცძწჭხჴჯჰ"),
+    (100, "რსტჳფქღყშ"),
+    (10, "იკლმნჲოპჟ"),
+    (1, "აბგდევზჱთ"),
+];
+
+fn roman(mut number: i32) -> Option<String> {
+    if !(1..=3999).contains(&number) {
+        return None;
+    }
+    let mut text = String::new();
+    for (value, symbol) in ROMAN {
+        while number >= value {
+            text.push_str(symbol);
+            number -= value;
+        }
+    }
+    Some(text)
+}
+
+fn by_place(places: &[(i32, &str)], mut number: i32) -> Option<String> {
+    if number < 1 {
+        return None;
+    }
+    let mut text = String::new();
+    for &(place, letters) in places {
+        if number >= place {
+            text.push(letters.chars().nth((number / place - 1) as usize)?);
+            number %= place;
+        }
+    }
+    Some(text)
+}
+
+/// The text for an index from 0 on, with more letters after the last one
+fn alphabetic(letters: impl Iterator<Item = char>, mut index: usize) -> String {
+    let letters: Vec<char> = letters.collect();
+    let mut text = Vec::new();
+    loop {
+        text.push(letters[index % letters.len()]);
+        match (index / letters.len()).checked_sub(1) {
+            Some(rest) => index = rest,
+            None => return text.iter().rev().collect(),
+        }
+    }
 }
 
 fn cjk_decimal_marker(ordinal: usize) -> String {
@@ -266,31 +718,6 @@ fn cjk_decimal_marker(ordinal: usize) -> String {
     }
     marker.push('、');
     marker
-}
-
-// Override the font to our specific bullet font when rendering bullets
-fn font_for_bullet_style(list_style_type: &ListStyleType) -> Option<FontFamily<'static>> {
-    if list_style_type.0.is_bullet() {
-        return Some(BULLET_FONT_FAMILY.into());
-    }
-
-    None
-}
-
-const ALPHABET: [char; 26] = [
-    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o', 'p', 'q', 'r', 's',
-    't', 'u', 'v', 'w', 'x', 'y', 'z',
-];
-
-// Construct alphanumeric marker from index, appending characters when index exceeds powers of 26
-fn build_alpha_marker(index: usize, str: &mut String) {
-    let rem = index % 26;
-    let sym = ALPHABET[rem];
-    str.insert(0, sym);
-    let rest = (index - rem) as i64 / 26 - 1;
-    if rest >= 0 {
-        build_alpha_marker(rest as usize, str);
-    }
 }
 
 #[cfg(test)]

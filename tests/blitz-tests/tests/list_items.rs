@@ -95,8 +95,9 @@ fn numbers() {
         ),
         ("<ol reversed start=10><li>a</li><li>b</li></ol>", "10. 9."),
         (
+            // Not like Chrome, but by the specification and WPT (li-value-reversed-001.html)
             "<ol reversed><li>a</li><li value=9>b</li><li>c</li></ol>",
-            "3. 9. 8.",
+            "10. 9. 8.",
         ),
         // Lists in lists
         (

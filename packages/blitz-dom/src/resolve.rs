@@ -123,9 +123,9 @@ impl BaseDocument {
 
         // Propagate damage flags (from mutation and restyles) up and down the tree
         let mut damage = self.propagate_damage_flags(root_node_id);
-        if self.has_list_items
+        if self.has_counters
             && damage.intersects(CONSTRUCT_BOX | CONSTRUCT_FC)
-            && self.number_list_items(root_node_id)
+            && self.update_all_counters(root_node_id)
         {
             damage |= self.propagate_damage_flags(root_node_id);
         }

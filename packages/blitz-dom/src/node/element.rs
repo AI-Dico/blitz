@@ -133,6 +133,10 @@ pub struct ElementData {
     /// Owned style-only node, never a child in the DOM or layout tree.
     pub first_letter: Option<NodeId>,
     pub(crate) first_letter_layout: Option<Box<crate::layout::construct::FirstLetterLayout>>,
+    /// Owned style-only node like `first_letter`, for a list item that a `::marker` rule matches.
+    pub(crate) marker: Option<NodeId>,
+    /// What counters and quotes give `::after` and `::before`
+    pub(crate) pseudo_counters: Option<Box<[crate::layout::counters::PseudoCounters; 2]>>,
 
     /// Detailed layout information from the most recent layout (currently
     /// grid track sizing information for grid containers only). Used by
@@ -352,12 +356,18 @@ impl Clone for ElementData {
             background_images: self.background_images.clone(),
             mask_images: self.mask_images.clone(),
             // Glyphs referring to generated pseudos can't be shared by the clone.
-            inline_layout_data: if self.is_html_img() || self.first_letter_layout.is_some() {
+            inline_layout_data: if self.is_html_img()
+                || self.first_letter_layout.is_some()
+                || self.marker.is_some()
+            {
                 None
             } else {
                 self.inline_layout_data.clone()
             },
-            list_item_data: self.list_item_data.clone(),
+            list_item_data: self
+                .list_item_data
+                .clone()
+                .filter(|_| self.marker.is_none()),
             template_contents: self.template_contents,
 
             // Runtime state: reset to defaults.
@@ -375,6 +385,8 @@ impl Clone for ElementData {
             after: None,
             first_letter: None,
             first_letter_layout: None,
+            marker: None,
+            pseudo_counters: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
@@ -499,6 +511,8 @@ impl ElementData {
             after: None,
             first_letter: None,
             first_letter_layout: None,
+            marker: None,
+            pseudo_counters: None,
             detailed_layout_info: taffy::DetailedLayoutInfo::None,
             display_constructed_as: StyloDisplay::Block,
             layout_data: None,
@@ -1143,6 +1157,22 @@ pub struct ListItemLayout {
     /// `final_layout`. Paint draws text from the unrounded origin so that it keeps its sub-pixel
     /// position while box edges stay snapped. Set by the layout rounding pass.
     pub content_box_subpixel_offset: taffy::Point<f32>,
+    /// The baseline of the first line in the blocks of the item, from the top of its content box.
+    /// A marker outside of the box is on that line, if there is one. Set by layout.
+    pub first_baseline: Option<f32>,
+}
+
+impl ListItemLayout {
+    /// The ascent and the height of the line of a marker outside of the box
+    pub(crate) fn outside_line(&self) -> Option<(f32, f32)> {
+        let ListItemLayoutPosition::Outside(layout) = &self.position else {
+            return None;
+        };
+        let line = layout.lines().next()?;
+        let metrics = line.metrics();
+        let scale = layout.scale();
+        Some((metrics.baseline / scale, metrics.line_height / scale))
+    }
 }
 
 //We seperate chars from strings in order to optimise rendering - ie not needing to

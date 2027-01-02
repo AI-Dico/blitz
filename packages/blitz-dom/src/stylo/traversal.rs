@@ -91,6 +91,7 @@ impl crate::document::BaseDocument {
         let mut nodes_needing_style_image_flush = Vec::new();
         let mut newly_hidden_nodes = Vec::new();
         let mut placeholder_nodes = Vec::new();
+        let mut list_items = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
             let mut traverser = RecalcStyle::<QUIRKS_TABLES>::new(context);
@@ -136,6 +137,7 @@ impl crate::document::BaseDocument {
             // last visible layout that have lost their styles or been removed.
             newly_hidden_nodes = traverser.newly_hidden_nodes.into_inner().unwrap();
             placeholder_nodes = traverser.placeholder_nodes.into_inner().unwrap();
+            list_items = traverser.list_items.into_inner().unwrap();
             for &node_id in &newly_hidden_nodes {
                 self.clear_subtree_hoisted_children(node_id);
             }
@@ -158,6 +160,10 @@ impl crate::document::BaseDocument {
         }
         for node_id in placeholder_nodes {
             self.damage_changed_placeholder(node_id);
+        }
+        let mut selector_caches = Default::default();
+        for node_id in list_items {
+            self.damage_changed_marker(node_id, &mut selector_caches);
         }
 
         for event in animation_driver.finish(self) {
@@ -251,6 +257,8 @@ pub struct RecalcStyle<'a, const QUIRKS_TABLES: bool> {
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
     /// Restyled text controls that show a placeholder.
     placeholder_nodes: Mutex<Vec<NodeId>>,
+    /// Restyled list items that have a box already
+    list_items: Mutex<Vec<NodeId>>,
 }
 
 impl<'a, const QUIRKS_TABLES: bool> RecalcStyle<'a, QUIRKS_TABLES> {
@@ -260,6 +268,7 @@ impl<'a, const QUIRKS_TABLES: bool> RecalcStyle<'a, QUIRKS_TABLES> {
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             newly_hidden_nodes: Mutex::new(Vec::new()),
             placeholder_nodes: Mutex::new(Vec::new()),
+            list_items: Mutex::new(Vec::new()),
         }
     }
 }
@@ -370,6 +379,9 @@ impl<'dom, const QUIRKS_TABLES: bool> DomTraversal<BlitzNode<'dom>>
                 .is_some_and(|input| input.placeholder.is_some())
             {
                 self.placeholder_nodes.lock().unwrap().push(el.id);
+            }
+            if el.display_constructed_as().is_list_item() {
+                self.list_items.lock().unwrap().push(el.id);
             }
             sync_pseudo_element_styles(
                 el.0,
