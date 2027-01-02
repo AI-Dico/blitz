@@ -17,6 +17,8 @@ const STYLE: &str = "<!DOCTYPE html><style>\
     .r { counter-reset: c }\
     .m { display: list-item; list-style: decimal }\
     .q { quotes: '<' '>' }\
+    .q4 { quotes: 'A' 'B' 'C' 'D' }\
+    i.o::before { content: open-quote }\
     </style>";
 
 fn page(body: &str) -> Harness {
@@ -51,6 +53,7 @@ fn texts(page: &Harness) -> String {
 
 #[test]
 fn counters_in_content() {
+    let mut wrong = Vec::new();
     for (content, expected) in [
         ("<p class=c></p>", "0"),
         ("<p class='c i'></p><p class='c i'></p>", "1 2"),
@@ -138,6 +141,25 @@ fn counters_in_content() {
             "<p style='counter-reset: list-item 5'></p><b class=m></b>",
             "6.",
         ),
+        (
+            "<style>.v::before { content: counter(list-item) }</style>\
+             <b class='m v'></b><div style='display: contents'><b class='m v'></b></div><b class='m v'></b>",
+            "1. 1 1. 1 2. 2",
+        ),
+        (
+            "<style>.v::before { content: counter(list-item) }</style>\
+             <b class='m v'></b><div style='display: contents'><b class='m v'></b>\
+             <p style='counter-reset: list-item 5'></p><b class='m v'></b></div><b class='m v'></b>",
+            "1. 1 1. 1 6. 6 7. 7",
+        ),
+        (
+            "<ol start=-2147483648><li></li><li></li></ol>",
+            "-2147483648. -2147483647.",
+        ),
+        (
+            "<ol reversed start=2147483647><li></li><li></li></ol>",
+            "2147483647. 2147483646.",
+        ),
         // Reversed ones
         (
             "<div style='counter-reset: reversed(c)'><p class=c style='counter-increment: c -1'></p>\
@@ -156,6 +178,60 @@ fn counters_in_content() {
             "<ol style='counter-reset: reversed(list-item)'><li></li><li><ol><li></li></ol></li></ol>",
             "2. 1. 1.",
         ),
+        (
+            "<style>div::before { content: ''; counter-reset: reversed(c) } p { counter-increment: c -1 }</style>\
+             <div><p class=c></p><p class=c></p></div>",
+            " 2 1",
+        ),
+        (
+            "<div class=c style='counter-reset: reversed(c)'><p style='counter-increment: c -1'></p>\
+             <p style='counter-set: c 5'></p></div><p style='counter-increment: c -3'></p>",
+            "7",
+        ),
+        (
+            "<style>div::after { content: ''; counter-reset: c; counter-increment: c -1 }</style>\
+             <div><b style='counter-reset: reversed(c)'></b><p class=c style='counter-increment: c -1'></p></div>",
+            " 1",
+        ),
+        (
+            "<div class=c style='counter-reset: reversed(c); contain: style'><p style='counter-increment: c -1'></p></div>\
+             <p class=c style='counter-increment: c -1'></p>",
+            "2 1",
+        ),
+        // `display: contents` does not separate the siblings
+        (
+            "<style>p { counter-increment: c -1 }</style>\
+             <div style='display: contents'><b style='counter-reset: reversed(c)'></b><p class=c></p></div>\
+             <p class=c></p><p class=c></p>",
+            "3 2 1",
+        ),
+        (
+            "<style>p { counter-increment: c -1 } b { counter-reset: reversed(c) }</style>\
+             <b></b><p class=c></p><div style='display: contents'><b></b><p class=c></p></div><p class=c></p>",
+            "1 2 1",
+        ),
+        // Style containment: what is in the element has no effect on what is outside of it
+        (
+            "<div class=r><p class='c i'></p><div style='contain: style'><p class='c i'></p><p class='c i'></p></div>\
+             <p class='c i'></p></div>",
+            "1 1.1 1.2 2",
+        ),
+        (
+            "<div class='c i' style='contain: style'><p class=c></p></div><p class=c></p>",
+            "1 1 1",
+        ),
+        (
+            "<div class=r><div style='contain: style; display: contents'><p class='c i'></p></div><p class='c i'></p></div>",
+            "1 2",
+        ),
+        (
+            "<ol reversed><li></li><div style='contain: style'><li></li><li></li></div><li></li></ol>",
+            "2. 1. 2. 1.",
+        ),
+        (
+            "<div class=q4><q>a</q><div style='contain: style'><i class=o></i><i class=o></i></div><i class=o></i></div>",
+            "A B A C A",
+        ),
         // Quotes
         ("<q>a<q>b</q></q><q>c</q>", "“ ” ‘ ’ “ ”"),
         (
@@ -163,8 +239,14 @@ fn counters_in_content() {
             "< > < >  ",
         ),
     ] {
-        assert_eq!(texts(&page(content)), expected, "{content}");
+        let actual = texts(&page(content));
+        if actual != expected {
+            wrong.push(format!(
+                "{content}\n  expected {expected}\n  actual   {actual}"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[test]
@@ -178,6 +260,7 @@ fn counter_styles() {
         ("lower-greek", "-3 0 α ι σμ"),
         ("armenian", "-3 0 Ա Թ ՆԽԴ"),
         ("georgian", "-3 0 ა თ ჳმდ"),
+        ("cjk-decimal", "-3 〇 一 九 四四四"),
         ("disc", "• • • • •"),
         ("unknown", "-3 0 1 9 444"),
     ] {
@@ -211,6 +294,14 @@ fn marker_content_and_style() {
             "<style>li:nth-child(2)::marker { content: 'x'; text-transform: uppercase }</style>\
              <ol style='text-transform: uppercase; list-style-type: lower-roman'><li>a</li><li>b</li></ol>",
             "i. X",
+        ),
+        (
+            "<style>li::marker { content: 'hello you'; text-transform: capitalize }</style><ul><li>a</li></ul>",
+            "Hello You",
+        ),
+        (
+            "<ol style='list-style-type: cjk-decimal'><li>a</li></ol>",
+            "一、",
         ),
         (
             "<ol type=a><li>a</li><li type=I>b</li></ol><ul type=square><li>c</li></ul>",
@@ -294,10 +385,13 @@ fn a_change_gives_the_state_of_a_new_document() {
         .k li::marker { color: red; font-size: 30px }\
         .t li::marker { content: 'x' }\
         .n li::marker { content: none }\
+        .s { display: inline list-item }\
+        .a li::marker { content: attr(data-t) }\
+        .s.on::marker { content: 'B' }\
         .o::before { content: open-quote; display: block }\
         </style>";
     // The change is to `#x`
-    let changes: [(&str, Change, &str); 13] = [
+    let changes: [(&str, Change, &str); 17] = [
         (
             "<p class='c i' id=x></p><p class='c i'></p>",
             |dom, x| set(dom, x, "class", "c"),
@@ -332,6 +426,26 @@ fn a_change_gives_the_state_of_a_new_document() {
             "<div id=x><p class=o></p></div>",
             |dom, x| set(dom, x, "class", "q"),
             "<div id=x class=q><p class=o></p></div>",
+        ),
+        (
+            "<div class=r><div id=x><p class='c i'></p></div><p class='c i'></p></div>",
+            |dom, x| set(dom, x, "style", "contain: style"),
+            "<div class=r><div id=x style='contain: style'><p class='c i'></p></div><p class='c i'></p></div>",
+        ),
+        (
+            "<p>a <span id=x class=s>X</span></p>",
+            |dom, x| set(dom, x, "class", "s on"),
+            "<p>a <span id=x class='s on'>X</span></p>",
+        ),
+        (
+            "<p>a <span id=x class=s style='list-style: none'>X</span></p>",
+            |dom, x| set(dom, x, "class", "s on"),
+            "<p>a <span id=x class='s on' style='list-style: none'>X</span></p>",
+        ),
+        (
+            "<ul class=a><li id=x data-t=a>X</li></ul>",
+            |dom, x| set(dom, x, "data-t", "b"),
+            "<ul class=a><li id=x data-t=b>X</li></ul>",
         ),
         // The list items themselves do not change
         (
@@ -370,17 +484,31 @@ fn a_change_gives_the_state_of_a_new_document() {
             "<ol class=k><li id=x style='display: none'>a</li><li></li></ol>",
         ),
     ];
+    let mut wrong = Vec::new();
     for (content, change, expected) in changes {
         let mut changed = page(&format!("{RULES}{content}"));
         let node = changed.node("#x");
         change(&mut changed.base_mut().mutate(), node);
         changed.pump();
         let mut expected = page(&format!("{RULES}{expected}"));
-        assert_eq!(texts(&changed), texts(&expected), "{content}");
         let height = |page: &Harness| page.layout_rect("body").height;
-        assert_eq!(height(&changed), height(&expected), "{content}");
-        assert!(picture(&mut changed) == picture(&mut expected), "{content}");
+        if texts(&changed) != texts(&expected)
+            || height(&changed) != height(&expected)
+            || picture(&mut changed) != picture(&mut expected)
+        {
+            wrong.push(content);
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn reversed_counters_that_are_set_take_linear_time() {
+    let start = std::time::Instant::now();
+    let style = "<style>i { counter-reset: reversed(n); counter-set: n 1 }</style>";
+    page(&format!("{style}<div>{}</div>", "<i></i>".repeat(20_000)));
+    eprintln!("20000 resets: {:?}", start.elapsed());
+    assert!(start.elapsed().as_secs() < 10, "{:?}", start.elapsed());
 }
 
 #[test]

@@ -1675,6 +1675,7 @@ impl ElementCx<'_, '_> {
             position: ListItemLayoutPosition::Outside(layout),
             content_box_subpixel_offset,
             first_baseline,
+            ..
         }) = self.list_item
         {
             let x_padding = match marker {

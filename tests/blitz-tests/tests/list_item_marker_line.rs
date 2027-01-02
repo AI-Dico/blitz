@@ -348,6 +348,14 @@ fn boxes_around_a_marker() {
             "<style>li::first-letter{font-size:40px;line-height:40px}</style><ul style='list-style-position:inside'><li id=a><div id=d>x</div></li></ul>",
             "a 0 60, d 20 40",
         ),
+        (
+            "<style>li::marker{font-size:40px;line-height:60px}</style><ol><li id=a class=s style='min-height:21px'><div id=d style='font:16px/20px sans-serif'>x</div></li><li id=b style='min-height:60px'><div>x</div></li><li id=c style='min-height:21px;padding:3px 0;box-sizing:border-box'><div>x</div></li></ol>",
+            "a 0 49, d 29 20, b 49 60, c 109 55",
+        ),
+        (
+            "<ul><li id=a style='min-height:12px;margin-bottom:5px'><div id=d class=s style='margin-bottom:9px'>x</div></li><li id=b>x</li></ul>",
+            "a 0 17, d 7 10, b 26 20",
+        ),
         // Not like Chrome, which ignores the limit, but by the specification
         (
             "<ul><li id=a style='max-height:7px'><div id=d></div></li></ul>",
@@ -580,5 +588,9 @@ fn many_items_and_deep_ones_take_linear_time() {
         "<ul style='display: flex'><li><div>".repeat(25)
     ));
     eprintln!("25 levels: {:?}", start.elapsed());
+    let high = "<style>li::marker { font-size: 40px; line-height: 60px }</style>";
+    let nested = "<ul><li style='min-height: 9px'><div>".repeat(25);
+    page(&format!("{high}{float}{nested}a"));
+    eprintln!("25 levels with a minimum height: {:?}", start.elapsed());
     assert!(start.elapsed().as_secs() < 5, "{:?}", start.elapsed());
 }

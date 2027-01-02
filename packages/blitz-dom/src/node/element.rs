@@ -1160,6 +1160,9 @@ pub struct ListItemLayout {
     /// The baseline of the first line in the blocks of the item, from the top of its content box.
     /// A marker outside of the box is on that line, if there is one. Set by layout.
     pub first_baseline: Option<f32>,
+    /// What `LayoutPassState::has_first_line` has found in the blocks of the item, so that the items
+    /// around it do not look for it again. Set by layout.
+    pub(crate) has_first_line: Option<bool>,
 }
 
 impl ListItemLayout {

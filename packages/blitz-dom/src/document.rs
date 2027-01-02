@@ -4176,7 +4176,10 @@ impl BaseDocument {
             };
             let mut chars = text
                 .char_indices()
-                .filter(|&(i, _)| !inline_layout.is_inline_box_char(start + i))
+                .filter(|&(i, _)| {
+                    !inline_layout.is_inline_box_char(start + i)
+                        && !inline_layout.offset_map.is_generated(start + i)
+                })
                 .map(|(_, c)| c)
                 .peekable();
             if chars.peek().is_none() {

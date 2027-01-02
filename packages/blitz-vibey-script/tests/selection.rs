@@ -367,3 +367,32 @@ fn retains_dom_endpoints_when_anonymous_inline_roots_are_rebuilt() {
     assert_eq!(doc.take_js_errors(), Vec::<String>::new());
     assert_eq!(doc.take_messages(), ["ℎ"]);
 }
+
+#[test]
+fn list_markers_are_neither_selected_nor_inner_text() {
+    let style = "<style>span { display: inline list-item } span::marker { content: 'XYZ' }\
+        ol { list-style-position: inside; margin: 0 }</style>";
+    for (content, selected, inner_text) in [
+        ("<p id=x>a<span>b</span>c</p>", "abc", "abc"),
+        ("<ol id=x><li>a</li></ol>", "a", "a"),
+        (
+            "<ol id=x><li>a<div>b</div></li><li><div>c</div></li></ol>",
+            "a b c",
+            "a\nb\nc",
+        ),
+    ] {
+        let script = r#"
+            const texts = [];
+            const walk = (node) => node.nodeType === 3 ? texts.push(node) : node.childNodes.forEach(walk);
+            walk(x);
+            getSelection().setBaseAndExtent(texts[0], 0, texts.at(-1), 1);
+            __blitz_send_message(String(getSelection()));
+            __blitz_send_message(x.innerText);
+        "#;
+        assert_eq!(
+            select(&format!("{style}{content}"), script),
+            [selected, inner_text],
+            "{content}"
+        );
+    }
+}

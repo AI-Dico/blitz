@@ -3,7 +3,7 @@
 //! Self-contained so that it can move into `blitz-dom` later.
 
 use blitz_dom::CopyStyleGetters;
-use blitz_dom::node::{INLINE_BOX_CHAR, ListItemLayoutPosition, Marker, TextBrush, TextLayout};
+use blitz_dom::node::{TextBrush, TextLayout};
 use blitz_dom::{Node, NodeId};
 use markup5ever::local_name;
 use style::computed_values::visibility::T as Visibility;
@@ -186,7 +186,6 @@ impl InnerTextCollector {
 
     fn visit_inline_layout(&mut self, root: &Node, layout: &TextLayout, filter: Option<NodeId>) {
         let text = layout.text.as_str();
-        let marker_len = inside_marker_len(root, text);
 
         let mut cached_brush: Option<(NodeId, bool)> = None;
         let mut include = |brush: &TextBrush| -> bool {
@@ -219,7 +218,8 @@ impl InnerTextCollector {
                     while let Some((_, id)) = boxes.next_if(|(index, _)| *index <= range.start) {
                         self.visit_inline_box(root, id, filter);
                     }
-                    if range.start >= marker_len
+                    // A list marker is generated
+                    if !layout.offset_map.is_generated(range.start)
                         && !layout.is_inline_box_char(range.start)
                         && include(&cluster.style().brush)
                     {
@@ -259,29 +259,4 @@ fn is_last_table_cell(cell: &Node) -> bool {
     row.children[position.map_or(0, |p| p + 1)..]
         .iter()
         .all(|&id| display(cell.with(id)).is_none_or(|d| d.inside() != DisplayInside::TableCell))
-}
-
-/// The byte length of a `list-style-position: inside` marker at the start of `text`.
-fn inside_marker_len(root: &Node, text: &str) -> usize {
-    let Some(list_item) = root
-        .element_data()
-        .and_then(|el| el.list_item_data.as_deref())
-    else {
-        return 0;
-    };
-    if !matches!(list_item.position, ListItemLayoutPosition::Inside) {
-        return 0;
-    }
-    // The characters that isolate the marker are before it
-    let start = text.len() - text.trim_start_matches(INLINE_BOX_CHAR).len();
-    let len = match &list_item.marker {
-        Marker::Char(c) => c.len_utf8() + 1,
-        Marker::String(s) => s.len(),
-    };
-    let len = start + len;
-    if text.is_char_boundary(len.min(text.len())) {
-        len.min(text.len())
-    } else {
-        0
-    }
 }

@@ -1,7 +1,7 @@
 use blitz_traits::node_id::NodeId;
 use markup5ever::local_name;
 use parley::{StyleProperty, TextStyle};
-use parley_web::{CaseTransform, InlineBuilder};
+use parley_web::{CaseTransform, InlineBuilder, TextTransformer};
 use selectors::context::{
     MatchingContext, MatchingForInvalidation, MatchingMode, NeedsSelectorFlags, SelectorCaches,
 };
@@ -27,7 +27,9 @@ use taffy::{
 };
 
 use super::construct::in_flow;
-use super::counters::{AFTER, BEFORE, Counters, LIST_ITEM, Level, ReversedStart, uses_counters};
+use super::counters::{
+    AFTER, BEFORE, Counters, LIST_ITEM, Level, ReversedStart, has_style_containment, uses_counters,
+};
 use super::damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_FC};
 use super::inline::NO_STRUT;
 use super::{LayoutPassState, resolve_calc_value};
@@ -64,11 +66,36 @@ impl BaseDocument {
         self.has_counters = false;
         let mut counters = Counters::default();
         let mut level = counters.start_level(None);
-        if let Some(style) = self.nodes[root_id].primary_styles() {
-            self.update_counters(&mut counters, &mut level, &style, Some(root_id), None);
+        let style = self.nodes[root_id]
+            .primary_styles()
+            .map(|style| style.clone());
+        let Some(style) = style else {
+            return false;
+        };
+        self.update_counters(&mut counters, &mut level, &style, Some(root_id), None);
+        self.update_counters_in_box(root_id, &style, &mut counters, level.list)
+    }
+
+    /// `list` is the counter of the list around the box.
+    fn update_counters_in_box(
+        &mut self,
+        id: NodeId,
+        style: &ComputedValues,
+        counters: &mut Counters,
+        list: Option<usize>,
+    ) -> bool {
+        let is_contained = has_style_containment(style);
+        let mut level = match self.list_counter(id, style) {
+            Some((value, step)) => counters.start_list(value, step),
+            None => counters.start_level(list.filter(|_| !is_contained)),
+        };
+        let outside = is_contained.then(|| counters.contain(&level));
+        let has_damage = self.update_counters_in(id, counters, &mut level);
+        counters.end_level(level);
+        if let Some(outside) = outside {
+            counters.end_containment(outside);
         }
-        let mut level = counters.start_level(level.list);
-        self.update_counters_in(root_id, &mut counters, &mut level)
+        has_damage
     }
 
     fn update_counters_in(
@@ -108,16 +135,14 @@ impl BaseDocument {
                 // Without a box, what is in it takes part with its siblings. But items are numbered
                 // together by parent.
                 let own = level.own.take();
+                level.contents.push((id, index));
                 has_damage |= self.update_counters_in(child, counters, level);
+                level.contents.pop();
+                counters.end_own(level);
                 level.own = own;
                 continue;
             }
-            let mut content = match self.list_counter(child, &style) {
-                Some((value, step)) => counters.start_list(value, step),
-                None => counters.start_level(level.list),
-            };
-            has_damage |= self.update_counters_in(child, counters, &mut content);
-            counters.end_level(content);
+            has_damage |= self.update_counters_in_box(child, &style, counters, level.list);
         }
         is_new |= self.count_pseudo(id, AFTER, counters, level);
         if is_new && !is_built(&self.nodes[id]) {
@@ -128,7 +153,7 @@ impl BaseDocument {
     }
 
     /// The value and the step of the counter that a list starts for the items in it
-    fn list_counter(&self, id: NodeId, style: &ComputedValues) -> Option<(i32, i32)> {
+    fn list_counter(&self, id: NodeId, style: &ComputedValues) -> Option<(i64, i32)> {
         let node = &self.nodes[id];
         if !is_list(node, style.clone_display()) {
             return None;
@@ -146,8 +171,8 @@ impl BaseDocument {
         };
         let start = is_ol.then(|| element.attr_parsed::<i32>(local_name!("start")));
         let value = match (reset, start.flatten()) {
-            (Some(reset), _) if reset.value != i32::MIN => reset.value,
-            (_, Some(start)) => start.saturating_sub(step),
+            (Some(reset), _) if reset.value != i32::MIN => reset.value.into(),
+            (_, Some(start)) => i64::from(start) - i64::from(step),
             _ if step == 1 => 0,
             _ => {
                 let mut start = ReversedStart::new(self, &LIST_ITEM);
@@ -206,12 +231,17 @@ impl BaseDocument {
         }
         // Only the line of a marker outside of the box has an effect on the layout of that
         let old_line = old.map(ListItemLayout::outside_line);
-        let from_layout = old.map_or((None, Point::ZERO), |old| {
-            (old.first_baseline, old.content_box_subpixel_offset)
+        let from_layout = old.map(|old| {
+            let offset = old.content_box_subpixel_offset;
+            (old.first_baseline, old.has_first_line, offset)
         });
         let mut layout = marker.map(|marker| list_item_layout(self, id, marker));
-        if let Some(layout) = &mut layout {
-            (layout.first_baseline, layout.content_box_subpixel_offset) = from_layout;
+        if let (Some(layout), Some(from_layout)) = (&mut layout, from_layout) {
+            (
+                layout.first_baseline,
+                layout.has_first_line,
+                layout.content_box_subpixel_offset,
+            ) = from_layout;
         }
         let line = layout.as_ref().map(ListItemLayout::outside_line);
         let is_new_text = old_line == Some(None) || line == Some(None);
@@ -333,7 +363,6 @@ pub(super) fn marker_text_style(
 /// Apply the `text-transform` of a `::marker` rule. By the UA style sheet of css-lists-3 §3.1 it is not
 /// inherited.
 fn transform_marker(item: &Node, style: &ComputedValues, text: String) -> String {
-    use style::values::specified::text::TextTransformCase;
     let guard = item
         .element_data()
         .and_then(|element| element.guard.as_ref());
@@ -345,39 +374,61 @@ fn transform_marker(item: &Node, style: &ComputedValues, text: String) -> String
     let has_transform = rules.self_and_ancestors().any(|rule| {
         (rule.style_source()).is_some_and(|source| source.read(&guard).contains(property))
     });
-    match style.clone_text_transform().case() {
-        TextTransformCase::Uppercase if has_transform => text.to_uppercase(),
-        TextTransformCase::Lowercase if has_transform => text.to_lowercase(),
-        _ => text,
+    if !has_transform {
+        return text;
     }
+    let transform = stylo_to_parley::case_transform(style);
+    let mut transformer = TextTransformer::default();
+    transformer
+        .transform(&text, &transform, "", false)
+        .0
+        .to_string()
 }
 
 impl LayoutPassState<'_> {
     /// Lay out a list item that holds blocks and has a marker outside of it. The marker is on the first
     /// line in the blocks. As in Chrome, the blocks move down if it reaches above that, and an item
     /// without a line is as high as the marker (https://github.com/w3c/csswg-drafts/issues/2418).
+    #[inline(never)]
     pub(super) fn compute_list_item_layout(
         &mut self,
         node_id: taffy::NodeId,
         inputs: LayoutInput,
         block_ctx: Option<&mut BlockContext<'_>>,
-        (ascent, line_height): (f32, f32),
+        marker_line: (f32, f32),
     ) -> LayoutOutput {
-        let is_measurement = inputs.run_mode == RunMode::ComputeSize;
-        let has_height = inputs.known_dimensions.height.is_some();
-        let needs_line = !has_height && inputs.axis != RequestedAxis::Horizontal
+        let needs_line = inputs.run_mode == RunMode::PerformLayout
+            || inputs.known_dimensions.height.is_none() && inputs.axis != RequestedAxis::Horizontal
             || inputs.requested_baselines.first();
-        if is_measurement && !needs_line {
-            return compute_block_layout(self, node_id, inputs, block_ctx);
+        let mut block_inputs = inputs;
+        if needs_line {
+            block_inputs.requested_baselines =
+                RequestedBaselines::new(true, inputs.requested_baselines.last());
         }
-
-        let requested = inputs.requested_baselines;
-        let block_inputs = LayoutInput {
-            requested_baselines: RequestedBaselines::new(true, requested.last()),
-            ..inputs
-        };
         let mut output = compute_block_layout(self, node_id, block_inputs, block_ctx);
+        if needs_line {
+            self.make_space_for_marker(node_id, inputs, marker_line, &mut output);
+        }
+        output
+    }
 
+    #[inline(never)]
+    fn make_space_for_marker(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: LayoutInput,
+        (ascent, line_height): (f32, f32),
+        output: &mut LayoutOutput,
+    ) {
+        let id = dom_node_id(node_id);
+        let has_first_line = output
+            .baselines
+            .first()
+            .and_then(|_| self.find_first_line(id));
+        let item = self.nodes[id].element_data_mut();
+        if let Some(item) = item.and_then(|element| element.list_item_data.as_mut()) {
+            item.has_first_line = has_first_line;
+        }
         let style = self.get_core_container_style(node_id);
         let parent_size = inputs.parent_size;
         let padding_border = style
@@ -387,8 +438,10 @@ impl LayoutPassState<'_> {
                 .border()
                 .resolve_or_zero(parent_size.width, resolve_calc_value);
         let content_top = padding_border.top;
-        let baseline = output.baselines.first();
-        let baseline = baseline.filter(|_| self.has_first_line(dom_node_id(node_id)) == Some(true));
+        let baseline = output
+            .baselines
+            .first()
+            .filter(|_| has_first_line == Some(true));
         let (space, min_height) = match baseline {
             Some(baseline) => ((ascent - (baseline - content_top)).max(0.0), 0.0),
             None => (0.0, line_height),
@@ -403,28 +456,33 @@ impl LayoutPassState<'_> {
             size.filter(|_| has_own_limits)
                 .map(|size| size + adjustment)
         };
-        if !has_height && resolve(style.size().height).is_none() {
-            // A minimum height has room for the marker already
-            let is_minimum = resolve(style.min_size().height)
-                .is_some_and(|min| min > 0.0 && min == output.size.height);
-            let height = if is_minimum {
-                output.size.height
-            } else {
-                output.size.height + space
-            };
-            let max_height = resolve(style.max_size().height).unwrap_or(f32::INFINITY);
+        let has_height =
+            inputs.known_dimensions.height.is_some() || resolve(style.size().height).is_some();
+        let own_min_height = resolve(style.min_size().height).unwrap_or(0.0);
+        let max_height = resolve(style.max_size().height).unwrap_or(f32::INFINITY);
+        drop(style);
+
+        if !has_height {
             let old = output.size.height;
+            let mut height = old + space;
+            if space > 0.0 && own_min_height > 0.0 && own_min_height == old {
+                // The minimum can have room for the marker already
+                let content = self.measure_without_min_height(node_id, inputs);
+                height = old.max(content.size.height + space);
+                if height > old {
+                    output.bottom_margin = content.bottom_margin;
+                }
+            }
             output.size.height = height.max(min_height).min(max_height).max(old);
         }
-        drop(style);
 
         output.margins_can_collapse_through = false;
         output.baselines = output.baselines.offset(space);
-        if !is_measurement {
+        if inputs.run_mode == RunMode::PerformLayout {
             if space > 0.0 {
-                self.move_blocks_down(dom_node_id(node_id), space, &mut output);
+                self.move_blocks_down(id, space, output);
             }
-            let node = &mut self.nodes[dom_node_id(node_id)];
+            let node = &mut self.nodes[id];
             // Painting does not lay the marker out in the writing mode
             let is_vertical =
                 (node.primary_styles()).is_some_and(|style| style.writing_mode.is_vertical());
@@ -437,7 +495,26 @@ impl LayoutPassState<'_> {
                     .map(|baseline| baseline + space - content_top);
             }
         }
-        output.baselines = output.baselines.retain(requested);
+        output.baselines = output.baselines.retain(inputs.requested_baselines);
+    }
+
+    #[inline(never)]
+    fn measure_without_min_height(
+        &mut self,
+        node_id: taffy::NodeId,
+        inputs: LayoutInput,
+    ) -> LayoutOutput {
+        let limits = self
+            .quirks_limits
+            .replace((dom_node_id(node_id), Some(0.0), None));
+        let inputs = LayoutInput {
+            run_mode: RunMode::ComputeSize,
+            axis: RequestedAxis::Both,
+            requested_baselines: RequestedBaselines::NONE,
+            ..inputs
+        };
+        let output = compute_block_layout(self, node_id, inputs, None);
+        self.quirks_limits = limits;
         output
     }
 
@@ -452,13 +529,21 @@ impl LayoutPassState<'_> {
                 || node.list_item().is_some();
             return has_line.then_some(true);
         }
+        // Found for the layout of that item, which is before that of the one around it
+        if let Some(has_line) = node.list_item().and_then(|item| item.has_first_line) {
+            return Some(has_line);
+        }
         if node.is_replaced_element() {
             return None;
         }
         if !matches!(node.taffy_display(), Display::Block | Display::FlowRoot) {
             return Some(true);
         }
-        let children = node.layout_children.borrow();
+        self.find_first_line(id)
+    }
+
+    fn find_first_line(&self, id: NodeId) -> Option<bool> {
+        let children = self.nodes[id].layout_children.borrow();
         children.iter().flatten().find_map(|&child| {
             let node = &self.nodes[child];
             if !in_flow(node)
@@ -565,6 +650,7 @@ fn list_item_layout(doc: &mut BaseDocument, child_id: NodeId, marker: Marker) ->
         position,
         content_box_subpixel_offset: taffy::Point::ZERO,
         first_baseline: None,
+        has_first_line: None,
     }
 }
 
@@ -709,14 +795,13 @@ fn cjk_decimal_marker(ordinal: usize) -> String {
     const DIGITS: [char; 10] = ['〇', '一', '二', '三', '四', '五', '六', '七', '八', '九'];
 
     let exponent = ordinal.checked_ilog10().unwrap_or(0);
-    // The digits and suffix each occupy three UTF-8 bytes.
+    // The digits each occupy three UTF-8 bytes, like the suffix of a marker.
     let mut marker = String::with_capacity(3 * (exponent as usize + 2));
     let mut divisor = 10usize.pow(exponent);
     while divisor != 0 {
         marker.push(DIGITS[(ordinal / divisor) % 10]);
         divisor /= 10;
     }
-    marker.push('、');
     marker
 }
 

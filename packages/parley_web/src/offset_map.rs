@@ -190,6 +190,17 @@ impl TextOffsetMap {
         }
     }
 
+    /// Whether the character at `layout` is of generated text, which has no source.
+    pub fn is_generated(&self, layout: usize) -> bool {
+        let index = self.units.partition_point(|unit| unit.layout() <= layout);
+        let nodes = &self.nodes;
+        let node = nodes.partition_point(|&(_, first)| (first as usize) < index);
+        node.checked_sub(1).is_some_and(|node| {
+            let end = self.units[self.node_end(node) - 1];
+            end.source() == 0 && layout < end.layout()
+        })
+    }
+
     fn kind_at(&self, layout: usize) -> Option<UnitKind> {
         let index = self.units.partition_point(|unit| unit.layout() <= layout);
         Some(self.units[index.checked_sub(1)?].kind())

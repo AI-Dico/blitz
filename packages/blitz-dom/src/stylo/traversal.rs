@@ -257,7 +257,7 @@ pub struct RecalcStyle<'a, const QUIRKS_TABLES: bool> {
     newly_hidden_nodes: Mutex<Vec<NodeId>>,
     /// Restyled text controls that show a placeholder.
     placeholder_nodes: Mutex<Vec<NodeId>>,
-    /// Restyled list items that have a box already
+    /// Restyled list items that had a style before
     list_items: Mutex<Vec<NodeId>>,
 }
 
@@ -380,7 +380,8 @@ impl<'dom, const QUIRKS_TABLES: bool> DomTraversal<BlitzNode<'dom>>
             {
                 self.placeholder_nodes.lock().unwrap().push(el.id);
             }
-            if el.display_constructed_as().is_list_item() {
+            let style = data.styles.get_primary();
+            if was_displayed && style.is_some_and(|it| it.get_box().display.is_list_item()) {
                 self.list_items.lock().unwrap().push(el.id);
             }
             sync_pseudo_element_styles(
