@@ -76,7 +76,7 @@ mod tree;
 
 mod url;
 
-pub use cssom::{CssRuleInfo, CssomError};
+pub use cssom::{CssRuleInfo, CssomError, StylesheetRef};
 pub use quirks::QuirksMode;
 pub use resolved_style::{
     css_property_is_supported, parse_transform_matrix, resolved_style_property_names,

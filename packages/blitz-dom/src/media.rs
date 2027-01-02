@@ -14,7 +14,7 @@ use url::Url;
 
 /// A parsed media query list that can be evaluated without reparsing.
 #[derive(Clone, Debug)]
-pub struct ParsedMediaQuery(MediaList);
+pub struct ParsedMediaQuery(pub(crate) MediaList);
 
 impl ParsedMediaQuery {
     /// Serialize the list as CSSOM media text. Empty, whitespace-only, and
@@ -55,7 +55,7 @@ fn parse_media_list(query: &str, context: &mut ParserContext<'_>) -> ParsedMedia
 }
 
 impl BaseDocument {
-    fn parse_media_attribute(&self, media: &str) -> ParsedMediaQuery {
+    pub(crate) fn parse_media_attribute(&self, media: &str) -> ParsedMediaQuery {
         parse_media_list(media, &mut self.stylo_parser_context(CssRuleType::Media))
     }
 

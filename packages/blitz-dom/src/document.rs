@@ -422,6 +422,8 @@ pub struct BaseDocument {
     /// added, replaced or removed), so that CSSOM wrappers can detect that
     /// their cached rule data is stale.
     pub(crate) stylesheet_generation: u64,
+    /// See [`BaseDocument::set_adopted_stylesheets`].
+    pub(crate) adopted_stylesheets: Vec<DocumentStyleSheet>,
     /// Map from form control node ID's to their associated forms node ID's
     pub(crate) controls_to_form: HashMap<NodeId, NodeId>,
     /// The form that the HTML parser gave to a control which is not inside it, such as
@@ -623,6 +625,7 @@ impl BaseDocument {
             url: base_url,
             nodes_to_stylesheet: BTreeMap::new(),
             stylesheet_generation: 0,
+            adopted_stylesheets: Vec::new(),
             font_ctx,
             #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
@@ -2038,7 +2041,10 @@ impl BaseDocument {
                     }
                 }
             }
-            insertion_point.map(|(_, sheet)| sheet.clone())
+            let insertion_point = insertion_point.map(|(_, sheet)| sheet);
+            insertion_point
+                .or(self.adopted_stylesheets.first())
+                .cloned()
         };
 
         if let Some(insertion_point) = insertion_point {

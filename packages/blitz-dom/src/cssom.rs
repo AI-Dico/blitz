@@ -13,6 +13,9 @@ use selectors::matching::QuirksMode;
 use selectors::parser::{ParseRelative, SelectorList};
 use style::font_face::FontFaceRule;
 use style::invalidation::stylesheets::RuleChangeKind;
+use style::media_queries::MediaList;
+use style::properties::counter_style::DescriptorId as CounterStyleDescriptorId;
+use style::properties::declaration_block::SourcePropertyDeclarationUpdate;
 use style::properties::font_face::DescriptorId as FontFaceDescriptorId;
 use style::properties::{
     Importance, PropertyDeclarationBlock, PropertyId, SourcePropertyDeclaration,
@@ -21,11 +24,14 @@ use style::properties::{
 use style::selector_parser::SelectorParser;
 use style::servo_arc::Arc as ServoArc;
 use style::shared_lock::{Locked, SharedRwLockReadGuard, ToCssWithGuard};
-use style::stylesheets::keyframes_rule::{Keyframe, KeyframesRule};
+use style::stylesheets::import_rule::ImportLayer;
+use style::stylesheets::keyframes_rule::{Keyframe, KeyframeSelectors, KeyframesRule};
 use style::stylesheets::{
     AllowImportRules, CssRule, CssRuleRef, CssRuleType, CssRuleTypes, CssRules, DocumentStyleSheet,
-    Origin, OriginSet, RulesMutateError, StylesheetInDocument,
+    Origin, OriginSet, RulesMutateError, Stylesheet, StylesheetContents, StylesheetInDocument,
+    UrlExtraData,
 };
+use style::values::KeyframesName;
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
 // For `SelectorList::to_css_string`
 use cssparser::ToCss as _;
@@ -76,6 +82,23 @@ impl From<RulesMutateError> for CssomError {
             RulesMutateError::HierarchyRequest => Self::HierarchyRequest,
             RulesMutateError::InvalidState => Self::InvalidState,
         }
+    }
+}
+
+/// The stylesheet that a CSSOM call works on
+#[derive(Clone)]
+pub enum StylesheetRef {
+    /// The one that an element owns at the time of the call
+    Owner(NodeId),
+    /// One that the caller holds, from [`BaseDocument::stylesheet_of_node`]
+    Sheet(DocumentStyleSheet),
+    /// One from [`BaseDocument::construct_stylesheet`], which takes no `@import`
+    Constructed(DocumentStyleSheet),
+}
+
+impl From<NodeId> for StylesheetRef {
+    fn from(node_id: NodeId) -> Self {
+        Self::Owner(node_id)
     }
 }
 
@@ -213,7 +236,7 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
         ],
         CssRule::Import(r) => {
             let r = r.read_with(guard);
-            vec![
+            let mut attrs = vec![
                 ("href", r.url.as_str().to_string()),
                 (
                     "media",
@@ -222,7 +245,16 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
                         .map(|m| m.to_css_string())
                         .unwrap_or_default(),
                 ),
-            ]
+            ];
+            match &r.layer {
+                ImportLayer::None => {}
+                ImportLayer::Anonymous => attrs.push(("layerName", String::new())),
+                ImportLayer::Named(name) => attrs.push(("layerName", name.to_css_string())),
+            }
+            if let Some(supports) = &r.supports {
+                attrs.push(("supportsText", supports.condition.to_css_string()));
+            }
+            attrs
         }
         CssRule::Media(r) => vec![(
             "conditionText",
@@ -230,6 +262,13 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
         )],
         CssRule::Supports(r) => vec![("conditionText", r.condition.to_css_string())],
         CssRule::Container(r) => vec![("conditionText", r.conditions.to_css_string())],
+        CssRule::Scope(r) => {
+            let bounds = [("start", &r.bounds.start), ("end", &r.bounds.end)];
+            let bounds = bounds
+                .into_iter()
+                .filter_map(|(name, list)| Some((name, list.as_ref()?.to_css_string())));
+            bounds.collect()
+        }
         CssRule::Page(r) => vec![("selectorText", r.read_with(guard).selectors.to_css_string())],
         CssRule::Keyframes(r) => vec![("name", r.read_with(guard).name.to_css_string())],
         CssRule::LayerBlock(r) => vec![(
@@ -259,7 +298,29 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
             }
             attrs
         }
-        CssRule::CounterStyle(r) => vec![("name", r.read_with(guard).name().to_css_string())],
+        CssRule::CounterStyle(r) => {
+            let r = r.read_with(guard);
+            let mut attrs = vec![("name", r.name().to_css_string())];
+            for (attr, descriptor) in [
+                ("system", "system"),
+                ("symbols", "symbols"),
+                ("additiveSymbols", "additive-symbols"),
+                ("negative", "negative"),
+                ("prefix", "prefix"),
+                ("suffix", "suffix"),
+                ("range", "range"),
+                ("pad", "pad"),
+                ("speakAs", "speak-as"),
+                ("fallback", "fallback"),
+            ] {
+                let mut css = CssStringWriter::new();
+                if let Ok(id) = CounterStyleDescriptorId::from_ident(descriptor) {
+                    let _ = r.descriptors().get(id, &mut css);
+                }
+                attrs.push((attr, css));
+            }
+            attrs
+        }
         CssRule::FontFeatureValues(r) => {
             vec![("fontFamily", comma_separated(r.family_names.iter()))]
         }
@@ -275,7 +336,7 @@ fn rule_attributes(rule: &CssRule, guard: &SharedRwLockReadGuard) -> Vec<(&'stat
             ),
             ("overrideColors", comma_separated(r.override_colors.iter())),
         ],
-        CssRule::Margin(r) => vec![("name", format!("{:?}", r.rule_type))],
+        CssRule::Margin(r) => vec![("name", r.name().to_string())],
         CssRule::PositionTry(r) => vec![("name", r.read_with(guard).name.to_css_string())],
         _ => Vec::new(),
     }
@@ -307,9 +368,8 @@ impl BaseDocument {
     /// Whether the stylesheet owned by `node_id` has been disabled through the
     /// CSSOM (`CSSStyleSheet.disabled` / `HTMLStyleElement.disabled` /
     /// `HTMLLinkElement.disabled`). `false` if the node owns no stylesheet.
-    pub fn stylesheet_disabled(&self, node_id: NodeId) -> bool {
-        self.nodes_to_stylesheet
-            .get(&node_id)
+    pub fn stylesheet_disabled(&self, sheet: impl Into<StylesheetRef>) -> bool {
+        self.find_stylesheet(sheet)
             .is_some_and(|sheet| sheet.0.disabled())
     }
 
@@ -318,8 +378,12 @@ impl BaseDocument {
     /// apply to the document.
     ///
     /// Returns `false` if the node owns no stylesheet.
-    pub fn set_stylesheet_disabled(&mut self, node_id: NodeId, disabled: bool) -> bool {
-        let Some(sheet) = self.nodes_to_stylesheet.get(&node_id) else {
+    pub fn set_stylesheet_disabled(
+        &mut self,
+        sheet: impl Into<StylesheetRef>,
+        disabled: bool,
+    ) -> bool {
+        let Some(sheet) = self.find_stylesheet(sheet) else {
             return false;
         };
         if sheet.0.set_disabled(disabled) {
@@ -395,9 +459,221 @@ impl BaseDocument {
         Some((ancestors, list))
     }
 
+    /// The sheet that `sheet` stands for, if there is one
+    fn find_stylesheet(&self, sheet: impl Into<StylesheetRef>) -> Option<DocumentStyleSheet> {
+        match sheet.into() {
+            StylesheetRef::Owner(node_id) => self.nodes_to_stylesheet.get(&node_id).cloned(),
+            StylesheetRef::Sheet(sheet) | StylesheetRef::Constructed(sheet) => Some(sheet),
+        }
+    }
+
+    /// The sheet that the element `node_id` owns now. The caller may keep it: it stays usable
+    /// with [`StylesheetRef::Sheet`] after the element has left the document or got another
+    /// sheet, as a `CSSStyleSheet` does.
+    pub fn stylesheet_of_node(&self, node_id: NodeId) -> Option<DocumentStyleSheet> {
+        self.nodes_to_stylesheet.get(&node_id).cloned()
+    }
+
+    /// The element that owns `sheet` now
+    pub fn stylesheet_owner(&self, sheet: &DocumentStyleSheet) -> Option<NodeId> {
+        let mut owners = self.nodes_to_stylesheet.iter();
+        owners.find(|(_, owned)| *owned == sheet).map(|(&id, _)| id)
+    }
+
+    fn parse_constructed_contents(
+        &self,
+        css: &str,
+        base_url: &url::Url,
+    ) -> ServoArc<StylesheetContents> {
+        StylesheetContents::from_str(
+            css,
+            UrlExtraData(ServoArc::new(base_url.clone())),
+            Origin::Author,
+            &self.guard,
+            Some(&self.stylesheet_loader()),
+            None,
+            self.quirks_mode(),
+            AllowImportRules::No,
+            None,
+        )
+    }
+
+    /// A sheet that no element owns (`new CSSStyleSheet()`). It applies to the document only
+    /// after [`Self::set_adopted_stylesheets`].
+    pub fn construct_stylesheet(&self, base_url: &url::Url, media: &str) -> DocumentStyleSheet {
+        let contents = self.parse_constructed_contents("", base_url);
+        let sheet = DocumentStyleSheet(ServoArc::new(Stylesheet {
+            contents: self.guard.wrap(contents),
+            shared_lock: self.guard.clone(),
+            media: ServoArc::new(self.guard.wrap(MediaList::empty())),
+            disabled: Default::default(),
+        }));
+        self.set_stylesheet_media(&sheet, media);
+        sheet
+    }
+
+    /// Parse `css` as the new rules of a constructed `sheet` (`CSSStyleSheet.replaceSync`)
+    pub fn replace_constructed_stylesheet(
+        &mut self,
+        sheet: &DocumentStyleSheet,
+        css: &str,
+        base_url: &url::Url,
+    ) {
+        let contents = self.parse_constructed_contents(css, base_url);
+        // Out and in again, so that the stylist sees the old rules go and the new ones come.
+        let adopted = std::mem::take(&mut self.adopted_stylesheets);
+        self.set_adopted_order(&adopted, &[]);
+        *sheet.0.contents.write_with(&mut self.guard.write()) = contents;
+        self.set_adopted_order(&[], &adopted);
+        if adopted.contains(sheet) {
+            self.fetch_stylesheet_fonts(sheet);
+        }
+        self.adopted_stylesheets = adopted;
+    }
+
+    /// The constructed sheets of `document.adoptedStyleSheets`, which cascade after the sheets
+    /// of all elements. A sheet that is there twice counts where it comes last.
+    pub fn set_adopted_stylesheets(&mut self, sheets: &[DocumentStyleSheet]) {
+        let mut adopted: Vec<DocumentStyleSheet> = Vec::with_capacity(sheets.len());
+        for sheet in sheets.iter().rev() {
+            if !adopted.contains(sheet) {
+                adopted.push(sheet.clone());
+            }
+        }
+        adopted.reverse();
+        let old = std::mem::take(&mut self.adopted_stylesheets);
+        self.set_adopted_order(&old, &adopted);
+        for sheet in adopted.iter().filter(|sheet| !old.contains(sheet)) {
+            self.fetch_stylesheet_fonts(sheet);
+        }
+        self.adopted_stylesheets = adopted;
+    }
+
+    fn set_adopted_order(&mut self, old: &[DocumentStyleSheet], new: &[DocumentStyleSheet]) {
+        let guard = self.guard.read();
+        for sheet in old {
+            self.stylist.remove_stylesheet(sheet.clone(), &guard);
+        }
+        for sheet in new {
+            self.stylist.append_stylesheet(sheet.clone(), &guard);
+        }
+    }
+
+    fn fetch_stylesheet_fonts(&self, sheet: &DocumentStyleSheet) {
+        crate::net::fetch_font_face(
+            self.tx.clone(),
+            self.id(),
+            None,
+            &sheet.0,
+            &self.net_provider,
+            &self.shell_provider,
+            &self.guard.read(),
+            self.abort_signal.as_ref(),
+        );
+    }
+
+    /// The media queries of `sheet` (`StyleSheet.media.mediaText`)
+    pub fn stylesheet_media_text(&self, sheet: &DocumentStyleSheet) -> String {
+        sheet.0.media.read_with(&self.guard.read()).to_css_string()
+    }
+
+    /// Replace the media queries of `sheet`. Those that do not parse become `not all`.
+    pub fn set_stylesheet_media_text(&mut self, sheet: &DocumentStyleSheet, media: &str) {
+        self.set_stylesheet_media(sheet, media);
+        self.stylist
+            .force_stylesheet_origins_dirty(OriginSet::all());
+    }
+
+    /// Replace the media queries of the `@media` or `@import` rule at `path`
+    /// (`CSSMediaRule.media.mediaText`). Returns `false` if it is no such rule.
+    pub fn set_stylesheet_rule_media_text(
+        &mut self,
+        sheet: impl Into<StylesheetRef>,
+        path: &[usize],
+        media: &str,
+    ) -> bool {
+        let Some(sheet) = self.find_stylesheet(sheet) else {
+            return false;
+        };
+        let handle = Self::resolve_rule(&sheet, &self.guard.read(), path, |_| {});
+        let list = match handle {
+            Some(RuleHandle::Rule(CssRule::Media(rule))) => rule.media_queries.clone(),
+            Some(RuleHandle::Rule(CssRule::Import(rule))) => {
+                match rule.read_with(&self.guard.read()).stylesheet.as_sheet() {
+                    Some(sheet) => sheet.media.clone(),
+                    None => return false,
+                }
+            }
+            _ => return false,
+        };
+        let parsed = self.parse_media_attribute(media).0;
+        *list.write_with(&mut self.guard.write()) = parsed;
+        self.stylist
+            .force_stylesheet_origins_dirty(OriginSet::all());
+        true
+    }
+
+    /// The sheet that the `@import` rule at `path` has loaded (`CSSImportRule.styleSheet`)
+    pub fn stylesheet_of_import(
+        &self,
+        sheet: impl Into<StylesheetRef>,
+        path: &[usize],
+    ) -> Option<DocumentStyleSheet> {
+        let guard = self.guard.read();
+        match Self::resolve_rule(&self.find_stylesheet(sheet)?, &guard, path, |_| {})? {
+            RuleHandle::Rule(CssRule::Import(rule)) => {
+                let sheet = rule.read_with(&guard).stylesheet.as_sheet()?;
+                Some(DocumentStyleSheet(sheet.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// A sheet that belongs to nothing and has only the rule at `path` of `sheet`, and the path
+    /// of the rule in it. A `CSSRule` stays usable there after `deleteRule`.
+    pub fn stylesheet_for_deleted_rule(
+        &self,
+        sheet: &DocumentStyleSheet,
+        path: &[usize],
+    ) -> Option<(DocumentStyleSheet, Vec<usize>)> {
+        let mut parent = None;
+        let handle = Self::resolve_rule(sheet, &self.guard.read(), path, |rule| {
+            parent = Some(rule.clone());
+        })?;
+        let (rule, path) = match handle {
+            RuleHandle::Rule(rule) => (rule, vec![0]),
+            RuleHandle::Keyframe(keyframe) => {
+                let Some(CssRule::Keyframes(parent)) = parent else {
+                    return None;
+                };
+                let guard = self.guard.read();
+                let parent = parent.read_with(&guard);
+                let rule = KeyframesRule {
+                    name: parent.name.clone(),
+                    keyframes: vec![keyframe],
+                    vendor_prefix: parent.vendor_prefix.clone(),
+                    source_location: parent.source_location,
+                };
+                (
+                    CssRule::Keyframes(ServoArc::new(self.guard.wrap(rule))),
+                    vec![0, 0],
+                )
+            }
+        };
+        let base_url = sheet.contents(&self.guard.read()).url_data.0.clone();
+        let holder = self.construct_stylesheet(&base_url, "");
+        let rules = holder.contents(&self.guard.read()).rules.clone();
+        rules.write_with(&mut self.guard.write()).0.push(rule);
+        Some((holder, path))
+    }
+
     /// The number of rules in the rule list at `path` (`CSSRuleList.length`)
-    pub fn stylesheet_rule_count(&self, node_id: NodeId, path: &[usize]) -> Option<usize> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+    pub fn stylesheet_rule_count(
+        &self,
+        sheet: impl Into<StylesheetRef>,
+        path: &[usize],
+    ) -> Option<usize> {
+        let sheet = &self.find_stylesheet(sheet)?;
         let guard = self.guard.read();
         let list = Self::resolve_rule_list(sheet, &guard, path, |_| {})?;
         Some(match list {
@@ -407,8 +683,12 @@ impl BaseDocument {
     }
 
     /// The CSSOM-visible attributes of the rule at `path`
-    pub fn stylesheet_rule_info(&self, node_id: NodeId, path: &[usize]) -> Option<CssRuleInfo> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+    pub fn stylesheet_rule_info(
+        &self,
+        sheet: impl Into<StylesheetRef>,
+        path: &[usize],
+    ) -> Option<CssRuleInfo> {
+        let sheet = &self.find_stylesheet(sheet)?;
         let guard = self.guard.read();
         let handle = Self::resolve_rule(sheet, &guard, path, |_| {})?;
         let mut css_text = CssStringWriter::new();
@@ -440,21 +720,34 @@ impl BaseDocument {
         })
     }
 
+    /// Give the style rule at `path` an empty rule list if it has none
+    fn ensure_nested_rules(&self, sheet: &DocumentStyleSheet, path: &[usize]) {
+        let handle = Self::resolve_rule(sheet, &self.guard.read(), path, |_| {});
+        if let Some(RuleHandle::Rule(CssRule::Style(rule))) = handle {
+            let none = CssRules::new(Vec::new(), &self.guard);
+            let mut guard = self.guard.write();
+            rule.write_with(&mut guard).rules.get_or_insert(none);
+        }
+    }
+
     /// Insert a rule parsed from `rule` at `index` in the rule list at `path`
     /// (`CSSStyleSheet.insertRule` / `CSSGroupingRule.insertRule` /
     /// `CSSKeyframesRule.appendRule`). Returns the index of the inserted rule.
     pub fn stylesheet_insert_rule(
         &mut self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         rule: &str,
         index: usize,
     ) -> Result<usize, CssomError> {
-        let sheet = self
-            .nodes_to_stylesheet
-            .get(&node_id)
-            .ok_or(CssomError::NotFound)?
-            .clone();
+        let sheet = sheet.into();
+        let allow_imports = match sheet {
+            StylesheetRef::Constructed(_) => AllowImportRules::No,
+            _ => AllowImportRules::Yes,
+        };
+        let sheet = self.find_stylesheet(sheet).ok_or(CssomError::NotFound)?;
+        let owner = self.stylesheet_owner(&sheet);
+        self.ensure_nested_rules(&sheet, path);
         let loader = self.stylesheet_loader();
         let lock = &self.guard;
 
@@ -484,7 +777,7 @@ impl BaseDocument {
                         containing_rule_types,
                         parse_relative_rule_type,
                         Some(&loader),
-                        AllowImportRules::Yes,
+                        allow_imports,
                     )?
                 };
                 {
@@ -518,7 +811,7 @@ impl BaseDocument {
                 std::iter::once(&new_rule),
                 self.tx.clone(),
                 self.id(),
-                Some(node_id),
+                owner,
                 &self.net_provider,
                 &self.shell_provider,
                 &guard,
@@ -544,15 +837,11 @@ impl BaseDocument {
     /// `CSSKeyframesRule.deleteRule`).
     pub fn stylesheet_delete_rule(
         &mut self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         index: usize,
     ) -> Result<(), CssomError> {
-        let sheet = self
-            .nodes_to_stylesheet
-            .get(&node_id)
-            .ok_or(CssomError::NotFound)?
-            .clone();
+        let sheet = self.find_stylesheet(sheet).ok_or(CssomError::NotFound)?;
         let lock = &self.guard;
 
         let (ancestors, list) = {
@@ -594,11 +883,11 @@ impl BaseDocument {
     /// The declarations of the rule at `path`, for read-only access
     fn rule_declaration_target(
         &self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         guard: &SharedRwLockReadGuard,
     ) -> Option<DeclarationTarget> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?;
+        let sheet = &self.find_stylesheet(sheet)?;
         let handle = Self::resolve_rule(sheet, guard, path, |_| {})?;
         declaration_target(&handle, guard)
     }
@@ -608,10 +897,10 @@ impl BaseDocument {
     /// report as changed and its ancestors.
     fn rule_declaration_target_mut(
         &self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
     ) -> Option<(DocumentStyleSheet, Vec<CssRule>, CssRule, DeclarationTarget)> {
-        let sheet = self.nodes_to_stylesheet.get(&node_id)?.clone();
+        let sheet = self.find_stylesheet(sheet)?;
         let guard = self.guard.read();
         let mut ancestors = Vec::with_capacity(path.len());
         let handle = Self::resolve_rule(&sheet, &guard, path, |rule| ancestors.push(rule.clone()))?;
@@ -632,11 +921,11 @@ impl BaseDocument {
     /// The serialized declarations of the rule at `path` (`CSSRule.style.cssText`)
     pub fn stylesheet_rule_style_css_text(
         &self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
     ) -> Option<String> {
         let guard = self.guard.read();
-        let target = self.rule_declaration_target(node_id, path, &guard)?;
+        let target = self.rule_declaration_target(sheet, path, &guard)?;
         let mut css = CssStringWriter::new();
         match target {
             DeclarationTarget::Block { block, .. } => {
@@ -659,11 +948,11 @@ impl BaseDocument {
     /// (`CSSRule.style.length` / `.item()`)
     pub fn stylesheet_rule_style_property_names(
         &self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
     ) -> Option<Vec<String>> {
         let guard = self.guard.read();
-        let target = self.rule_declaration_target(node_id, path, &guard)?;
+        let target = self.rule_declaration_target(sheet, path, &guard)?;
         Some(match target {
             DeclarationTarget::Block { block, .. } => block
                 .read_with(&guard)
@@ -687,12 +976,12 @@ impl BaseDocument {
     /// Returns an empty string for unset or unknown properties.
     pub fn stylesheet_rule_style_get_property(
         &self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         property: &str,
     ) -> Option<(String, bool)> {
         let guard = self.guard.read();
-        let target = self.rule_declaration_target(node_id, path, &guard)?;
+        let target = self.rule_declaration_target(sheet, path, &guard)?;
         let mut css = CssStringWriter::new();
         let important = match target {
             DeclarationTarget::Block { block, .. } => {
@@ -719,18 +1008,18 @@ impl BaseDocument {
     /// CSSOM. An empty `value` removes the property.
     pub fn stylesheet_rule_style_set_property(
         &mut self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         property: &str,
         value: &str,
         important: bool,
     ) -> Result<(), CssomError> {
         if value.trim().is_empty() {
-            self.stylesheet_rule_style_remove_property(node_id, path, property)?;
+            self.stylesheet_rule_style_remove_property(sheet, path, property)?;
             return Ok(());
         }
         let (sheet, ancestors, rule, target) = self
-            .rule_declaration_target_mut(node_id, path)
+            .rule_declaration_target_mut(sheet, path)
             .ok_or(CssomError::NotFound)?;
         let url_data = self.url.url_extra_data();
         let lock = &self.guard;
@@ -762,9 +1051,13 @@ impl BaseDocument {
                     Importance::Normal
                 };
                 let mut guard = lock.write();
-                block
-                    .write_with(&mut guard)
-                    .extend(source.drain(), importance);
+                let block = block.write_with(&mut guard);
+                // Unlike `extend`, an update also takes the place of an important declaration.
+                let mut updates = SourcePropertyDeclarationUpdate::default();
+                if !block.prepare_for_update(&source, importance, &mut updates) {
+                    return Ok(());
+                }
+                block.update(source.drain(), importance, &mut updates);
                 match rule_type {
                     CssRuleType::PositionTry => RuleChangeKind::PositionTryDeclarations,
                     _ => RuleChangeKind::StyleRuleDeclarations,
@@ -798,12 +1091,12 @@ impl BaseDocument {
     /// previous serialized value.
     pub fn stylesheet_rule_style_remove_property(
         &mut self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         property: &str,
     ) -> Result<String, CssomError> {
         let (sheet, ancestors, rule, target) = self
-            .rule_declaration_target_mut(node_id, path)
+            .rule_declaration_target_mut(sheet, path)
             .ok_or(CssomError::NotFound)?;
         let lock = &self.guard;
         let mut removed_value = CssStringWriter::new();
@@ -852,15 +1145,11 @@ impl BaseDocument {
     /// invalid selector list leaves the rule unchanged (without throwing).
     pub fn stylesheet_rule_set_selector_text(
         &mut self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         selectors: &str,
     ) -> Result<(), CssomError> {
-        let sheet = self
-            .nodes_to_stylesheet
-            .get(&node_id)
-            .ok_or(CssomError::NotFound)?
-            .clone();
+        let sheet = self.find_stylesheet(sheet).ok_or(CssomError::NotFound)?;
         let lock = &self.guard;
 
         let (ancestors, style_rule) = {
@@ -924,16 +1213,42 @@ impl BaseDocument {
         Ok(())
     }
 
+    /// `CSSKeyframeRule.keyText` and `CSSKeyframesRule.name`, for the rule at `path`. A key that
+    /// does not parse is a syntax error.
+    pub fn stylesheet_rule_set_keyframe_text(
+        &mut self,
+        sheet: impl Into<StylesheetRef>,
+        path: &[usize],
+        text: &str,
+    ) -> Result<(), CssomError> {
+        let sheet = self.find_stylesheet(sheet).ok_or(CssomError::NotFound)?;
+        let handle = Self::resolve_rule(&sheet, &self.guard.read(), path, |_| {});
+        match handle.ok_or(CssomError::NotFound)? {
+            RuleHandle::Keyframe(keyframe) => {
+                let selector = Parser::new(text).parse_entirely(KeyframeSelectors::parse);
+                let selector = selector.map_err(|_| CssomError::Syntax)?;
+                keyframe.write_with(&mut self.guard.write()).selector = selector;
+            }
+            RuleHandle::Rule(CssRule::Keyframes(rule)) => {
+                rule.write_with(&mut self.guard.write()).name = KeyframesName::from_ident(text);
+            }
+            _ => return Err(CssomError::NotSupported),
+        }
+        self.stylist
+            .force_stylesheet_origins_dirty(OriginSet::all());
+        Ok(())
+    }
+
     /// Replace the declarations of the rule at `path` with those parsed from
     /// `css` (`CSSRule.style.cssText` setter).
     pub fn stylesheet_rule_style_set_css_text(
         &mut self,
-        node_id: NodeId,
+        sheet: impl Into<StylesheetRef>,
         path: &[usize],
         css: &str,
     ) -> Result<(), CssomError> {
         let (sheet, ancestors, rule, target) = self
-            .rule_declaration_target_mut(node_id, path)
+            .rule_declaration_target_mut(sheet, path)
             .ok_or(CssomError::NotFound)?;
         let DeclarationTarget::Block { block, rule_type } = target else {
             return Err(CssomError::NotSupported);
